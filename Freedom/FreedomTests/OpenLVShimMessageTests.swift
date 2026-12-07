@@ -17,7 +17,7 @@ final class OpenLVShimMessageTests: XCTestCase {
         let cases: [(String, OpenLVEngineStatus)] = [
             ("connecting", .connecting),
             ("connected", .connected),
-            ("disconnected", .disconnected),
+            ("disconnected", .disconnected(reason: nil)),
         ]
         for (wire, expected) in cases {
             guard case .status(let status) = OpenLVShimMessage.parse(["type": "status", "status": wire]) else {
@@ -25,6 +25,23 @@ final class OpenLVShimMessageTests: XCTestCase {
             }
             XCTAssertEqual(status, expected)
         }
+    }
+
+    func testParsesDisconnectedReason() {
+        let body: [String: Any] = [
+            "type": "status", "status": "disconnected",
+            "message": "Timed out establishing the peer-to-peer connection",
+        ]
+        guard case .status(let status) = OpenLVShimMessage.parse(body) else {
+            return XCTFail("expected .status")
+        }
+        XCTAssertEqual(status, .disconnected(reason: "Timed out establishing the peer-to-peer connection"))
+
+        let empty: [String: Any] = ["type": "status", "status": "disconnected", "message": ""]
+        guard case .status(let emptyStatus) = OpenLVShimMessage.parse(empty) else {
+            return XCTFail("expected .status")
+        }
+        XCTAssertEqual(emptyStatus, .disconnected(reason: nil))
     }
 
     func testParsesFailedStatusWithMessage() {

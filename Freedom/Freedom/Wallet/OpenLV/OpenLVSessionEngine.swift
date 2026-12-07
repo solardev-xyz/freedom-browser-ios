@@ -3,8 +3,13 @@ import Foundation
 /// Connection lifecycle of one openlv session, as surfaced to UI.
 enum OpenLVEngineStatus: Equatable, Sendable {
     case connecting
+    /// The peer-to-peer link to the browser is up (openlv's CONNECTED),
+    /// not merely the signaling relay.
     case connected
-    case disconnected
+    /// The session ended. `reason` is openlv's error when it ended on one
+    /// (signaling failure, no common transport, the 45 s link deadline);
+    /// nil for an ordinary close.
+    case disconnected(reason: String?)
     case failed(String)
 }
 
