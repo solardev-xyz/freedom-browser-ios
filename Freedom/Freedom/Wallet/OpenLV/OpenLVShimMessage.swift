@@ -25,7 +25,9 @@ enum OpenLVShimMessage {
             switch dict["status"] as? String {
             case "connecting": return .status(.connecting)
             case "connected": return .status(.connected)
-            case "disconnected": return .status(.disconnected)
+            case "disconnected":
+                let reason = (dict["message"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                return .status(.disconnected(reason: reason))
             case "failed":
                 return .status(.failed(dict["message"] as? String ?? "Connection failed."))
             default:

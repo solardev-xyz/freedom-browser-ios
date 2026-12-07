@@ -119,9 +119,18 @@ final class OpenLVWalletSession {
         switch engineStatus {
         case .connecting: status = .connecting
         case .connected: status = .connected
-        case .disconnected:
+        case .disconnected(let reason):
             sessionAccount = nil
-            status = .disconnected
+            switch status {
+            case .connecting:
+                // Ending before the link ever came up is a failed
+                // pairing, not a disconnect: say so, with openlv's reason.
+                status = .failed(reason ?? "Couldn't connect to your browser.")
+            case .failed:
+                break // keep the first failure's message
+            default:
+                status = .disconnected
+            }
         case .failed(let message): status = .failed(message)
         }
     }

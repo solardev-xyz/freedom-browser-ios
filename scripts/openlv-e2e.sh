@@ -15,7 +15,7 @@ SIM_NAME="${OPENLV_SIM_NAME:-iPhone 17}"
 
 if [[ ! -f "$BROWSER_REPO/scripts/openlv-ios-harness.js" ]]; then
   echo "freedom-browser checkout with the openlv harness not found at $BROWSER_REPO" >&2
-  echo "(set FREEDOM_BROWSER_DIR, and make sure that checkout is on feature/openlv)" >&2
+  echo "(set FREEDOM_BROWSER_DIR to a checkout on main: harness and bundle speak openlv 0.2.0)" >&2
   exit 1
 fi
 

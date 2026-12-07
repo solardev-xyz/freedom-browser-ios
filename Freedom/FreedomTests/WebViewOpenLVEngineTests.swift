@@ -60,6 +60,32 @@ final class WebViewOpenLVEngineTests: XCTestCase {
         try await engine.waitUntilReady()
     }
 
+    // MARK: - Bundled SDK
+
+    /// The shell must carry openlv ≥ 0.2.0, the version desktop speaks
+    /// (0.1.0 changed the handshake). 0.2.0's surface: `SessionStatus`
+    /// replaces `SESSION_STATE`, and `mqtt` is gone because
+    /// createSession picks the signaling backend itself.
+    func testBundledSDKIsOpenLV020() async throws {
+        try await engine.waitUntilReady()
+        let surface = try await engine.webView.evaluateJavaScript(
+            """
+            JSON.stringify({
+              exports: Object.keys(window.OpenLV).sort(),
+              connected: window.OpenLV.SessionStatus && window.OpenLV.SessionStatus.CONNECTED,
+              protocol: window.OpenLV.OPENLV_PROTOCOL_VERSION,
+            })
+            """
+        ) as? String
+        let decoded = try JSONSerialization.jsonObject(with: Data((surface ?? "{}").utf8)) as? [String: Any]
+        XCTAssertEqual(decoded?["exports"] as? [String], [
+            "OPENLV_PROTOCOL_VERSION", "SessionStatus", "createSession",
+            "decodeConnectionURL", "encodeConnectionURL", "webrtc",
+        ])
+        XCTAssertEqual(decoded?["connected"] as? String, "connected")
+        XCTAssertEqual(decoded?["protocol"] as? Int, 1)
+    }
+
     // MARK: - Request round trips
 
     func testRequestRoundTripDeliversResult() async throws {
