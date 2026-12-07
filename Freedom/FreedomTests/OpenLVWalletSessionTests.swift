@@ -351,13 +351,38 @@ final class OpenLVWalletSessionTests: XCTestCase {
         XCTAssertEqual(session.status, .connected)
         XCTAssertTrue(session.isActive)
 
-        engine.statusHandler?(.disconnected)
+        engine.statusHandler?(.disconnected(reason: "Peer-to-peer transport failed"))
         XCTAssertEqual(session.status, .disconnected)
         XCTAssertFalse(session.isActive)
 
         // Requests flow through the wired handler.
         let response = await engine.requestHandler?("eth_chainId", [])
         XCTAssertNotNil(response)
+    }
+
+    /// openlv 0.2.0 ends a session that never links (signaling error, no
+    /// common transport, its 45 s link deadline) with a plain
+    /// 'disconnected'. Before the link was up that is a failed pairing,
+    /// shown with openlv's reason, not "Disconnected".
+    func testDisconnectBeforeLinkIsAFailedPairing() async throws {
+        try await session.start(uri: "openlv://fake@1?h=00&k=00&p=mqtt&s=x")
+        engine.statusHandler?(.disconnected(reason: "Timed out establishing the peer-to-peer connection"))
+        XCTAssertEqual(session.status, .failed("Timed out establishing the peer-to-peer connection"))
+        XCTAssertFalse(session.isActive)
+
+        try await session.start(uri: "openlv://again@1?h=00&k=00&p=mqtt&s=x")
+        engine.statusHandler?(.disconnected(reason: nil))
+        guard case .failed(let fallback) = session.status else {
+            return XCTFail("expected .failed, got \(session.status)")
+        }
+        XCTAssertFalse(fallback.isEmpty)
+    }
+
+    func testDisconnectAfterFailureKeepsTheFailure() async throws {
+        try await session.start(uri: "openlv://fake@1?h=00&k=00&p=mqtt&s=x")
+        engine.statusHandler?(.failed("Unsupported signaling protocol \"ntfy\""))
+        engine.statusHandler?(.disconnected(reason: "Signaling failed or timed out"))
+        XCTAssertEqual(session.status, .failed("Unsupported signaling protocol \"ntfy\""))
     }
 
     // MARK: - URI extraction

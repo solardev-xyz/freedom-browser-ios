@@ -3,8 +3,9 @@ import UIKit
 import WebKit
 
 /// `OpenLVSessionEngine` implementation #1: a hidden 1×1 WKWebView
-/// running the upstream openlv JS SDK (`openlv.esm.js`, the same bundle
-/// the desktop browser vendors) behind a thin shim (`OpenLVShim.js`)
+/// running the upstream openlv JS SDK (`openlv.iife.js`, built by
+/// freedom-browser's scripts/bundle-openlv.js in the same run as the
+/// desktop's `openlv.esm.js`) behind a thin shim (`OpenLVShim.js`)
 /// that mirrors the desktop bridge page but round-trips requests over
 /// `window.webkit.messageHandlers` instead of `window.ethereum`.
 ///
