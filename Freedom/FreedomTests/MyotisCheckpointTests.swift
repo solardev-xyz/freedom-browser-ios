@@ -509,7 +509,7 @@ final class MyotisCheckpointTests: XCTestCase {
         let body = try JSONSerialization.jsonObject(with: XCTUnwrap(fetcher.lastPostBody)) as? [String: Any]
         XCTAssertEqual(body?["method"] as? String, "eth_getBlockByNumber")
         XCTAssertEqual(body?["version"] as? Int, 3 * 65536)
-        XCTAssertEqual(ColibriDiskStorage.proofRequestVersion, 3 * 65536, "tracks the pinned package version")
+        XCTAssertEqual(ColibriDiskStorage.proofRequestVersion, 3 * 65536 + 2 * 256 + 4, "tracks the pinned package version (3.2.4)")
         XCTAssertEqual(body?["zk_proof"] as? Bool, true)
     }
 
