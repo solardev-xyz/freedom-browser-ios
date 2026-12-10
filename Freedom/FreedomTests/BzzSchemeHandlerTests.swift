@@ -67,8 +67,8 @@ final class BzzSchemeHandlerTests: XCTestCase {
 
     // MARK: - Guards
 
-    /// ant v0.5.80+ answers 502 "no peers available" at once while its
-    /// node warms up; only that answer earns the longer wait.
+    /// ant answers 502 "no peers available" at once while its node has
+    /// no servable peer yet; only that answer earns the longer wait.
     func testNoPeersAnswerMeansTheNodeIsWarmingUp() {
         let noPeers = Data(#"{"code":502,"message":"no peers available; wait for handshakes to complete"}"#.utf8)
         XCTAssertTrue(BzzSchemeHandler.isWaitingForPeers(status: 502, body: noPeers))
