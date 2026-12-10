@@ -46,7 +46,7 @@ struct AboutView: View {
                         Label("Open-source licences", systemImage: "doc.text")
                     }
                 } footer: {
-                    Text("\(inventory.swiftPackages.count) Swift packages, \(inventory.rustCrates.count) Rust crates in FreedomMobile \(inventory.ffiTag), \(inventory.filterLists.count) filter lists. Inventory generated \(inventory.generated).")
+                    Text("\(inventory.swiftPackages.count) Swift packages, \(inventory.rustCrates.count) Rust crates in FreedomMobile \(inventory.ffiTag), \(inventory.jsLibraries.count) JavaScript libraries, \(inventory.filterLists.count) filter lists. Inventory generated \(inventory.generated).")
                 }
             } else {
                 Section {
@@ -87,6 +87,7 @@ struct LicensesView: View {
         List {
             if let inventory {
                 section("Components", inventory.components)
+                section("JavaScript libraries", inventory.jsLibraries)
                 section("Filter lists", inventory.filterLists)
                 section("Swift packages", inventory.swiftPackages)
                 section("Rust crates (FreedomMobile \(inventory.ffiTag))", inventory.rustCrates)

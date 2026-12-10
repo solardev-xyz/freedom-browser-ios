@@ -3,8 +3,9 @@ import XCTest
 
 /// The bundled licence inventory matches what the app actually ships:
 /// the FreedomMobile pin, every Swift package in Package.resolved, a
-/// text for every licence a Rust crate names. Regenerate with
-/// `scripts/licenses/generate.py` when this fails after a bump.
+/// text for every licence a Rust crate names, the openlv bundle's
+/// version. Regenerate with `scripts/licenses/generate.py` when this
+/// fails after a bump.
 final class LicensesTests: XCTestCase {
     private var repoRoot: URL {
         URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -17,6 +18,28 @@ final class LicensesTests: XCTestCase {
         XCTAssertEqual(inventory.ffiTag, String(pinned), "regenerate licenses.json for the new FreedomMobile pin")
         XCTAssertGreaterThan(inventory.rustCrates.count, 500)
         XCTAssertEqual(inventory.components.map(\.name).count, 4)
+    }
+
+    func testInventoryMatchesTheOpenLVBundle() throws {
+        let inventory = try LicenseInventory.load()
+        let bundle = try String(contentsOf: repoRoot.appendingPathComponent("Freedom/Freedom/Wallet/OpenLV/openlv.iife.js"), encoding: .utf8)
+        let bundled = try XCTUnwrap(bundle.prefix(600).firstMatch(of: /@openlv\/session@([0-9][0-9A-Za-z.\-]*)/)?.1)
+        let openlv = try XCTUnwrap(inventory.entry(id: "js:openlv"))
+        XCTAssertEqual(openlv.version, String(bundled), "regenerate licenses.json (JS_LIBRARIES) for the new openlv.iife.js")
+        XCTAssertEqual(inventory.jsLibraries.map(\.id), [
+            "js:openlv", "js:websocket-mqtt", "js:noble-ciphers", "js:noble-curves", "js:noble-hashes",
+            "js:eventemitter3", "js:ts-pattern",
+        ])
+        for library in inventory.jsLibraries {
+            XCTAssertNotNil(library.copyright, library.id)
+            XCTAssertFalse(inventory.texts(for: library).isEmpty, "no text for \(library.id)")
+        }
+        for id in ["js:openlv", "js:websocket-mqtt"] {
+            // The LGPL-3.0 adds permissions to the GPL-3.0; both texts ship.
+            let entry = try XCTUnwrap(inventory.entry(id: id))
+            XCTAssertEqual(inventory.texts(for: entry).map(\.title),
+                           ["GNU LESSER GENERAL PUBLIC LICENSE", "GNU GENERAL PUBLIC LICENSE"], id)
+        }
     }
 
     func testEverySwiftPackageIsListed() throws {
