@@ -12,9 +12,13 @@ Sources, all read at generation time:
     Myotis): LICENSE/NOTICE files fetched from GitHub at the pinned tags.
   - Filter lists, uBlock's scriptlets: Resources/adblock/metadata.json.
   - Public Suffix List: the header of Resources/public_suffix_list.dat.
+  - JavaScript libraries in Wallet/OpenLV/openlv.iife.js: the
+    JS_LIBRARIES table, checked against the bundle's banner; licence
+    files fetched from GitHub at each version's tag.
   - SPDX licence texts for every id a crate names, from the SPDX list.
 
-Run after a FreedomMobile pin bump or a Swift package change:
+Run after a FreedomMobile pin bump, a Swift package change or a new
+openlv.iife.js:
   scripts/licenses/generate.py --ffi ../freedom-mobile-ffi \
       --checkouts ~/Library/Developer/Xcode/DerivedData/Freedom-*/SourcePackages/checkouts
 `LicensesTests` fails when the inventory drifts from the pins.
@@ -41,6 +45,42 @@ COMPONENTS = [
      [], "solardev-xyz/heartwood"),  # libradicle ships no LICENSE file; Heartwood's apply to the linked code
     ("Myotis (Ethereum light client)", "myotis-bls", "biafra23/myotis", "Apache-2.0",
      "Copyright 2026 Dirk Jäckel", ["LICENSE", "NOTICE"], None),
+]
+
+OPENLV_BUNDLE = os.path.join(ROOT, "Freedom/Freedom/Wallet/OpenLV/openlv.iife.js")
+OPENLV_BUNDLE_IN_APP = "Wallet/OpenLV/openlv.iife.js"
+EMBEDDED = f"Embedded in {OPENLV_BUNDLE_IN_APP}, the wallet's phone-pairing library, as a dependency of OpenLV."
+
+# Every npm package with code in openlv.iife.js, which freedom-browser's
+# scripts/bundle-openlv.js builds. After re-vendoring the bundle, rebuild
+# it there with esbuild's `metafile: true` and list the package.json of
+# every input with bytes in the output; js_libraries() fails if the
+# openlv version below no longer matches the bundle's banner.
+JS_LIBRARIES = [
+    # id, name, version, repo, licence, copyright, (licence file, tag) or None for the SPDX texts, note
+    ("openlv", "OpenLV (@openlv/core, session, signaling, transport)", "0.2.0", "open-lavatory/open-lavatory",
+     "LGPL-3.0-only", "Copyright (c) Open-Lavatory contributors", None,
+     f"Shipped as {OPENLV_BUNDLE_IN_APP}, a single generated file in the app that contains no Freedom code; "
+     "it runs in its own hidden web view and talks to the app through messages. To use a modified version "
+     "of the library (LGPL-3.0 section 4), replace that file in this app's source "
+     "(https://github.com/solardev-xyz/freedom-browser-ios) and rebuild, or re-run `npm run vendor:openlv` "
+     "in freedom-browser (https://github.com/solardev-xyz/freedom-browser) against your own build of the "
+     "upstream packages. The libraries it depends on are listed beside it."),
+    ("websocket-mqtt", "websocket-mqtt", "0.0.7", "v3xlabs/websocket-mqtt",
+     "LGPL-3.0", "Copyright (c) the websocket-mqtt contributors (v3xlabs)", None,
+     f"OpenLV's MQTT signalling backend, the only one Freedom uses; the GUN and ntfy backends are left out. "
+     f"Embedded in the same {OPENLV_BUNDLE_IN_APP} and replaceable the same way. Its package.json gives "
+     "the deprecated SPDX id LGPL-3.0, which SPDX defines as LGPL-3.0-only."),
+    ("noble-ciphers", "@noble/ciphers", "1.3.0", "paulmillr/noble-ciphers", "MIT",
+     "Copyright (c) 2022 Paul Miller (https://paulmillr.com); Copyright (c) 2016 Thomas Pornin", ("LICENSE", "1.3.0"), EMBEDDED),
+    ("noble-curves", "@noble/curves", "1.9.7", "paulmillr/noble-curves", "MIT",
+     "Copyright (c) 2022 Paul Miller (https://paulmillr.com)", ("LICENSE", "1.9.7"), EMBEDDED),
+    ("noble-hashes", "@noble/hashes", "1.8.0", "paulmillr/noble-hashes", "MIT",
+     "Copyright (c) 2022 Paul Miller (https://paulmillr.com)", ("LICENSE", "1.8.0"), EMBEDDED),
+    ("eventemitter3", "eventemitter3", "5.0.4", "primus/eventemitter3", "MIT",
+     "Copyright (c) 2014 Arnout Kazemier", ("LICENSE", "5.0.4"), EMBEDDED),
+    ("ts-pattern", "ts-pattern", "5.9.2", "gvergnaud/ts-pattern", "MIT",
+     "Copyright (c) 2021 Gabriel Vergnaud", ("LICENSE", "v5.9.2"), EMBEDDED),
 ]
 
 texts = {}  # id -> text
@@ -152,6 +192,23 @@ def components(versions):
                     "license": lic, "copyright": copyright_, "notice": notice, "textIDs": tids, "note": note})
     return out
 
+def js_libraries():
+    banner = open(OPENLV_BUNDLE, encoding="utf-8").read(600)
+    bundled = re.search(r"@openlv/session@([0-9][0-9A-Za-z.\-]*)", banner).group(1)
+    listed = next(v for i, _, v, *_ in JS_LIBRARIES if i == "openlv")
+    if bundled != listed:
+        sys.exit(f"openlv.iife.js is @openlv/session@{bundled}, JS_LIBRARIES lists {listed}: refresh the table")
+    out = []
+    for lid, name, version, repo, lic, copyright_, file_at_tag, note in JS_LIBRARIES:
+        if file_at_tag:
+            tids = [text_id(gh_file(repo, *file_at_tag))]
+        else:
+            # LGPL-3.0 supplements the GPL-3.0; both texts travel with it.
+            tids = [text_id(spdx_text("LGPL-3.0-only")), text_id(spdx_text("GPL-3.0-only"))]
+        out.append({"id": f"js:{lid}", "name": name, "version": version, "url": f"https://github.com/{repo}",
+                    "license": lic, "copyright": copyright_, "note": note, "textIDs": tids})
+    return out
+
 def filter_lists():
     meta = json.load(open(ADBLOCK))
     out = []
@@ -203,6 +260,7 @@ def main():
     comps = components(versions)
     swift = swift_packages(args.checkouts)
     lists = filter_lists()
+    js = js_libraries()
     spdx_needed = set()
     for c in crates: spdx_needed.update(spdx_ids(c["license"]))
     spdx_texts = {}
@@ -215,13 +273,13 @@ def main():
         "generated": date.today().isoformat(), "ffiTag": ffi_tag,
         "app": {"name": "Freedom", "url": "https://github.com/solardev-xyz/freedom-browser-ios",
                 "license": "Not yet chosen (README: TBD)"},
-        "components": comps, "swiftPackages": swift, "rustCrates": crates, "filterLists": lists,
+        "components": comps, "swiftPackages": swift, "rustCrates": crates, "filterLists": lists, "jsLibraries": js,
         "spdxTexts": spdx_texts, "texts": texts,
     }
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump(doc, f, ensure_ascii=False, indent=1, sort_keys=True)
     print(f"wrote {OUT}: {len(comps)} components, {len(swift)} Swift packages, {len(crates)} Rust crates, "
-          f"{len(lists)} filter lists, {len(texts)} texts ({os.path.getsize(OUT)//1024} KB)")
+          f"{len(lists)} filter lists, {len(js)} JavaScript libraries, {len(texts)} texts ({os.path.getsize(OUT)//1024} KB)")
 
 if __name__ == "__main__":
     main()
