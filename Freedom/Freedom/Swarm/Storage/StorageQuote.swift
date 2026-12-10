@@ -26,6 +26,11 @@ struct StorageQuote: Codable, Equatable {
     /// holds the xBZZ (then `xdaiRequired` is only the gas reserve).
     let neededBzz: String
     let neededBzzDisplay: String
+    /// Wei the xDAI→xBZZ swap sends (pool price plus a 5% buffer; "0"
+    /// when the wallet holds the xBZZ). Passed back as the buy's or
+    /// top-up's cap (ant v0.5.80): the swap never sends more, and one
+    /// that has become dearer is refused rather than paid.
+    let swapInput: String
     /// Swap input plus ant's fixed gas reserve: what the node wallet
     /// must hold. Not the plan's price — see `totalCostBzz`.
     let xdaiRequiredDisplay: String
@@ -45,6 +50,7 @@ struct StorageQuote: Codable, Equatable {
         case accountXdaiDisplay = "account_xdai_display"
         case neededBzz = "needed_bzz"
         case neededBzzDisplay = "needed_bzz_display"
+        case swapInput = "swap_input"
         case xdaiRequiredDisplay = "xdai_required_display"
         case xdaiToSendDisplay = "xdai_to_send_display"
         case sufficientFunds = "sufficient_funds"
@@ -69,6 +75,9 @@ struct SettlementDeposit: Codable, Equatable {
     let targetBzz: String
     let shortfallBzz: String
     let needsTopUp: Bool
+    /// Wei the top-up's xDAI→xBZZ swap sends; the cap passed back to
+    /// `ant_storage_settlement_topup` ("0": deposit held xBZZ only).
+    let swapInput: String
     let xdaiToSendDisplay: String
     let sufficientFunds: Bool
 
@@ -78,6 +87,7 @@ struct SettlementDeposit: Codable, Equatable {
         case targetBzz = "target_bzz"
         case shortfallBzz = "shortfall_bzz"
         case needsTopUp = "needs_top_up"
+        case swapInput = "swap_input"
         case xdaiToSendDisplay = "xdai_to_send_display"
         case sufficientFunds = "sufficient_funds"
     }

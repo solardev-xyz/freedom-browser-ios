@@ -43,7 +43,7 @@ COMPONENTS = [
     ("libradicle (Radicle node)", "libradicle", "solardev-xyz/libradicle", "MIT OR Apache-2.0",
      "Copyright (c) solardev-xyz contributors. Statically links Radicle Heartwood (MIT OR Apache-2.0), https://github.com/solardev-xyz/heartwood",
      [], "solardev-xyz/heartwood"),  # libradicle ships no LICENSE file; Heartwood's apply to the linked code
-    ("Myotis (Ethereum light client)", "myotis-bls", "biafra23/myotis", "Apache-2.0",
+    ("Myotis (Ethereum light client)", "myotis-bls", "VesperBats/myotis", "Apache-2.0",
      "Copyright 2026 Dirk Jäckel", ["LICENSE", "NOTICE"], None),
 ]
 

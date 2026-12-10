@@ -500,9 +500,16 @@ public final class SwarmNode {
 
     /// Buy and activate a plan funded only with xDAI held by the node
     /// wallet. Submits real transactions and blocks until they confirm.
-    public func storageBuyXdai(depth: UInt8, amountPerChunk: String, immutable: Bool) async throws -> String {
+    /// `maxXdaiWei` caps the xDAI→xBZZ swap: the `swap_input` of the
+    /// quote the user approved (ant refuses a swap that has since become
+    /// dearer instead of spending more).
+    public func storageBuyXdai(depth: UInt8, amountPerChunk: String, immutable: Bool, maxXdaiWei: String) async throws -> String {
         try await storageCall { handle, rpc, err in
-            amountPerChunk.withCString { ant_storage_buy_xdai(handle, rpc, depth, $0, immutable ? 1 : 0, err) }
+            amountPerChunk.withCString { amount in
+                maxXdaiWei.withCString { cap in
+                    ant_storage_buy_xdai(handle, rpc, depth, amount, immutable ? 1 : 0, cap, err)
+                }
+            }
         }
     }
 
@@ -510,9 +517,13 @@ public final class SwarmNode {
         try await storageCall { handle, rpc, err in ant_storage_topup_quote(handle, rpc, days, err) }
     }
 
-    public func storageTopupXdai(amountPerChunk: String) async throws -> String {
+    /// Extend the connected plan; `maxXdaiWei` is the approved top-up
+    /// quote's `swap_input`, as for `storageBuyXdai`.
+    public func storageTopupXdai(amountPerChunk: String, maxXdaiWei: String) async throws -> String {
         try await storageCall { handle, rpc, err in
-            amountPerChunk.withCString { ant_storage_topup_xdai(handle, rpc, $0, err) }
+            amountPerChunk.withCString { amount in
+                maxXdaiWei.withCString { cap in ant_storage_topup_xdai(handle, rpc, amount, cap, err) }
+            }
         }
     }
 
@@ -534,9 +545,13 @@ public final class SwarmNode {
     }
 
     /// Fund the chequebook up to the settlement target from xDAI. Real
-    /// transactions; blocks until confirmed.
-    public func settlementTopup() async throws -> String {
-        try await storageCall { handle, rpc, err in ant_storage_settlement_topup(handle, rpc, err) }
+    /// transactions; blocks until confirmed. `maxXdaiWei` is the
+    /// `swap_input` of the deposit status the user acted on ("0" allows
+    /// no swap: only xBZZ the wallet already holds is deposited).
+    public func settlementTopup(maxXdaiWei: String) async throws -> String {
+        try await storageCall { handle, rpc, err in
+            maxXdaiWei.withCString { ant_storage_settlement_topup(handle, rpc, $0, err) }
+        }
     }
 
     /// Run one `ant_storage_*` call off the main actor with the live

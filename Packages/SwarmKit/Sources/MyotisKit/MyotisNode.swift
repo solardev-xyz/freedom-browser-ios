@@ -227,7 +227,15 @@ public final class MyotisNode {
     /// `{"status":"rejected","reason"}` (see `MyotisBroadcastOutcome`),
     /// and new exports (`*_tx_json`, access lists, Tor dirs, DNS
     /// discovery, ENS ownership) are not used here.
-    public static let expectedABI: Int32 = 45
+    /// 46–62 (v0.1.16–v0.1.25) are additive too: status gains
+    /// `dataUsage`, `networkMetering` and `checkpointAlarm`, account and
+    /// call results gain `blockHash`, a transaction signed for another
+    /// chain is refused with a permanent `{"error","code":-32602}`, and
+    /// the new exports (proofs, simulate/trace, address history, network
+    /// metering, checkpointz re-anchoring, listen ports) are not used
+    /// here. The anchor marker and snapshot format are unchanged, so
+    /// `MyotisGenerationStore.nativeCheckpointApi` stays 26.
+    public static let expectedABI: Int32 = 62
 
     /// Host seed pins per network (see `MyotisSeedPins`): set before
     /// `start()`. Every engine boot — start and every recovery relaunch —

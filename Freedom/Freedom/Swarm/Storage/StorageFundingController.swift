@@ -7,15 +7,17 @@ private let log = Logger(subsystem: "com.browser.Freedom", category: "StorageFun
 
 /// The node-side storage calls the funding flow needs, as closures so
 /// the flow can be driven in tests without a node. Production wraps
-/// `SwarmNode`'s `ant_storage_*` calls.
+/// `SwarmNode`'s `ant_storage_*` calls. Every call that may swap xDAI
+/// for xBZZ takes `maxXdaiWei`, the `swapInput` of the quote or deposit
+/// status the user saw: ant never swaps more than that.
 struct StorageFFI {
     var quote: @MainActor (_ depth: UInt8, _ days: UInt64) async throws -> StorageQuote
-    var buy: @MainActor (_ depth: UInt8, _ amountPerChunk: String, _ immutable: Bool) async throws -> Void
+    var buy: @MainActor (_ depth: UInt8, _ amountPerChunk: String, _ immutable: Bool, _ maxXdaiWei: String) async throws -> Void
     var topupQuote: @MainActor (_ days: UInt64) async throws -> StorageQuote
-    var topup: @MainActor (_ amountPerChunk: String) async throws -> Void
+    var topup: @MainActor (_ amountPerChunk: String, _ maxXdaiWei: String) async throws -> Void
     var status: @MainActor () async throws -> StorageStatus
     var settlementDeposit: @MainActor () async throws -> SettlementDeposit
-    var settlementTopup: @MainActor () async throws -> SettlementDeposit
+    var settlementTopup: @MainActor (_ maxXdaiWei: String) async throws -> SettlementDeposit
     /// `ant_deploy_chequebook`: deploy or adopt the chequebook and
     /// switch settlement on. Returns the address.
     var deployChequebook: @MainActor () async throws -> String
@@ -24,12 +26,14 @@ struct StorageFFI {
     static func live(_ node: SwarmNode) -> StorageFFI {
         StorageFFI(
             quote: { depth, days in try StorageQuote.decode(try await node.storageQuote(depth: depth, days: days)) },
-            buy: { depth, amount, immutable in _ = try await node.storageBuyXdai(depth: depth, amountPerChunk: amount, immutable: immutable) },
+            buy: { depth, amount, immutable, cap in
+                _ = try await node.storageBuyXdai(depth: depth, amountPerChunk: amount, immutable: immutable, maxXdaiWei: cap)
+            },
             topupQuote: { days in try StorageQuote.decode(try await node.storageTopupQuote(days: days)) },
-            topup: { amount in _ = try await node.storageTopupXdai(amountPerChunk: amount) },
+            topup: { amount, cap in _ = try await node.storageTopupXdai(amountPerChunk: amount, maxXdaiWei: cap) },
             status: { try StorageStatus.decode(try await node.storageStatus()) },
             settlementDeposit: { try SettlementDeposit.decode(try await node.settlementDeposit()) },
-            settlementTopup: { try SettlementDeposit.decode(try await node.settlementTopup()) },
+            settlementTopup: { cap in try SettlementDeposit.decode(try await node.settlementTopup(maxXdaiWei: cap)) },
             deployChequebook: { try await node.deployChequebook() }
         )
     }
@@ -207,6 +211,9 @@ final class StorageFundingController {
 
     /// Run the buy / top-up once the node wallet holds enough. The
     /// manual "Activate" button calls this too (retry after a failure).
+    /// The swap is capped at the shown quote's `swapInput`; if the pool
+    /// price has moved past it ant refuses, and the payment step's next
+    /// re-quote shows the new price.
     func activate() async {
         guard !isActivating, let purchase, let quote else { return }
         isActivating = true
@@ -218,9 +225,9 @@ final class StorageFundingController {
         do {
             switch purchase {
             case .buy(let plan):
-                try await ffi.buy(plan.depth, quote.amountPerChunk, Self.immutable)
+                try await ffi.buy(plan.depth, quote.amountPerChunk, Self.immutable, quote.swapInput)
             case .extend:
-                try await ffi.topup(quote.amountPerChunk)
+                try await ffi.topup(quote.amountPerChunk, quote.swapInput)
             }
             step = .done
             log.info("storage \(String(describing: purchase), privacy: .public) activated")
@@ -244,14 +251,22 @@ final class StorageFundingController {
         deposit = try? await ffi.settlementDeposit()
     }
 
-    /// Fund the chequebook's settlement deposit from xDAI the node holds.
+    /// Fund the chequebook's settlement deposit from xDAI the node holds,
+    /// swapping at most the shown status's `swapInput` (read first if
+    /// none is shown yet).
     func topUpDeposit() async {
         guard !isToppingUpDeposit else { return }
         isToppingUpDeposit = true
         depositError = nil
         defer { isToppingUpDeposit = false }
         do {
-            deposit = try await ffi.settlementTopup()
+            let shown: SettlementDeposit
+            if let deposit {
+                shown = deposit
+            } else {
+                shown = try await ffi.settlementDeposit()
+            }
+            deposit = try await ffi.settlementTopup(shown.swapInput)
         } catch {
             depositError = error.localizedDescription
         }

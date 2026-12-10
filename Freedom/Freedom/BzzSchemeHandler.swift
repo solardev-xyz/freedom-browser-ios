@@ -142,6 +142,24 @@ final class BzzSchemeHandler: NSObject, WKURLSchemeHandler {
 
     /// Backoff before retry attempts (attempt 0 fires immediately).
     private static let retryBackoff: [UInt64] = [400_000_000, 1_200_000_000] // 0.4s, 1.2s
+    /// How long to keep polling while the node says it has no peers yet,
+    /// and how often. Separate from (and not counted against) the retry
+    /// attempts above.
+    static let peerWarmupBudget: TimeInterval = 20
+    private static let peerWarmupPoll: UInt64 = 500_000_000 // 0.5s
+
+    /// ant (v0.5.80+) answers at once with `502 {"message":"no peers
+    /// available; wait for handshakes to complete"}` while its node has no
+    /// connected peer. Right after an app update that lasted ~12 s on a
+    /// simulator, until the node had saved a peer cache of its own (the
+    /// v0.5.71 node had peers within ~2 s). That is a node warming up,
+    /// not a failed retrieval, so the
+    /// fetch keeps waiting (bounded by `peerWarmupBudget`) rather than
+    /// spending its two quick retries and showing an error page.
+    static func isWaitingForPeers(status: Int, body: Data) -> Bool {
+        guard status == 502 else { return false }
+        return String(decoding: body.prefix(512), as: UTF8.self).contains("no peers available")
+    }
 
     /// A Bee port can momentarily refuse or stall — most acutely right
     /// after an iOS foreground transition, while the in-process node
@@ -167,13 +185,18 @@ final class BzzSchemeHandler: NSObject, WKURLSchemeHandler {
     ) async {
         defer { fetches.removeValue(forKey: key) }
         let attempts = Self.retryBackoff.count + 1
+        let started = Date()
         var lastFailure: (code: Int, kind: SchemeHandlerErrorPage.Kind)?
-        for attempt in 0..<attempts {
+        var attempt = 0
+        var justPolled = false
+        while attempt < attempts {
             if fetch.cancelled { return }
-            if attempt > 0 {
+            if attempt > 0, !justPolled {
                 try? await Task.sleep(nanoseconds: Self.retryBackoff[attempt - 1])
                 if fetch.cancelled { return }
             }
+            justPolled = false
+            attempt += 1
             do {
                 var request = URLRequest(url: upstreamURL)
                 request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -191,6 +214,16 @@ final class BzzSchemeHandler: NSObject, WKURLSchemeHandler {
                         code: String(http.statusCode),
                         message: nil
                     ))
+                    if Self.isWaitingForPeers(status: http.statusCode, body: data),
+                       Date().timeIntervalSince(started) < Self.peerWarmupBudget {
+                        // A warm-up poll is not a retry: give the attempt
+                        // back and skip its backoff (we just waited).
+                        attempt -= 1
+                        justPolled = true
+                        try? await Task.sleep(nanoseconds: Self.peerWarmupPoll)
+                        if fetch.cancelled { return }
+                        continue
+                    }
                     continue
                 }
                 deliver(data: data, http: http, responseURL: responseURL, task: task)
