@@ -223,7 +223,7 @@ enum ColibriDiskStorage {
     /// state costs verified resolution entirely.
     /// The pinned colibri-stateless-swift version. Also drives the
     /// proof-request `version` field for checkpoint recovery (below).
-    static let packageVersion = "3.0.0"
+    static let packageVersion = "3.2.4"
     private static let storageFormatVersion = packageVersion
 
     /// The encoded client version a remote prover routes proof formats
