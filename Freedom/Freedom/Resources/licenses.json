@@ -17,7 +17,7 @@
     "cfc7749b96f63bd3"
    ],
    "url": "https://github.com/freedom-hq/ant",
-   "version": "0.5.71"
+   "version": "0.5.81"
   },
   {
    "copyright": "Copyright (c) 2026 Freedom IPFS contributors",
@@ -31,7 +31,7 @@
     "fc42cd60b58eaad2"
    ],
    "url": "https://github.com/solardev-xyz/freedom-ipfs",
-   "version": "0.4.5"
+   "version": "0.4.6"
   },
   {
    "copyright": "Copyright (c) solardev-xyz contributors. Statically links Radicle Heartwood (MIT OR Apache-2.0), https://github.com/solardev-xyz/heartwood",
@@ -57,11 +57,11 @@
    "textIDs": [
     "0b095393e69f63ca"
    ],
-   "url": "https://github.com/biafra23/myotis",
-   "version": "0.1.15"
+   "url": "https://github.com/VesperBats/myotis",
+   "version": "0.1.25"
   }
  ],
- "ffiTag": "v0.12.19",
+ "ffiTag": "v0.13.0",
  "filterLists": [
   {
    "copyright": "Copyright (c) The EasyList authors",
@@ -143,7 +143,7 @@
    "version": "6cd82aff889e"
   }
  ],
- "generated": "2026-10-16",
+ "generated": "2026-12-10",
  "jsLibraries": [
   {
    "copyright": "Copyright (c) Open-Lavatory contributors",
@@ -262,6 +262,13 @@
    "version": "0.8.4"
   },
   {
+   "id": "rust:aes@0.9.4",
+   "license": "MIT OR Apache-2.0",
+   "name": "aes",
+   "url": "https://github.com/RustCrypto/block-ciphers",
+   "version": "0.9.4"
+  },
+  {
    "id": "rust:aes-gcm@0.10.3",
    "license": "Apache-2.0 OR MIT",
    "name": "aes-gcm",
@@ -339,18 +346,18 @@
    "version": "1.6.1"
   },
   {
-   "id": "rust:alloy-rlp@0.3.16",
+   "id": "rust:alloy-rlp@0.3.17",
    "license": "MIT OR Apache-2.0",
    "name": "alloy-rlp",
    "url": "https://github.com/alloy-rs/rlp",
-   "version": "0.3.16"
+   "version": "0.3.17"
   },
   {
-   "id": "rust:alloy-rlp-derive@0.3.16",
+   "id": "rust:alloy-rlp-derive@0.3.17",
    "license": "MIT OR Apache-2.0",
    "name": "alloy-rlp-derive",
    "url": "https://github.com/alloy-rs/rlp",
-   "version": "0.3.16"
+   "version": "0.3.17"
   },
   {
    "id": "rust:alloy-serde@2.4.1",
@@ -416,67 +423,67 @@
    "version": "1.1.5"
   },
   {
-   "id": "rust:ant-chain@0.5.71",
+   "id": "rust:ant-chain@0.5.81",
    "license": "MIT OR Apache-2.0",
    "name": "ant-chain",
    "url": null,
-   "version": "0.5.71"
+   "version": "0.5.81"
   },
   {
-   "id": "rust:ant-control@0.5.71",
+   "id": "rust:ant-control@0.5.81",
    "license": "MIT OR Apache-2.0",
    "name": "ant-control",
    "url": null,
-   "version": "0.5.71"
+   "version": "0.5.81"
   },
   {
-   "id": "rust:ant-crypto@0.5.71",
+   "id": "rust:ant-crypto@0.5.81",
    "license": "MIT OR Apache-2.0",
    "name": "ant-crypto",
    "url": null,
-   "version": "0.5.71"
+   "version": "0.5.81"
   },
   {
-   "id": "rust:ant-ffi@0.5.71",
+   "id": "rust:ant-ffi@0.5.81",
    "license": "MIT OR Apache-2.0",
    "name": "ant-ffi",
    "url": null,
-   "version": "0.5.71"
+   "version": "0.5.81"
   },
   {
-   "id": "rust:ant-gateway@0.5.71",
+   "id": "rust:ant-gateway@0.5.81",
    "license": "MIT OR Apache-2.0",
    "name": "ant-gateway",
    "url": null,
-   "version": "0.5.71"
+   "version": "0.5.81"
   },
   {
-   "id": "rust:ant-node@0.5.71",
+   "id": "rust:ant-node@0.5.81",
    "license": "MIT OR Apache-2.0",
    "name": "ant-node",
    "url": null,
-   "version": "0.5.71"
+   "version": "0.5.81"
   },
   {
-   "id": "rust:ant-p2p@0.5.71",
+   "id": "rust:ant-p2p@0.5.81",
    "license": "MIT OR Apache-2.0",
    "name": "ant-p2p",
    "url": null,
-   "version": "0.5.71"
+   "version": "0.5.81"
   },
   {
-   "id": "rust:ant-postage@0.5.71",
+   "id": "rust:ant-postage@0.5.81",
    "license": "MIT OR Apache-2.0",
    "name": "ant-postage",
    "url": null,
-   "version": "0.5.71"
+   "version": "0.5.81"
   },
   {
-   "id": "rust:ant-retrieval@0.5.71",
+   "id": "rust:ant-retrieval@0.5.81",
    "license": "MIT OR Apache-2.0",
    "name": "ant-retrieval",
    "url": null,
-   "version": "0.5.71"
+   "version": "0.5.81"
   },
   {
    "id": "rust:anyhow@1.0.104",
@@ -766,11 +773,11 @@
    "version": "2.5.0"
   },
   {
-   "id": "rust:async-trait@0.1.89",
+   "id": "rust:async-trait@0.1.92",
    "license": "MIT OR Apache-2.0",
    "name": "async-trait",
    "url": "https://github.com/dtolnay/async-trait",
-   "version": "0.1.89"
+   "version": "0.1.92"
   },
   {
    "id": "rust:asynchronous-codec@0.7.0",
@@ -1165,6 +1172,13 @@
    "version": "0.4.4"
   },
   {
+   "id": "rust:cipher@0.5.2",
+   "license": "MIT OR Apache-2.0",
+   "name": "cipher",
+   "url": "https://github.com/RustCrypto/traits",
+   "version": "0.5.2"
+  },
+  {
    "id": "rust:clap@4.6.6",
    "license": "MIT OR Apache-2.0",
    "name": "clap",
@@ -1284,6 +1298,13 @@
    "version": "0.8.7"
   },
   {
+   "id": "rust:cpubits@0.1.1",
+   "license": "MIT OR Apache-2.0",
+   "name": "cpubits",
+   "url": "https://github.com/RustCrypto/utils",
+   "version": "0.1.1"
+  },
+  {
    "id": "rust:cpufeatures@0.2.17",
    "license": "MIT OR Apache-2.0",
    "name": "cpufeatures",
@@ -1373,6 +1394,13 @@
    "name": "crypto-common",
    "url": "https://github.com/RustCrypto/traits",
    "version": "0.2.2"
+  },
+  {
+   "id": "rust:ctr@0.10.1",
+   "license": "MIT OR Apache-2.0",
+   "name": "ctr",
+   "url": "https://github.com/RustCrypto/block-modes",
+   "version": "0.10.1"
   },
   {
    "id": "rust:ctr@0.9.2",
@@ -1823,60 +1851,60 @@
    "version": "1.2.2"
   },
   {
-   "id": "rust:freedom-ipfs-core@0.4.5",
+   "id": "rust:freedom-ipfs-core@0.4.6",
    "license": "MIT OR Apache-2.0",
    "name": "freedom-ipfs-core",
    "url": "https://github.com/solardev-xyz/freedom-ipfs",
-   "version": "0.4.5"
+   "version": "0.4.6"
   },
   {
-   "id": "rust:freedom-ipfs-gateway@0.4.5",
+   "id": "rust:freedom-ipfs-gateway@0.4.6",
    "license": "MIT OR Apache-2.0",
    "name": "freedom-ipfs-gateway",
    "url": "https://github.com/solardev-xyz/freedom-ipfs",
-   "version": "0.4.5"
+   "version": "0.4.6"
   },
   {
-   "id": "rust:freedom-ipfs-mobile@0.4.5",
+   "id": "rust:freedom-ipfs-mobile@0.4.6",
    "license": "MIT OR Apache-2.0",
    "name": "freedom-ipfs-mobile",
    "url": "https://github.com/solardev-xyz/freedom-ipfs",
-   "version": "0.4.5"
+   "version": "0.4.6"
   },
   {
-   "id": "rust:freedom-ipfs-namesys@0.4.5",
+   "id": "rust:freedom-ipfs-namesys@0.4.6",
    "license": "MIT OR Apache-2.0",
    "name": "freedom-ipfs-namesys",
    "url": "https://github.com/solardev-xyz/freedom-ipfs",
-   "version": "0.4.5"
+   "version": "0.4.6"
   },
   {
-   "id": "rust:freedom-ipfs-retrieval@0.4.5",
+   "id": "rust:freedom-ipfs-retrieval@0.4.6",
    "license": "MIT OR Apache-2.0",
    "name": "freedom-ipfs-retrieval",
    "url": "https://github.com/solardev-xyz/freedom-ipfs",
-   "version": "0.4.5"
+   "version": "0.4.6"
   },
   {
-   "id": "rust:freedom-ipfs-routing@0.4.5",
+   "id": "rust:freedom-ipfs-routing@0.4.6",
    "license": "MIT OR Apache-2.0",
    "name": "freedom-ipfs-routing",
    "url": "https://github.com/solardev-xyz/freedom-ipfs",
-   "version": "0.4.5"
+   "version": "0.4.6"
   },
   {
-   "id": "rust:freedom-ipfs-store@0.4.5",
+   "id": "rust:freedom-ipfs-store@0.4.6",
    "license": "MIT OR Apache-2.0",
    "name": "freedom-ipfs-store",
    "url": "https://github.com/solardev-xyz/freedom-ipfs",
-   "version": "0.4.5"
+   "version": "0.4.6"
   },
   {
-   "id": "rust:freedom-ipfs-unixfs@0.4.5",
+   "id": "rust:freedom-ipfs-unixfs@0.4.6",
    "license": "MIT OR Apache-2.0",
    "name": "freedom-ipfs-unixfs",
    "url": "https://github.com/solardev-xyz/freedom-ipfs",
-   "version": "0.4.5"
+   "version": "0.4.6"
   },
   {
    "id": "rust:fs-err@3.3.1",
@@ -1900,11 +1928,11 @@
    "version": "2.0.0"
   },
   {
-   "id": "rust:futures@0.3.32",
+   "id": "rust:futures@0.3.34",
    "license": "MIT OR Apache-2.0",
    "name": "futures",
    "url": "https://github.com/rust-lang/futures-rs",
-   "version": "0.3.32"
+   "version": "0.3.34"
   },
   {
    "id": "rust:futures-bounded@0.2.4",
@@ -2313,11 +2341,11 @@
    "version": "0.13.0"
   },
   {
-   "id": "rust:h2@0.4.15",
+   "id": "rust:h2@0.4.21",
    "license": "MIT",
    "name": "h2",
    "url": "https://github.com/hyperium/h2",
-   "version": "0.4.15"
+   "version": "0.4.21"
   },
   {
    "id": "rust:hash32@0.3.1",
@@ -2647,6 +2675,13 @@
    "name": "inout",
    "url": "https://github.com/RustCrypto/utils",
    "version": "0.1.4"
+  },
+  {
+   "id": "rust:inout@0.2.2",
+   "license": "MIT OR Apache-2.0",
+   "name": "inout",
+   "url": "https://github.com/RustCrypto/utils",
+   "version": "0.2.2"
   },
   {
    "id": "rust:instant@0.1.13",
@@ -3181,53 +3216,60 @@
    "version": "0.13.0"
   },
   {
-   "id": "rust:myotis-bls@0.1.15",
+   "id": "rust:myotis-addr1@0.1.25",
+   "license": "MIT OR Apache-2.0",
+   "name": "myotis-addr1",
+   "url": null,
+   "version": "0.1.25"
+  },
+  {
+   "id": "rust:myotis-bls@0.1.25",
    "license": "MIT OR Apache-2.0",
    "name": "myotis-bls",
    "url": null,
-   "version": "0.1.15"
+   "version": "0.1.25"
   },
   {
-   "id": "rust:myotis-consensus@0.1.15",
+   "id": "rust:myotis-consensus@0.1.25",
    "license": "MIT OR Apache-2.0",
    "name": "myotis-consensus",
    "url": null,
-   "version": "0.1.15"
+   "version": "0.1.25"
   },
   {
-   "id": "rust:myotis-core@0.1.15",
+   "id": "rust:myotis-core@0.1.25",
    "license": "MIT OR Apache-2.0",
    "name": "myotis-core",
    "url": null,
-   "version": "0.1.15"
+   "version": "0.1.25"
   },
   {
-   "id": "rust:myotis-engine@0.1.15",
+   "id": "rust:myotis-engine@0.1.25",
    "license": "MIT OR Apache-2.0",
    "name": "myotis-engine",
    "url": null,
-   "version": "0.1.15"
+   "version": "0.1.25"
   },
   {
-   "id": "rust:myotis-evm@0.1.15",
+   "id": "rust:myotis-evm@0.1.25",
    "license": "MIT OR Apache-2.0",
    "name": "myotis-evm",
    "url": null,
-   "version": "0.1.15"
+   "version": "0.1.25"
   },
   {
-   "id": "rust:myotis-net@0.1.15",
+   "id": "rust:myotis-net@0.1.25",
    "license": "MIT OR Apache-2.0",
    "name": "myotis-net",
    "url": null,
-   "version": "0.1.15"
+   "version": "0.1.25"
   },
   {
-   "id": "rust:myotis-wire@0.1.15",
+   "id": "rust:myotis-wire@0.1.25",
    "license": "MIT OR Apache-2.0",
    "name": "myotis-wire",
    "url": null,
-   "version": "0.1.15"
+   "version": "0.1.25"
   },
   {
    "id": "rust:nohash-hasher@0.2.0",
@@ -3524,11 +3566,11 @@
    "version": "1.1.13"
   },
   {
-   "id": "rust:pin-project-lite@0.2.17",
+   "id": "rust:pin-project-lite@0.2.19",
    "license": "Apache-2.0 OR MIT",
    "name": "pin-project-lite",
    "url": "https://github.com/taiki-e/pin-project-lite",
-   "version": "0.2.17"
+   "version": "0.2.19"
   },
   {
    "id": "rust:pkcs1@0.7.5",
@@ -4161,11 +4203,11 @@
    "version": "1.1.4"
   },
   {
-   "id": "rust:rustls@0.23.43",
+   "id": "rust:rustls@0.23.48",
    "license": "Apache-2.0 OR ISC OR MIT",
    "name": "rustls",
    "url": "https://github.com/rustls/rustls",
-   "version": "0.23.43"
+   "version": "0.23.48"
   },
   {
    "id": "rust:rustls-pki-types@1.15.1",
@@ -4532,18 +4574,18 @@
    "version": "0.3.3"
   },
   {
-   "id": "rust:snap@1.1.1",
+   "id": "rust:snap@1.1.2",
    "license": "BSD-3-Clause",
    "name": "snap",
    "url": "https://github.com/BurntSushi/rust-snappy",
-   "version": "1.1.1"
+   "version": "1.1.2"
   },
   {
-   "id": "rust:snow@0.9.6",
+   "id": "rust:snow@0.9.7",
    "license": "Apache-2.0 OR MIT",
    "name": "snow",
    "url": "https://github.com/mcginty/snow",
-   "version": "0.9.6"
+   "version": "0.9.7"
   },
   {
    "id": "rust:socket2@0.5.10",
@@ -4896,11 +4938,11 @@
    "version": "0.1.1"
   },
   {
-   "id": "rust:tokio@1.52.3",
+   "id": "rust:tokio@1.54.1",
    "license": "MIT",
    "name": "tokio",
    "url": "https://github.com/tokio-rs/tokio",
-   "version": "1.52.3"
+   "version": "1.54.1"
   },
   {
    "id": "rust:tokio-macros@2.7.2",
@@ -5127,60 +5169,60 @@
    "version": "0.2.6"
   },
   {
-   "id": "rust:uniffi@0.32.0",
+   "id": "rust:uniffi@0.32.2",
    "license": "MPL-2.0",
    "name": "uniffi",
    "url": "https://github.com/mozilla/uniffi-rs",
-   "version": "0.32.0"
+   "version": "0.32.2"
   },
   {
-   "id": "rust:uniffi_bindgen@0.32.0",
+   "id": "rust:uniffi_bindgen@0.32.2",
    "license": "MPL-2.0",
    "name": "uniffi_bindgen",
    "url": "https://github.com/mozilla/uniffi-rs",
-   "version": "0.32.0"
+   "version": "0.32.2"
   },
   {
-   "id": "rust:uniffi_core@0.32.0",
+   "id": "rust:uniffi_core@0.32.2",
    "license": "MPL-2.0",
    "name": "uniffi_core",
    "url": "https://github.com/mozilla/uniffi-rs",
-   "version": "0.32.0"
+   "version": "0.32.2"
   },
   {
-   "id": "rust:uniffi_internal_macros@0.32.0",
+   "id": "rust:uniffi_internal_macros@0.32.2",
    "license": "MPL-2.0",
    "name": "uniffi_internal_macros",
    "url": "https://github.com/mozilla/uniffi-rs",
-   "version": "0.32.0"
+   "version": "0.32.2"
   },
   {
-   "id": "rust:uniffi_macros@0.32.0",
+   "id": "rust:uniffi_macros@0.32.2",
    "license": "MPL-2.0",
    "name": "uniffi_macros",
    "url": "https://github.com/mozilla/uniffi-rs",
-   "version": "0.32.0"
+   "version": "0.32.2"
   },
   {
-   "id": "rust:uniffi_meta@0.32.0",
+   "id": "rust:uniffi_meta@0.32.2",
    "license": "MPL-2.0",
    "name": "uniffi_meta",
    "url": "https://github.com/mozilla/uniffi-rs",
-   "version": "0.32.0"
+   "version": "0.32.2"
   },
   {
-   "id": "rust:uniffi_pipeline@0.32.0",
+   "id": "rust:uniffi_pipeline@0.32.2",
    "license": "MPL-2.0",
    "name": "uniffi_pipeline",
    "url": "https://github.com/mozilla/uniffi-rs",
-   "version": "0.32.0"
+   "version": "0.32.2"
   },
   {
-   "id": "rust:uniffi_udl@0.32.0",
+   "id": "rust:uniffi_udl@0.32.2",
    "license": "MPL-2.0",
    "name": "uniffi_udl",
    "url": "https://github.com/mozilla/uniffi-rs",
-   "version": "0.32.0"
+   "version": "0.32.2"
   },
   {
    "id": "rust:universal-hash@0.5.1",
@@ -5295,11 +5337,11 @@
    "version": "0.26.11"
   },
   {
-   "id": "rust:webpki-roots@1.0.9",
+   "id": "rust:webpki-roots@1.0.11",
    "license": "CDLA-Permissive-2.0",
    "name": "webpki-roots",
    "url": "https://github.com/rustls/webpki-roots",
-   "version": "1.0.9"
+   "version": "1.0.11"
   },
   {
    "id": "rust:weedle2@5.0.0",

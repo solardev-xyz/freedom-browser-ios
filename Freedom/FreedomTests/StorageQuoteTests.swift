@@ -10,13 +10,14 @@ final class StorageQuoteTests: XCTestCase {
          "total_cost_bzz":"0.4343","settlement_deposit_plur":"10000000000000000","settlement_deposit_bzz":"1.0000",
          "capacity_bytes":1073741824,"account_bzz":"0","account_bzz_display":"0.0000","account_xdai":"0.05",
          "account_xdai_display":"0.0500","needed_bzz":"14343128064000000","needed_bzz_display":"1.4343",
-         "xdai_required":"0.5301","xdai_required_display":"0.5301","xdai_to_send":"0.4801",
+         "swap_input":"515100000000000000","xdai_required":"0.5301","xdai_required_display":"0.5301","xdai_to_send":"0.4801",
          "xdai_to_send_display":"0.4801","sufficient_funds":false}
         """
         let quote = try StorageQuote.decode(json)
         XCTAssertEqual(quote.depth, 20)
         XCTAssertEqual(quote.days, 30)
         XCTAssertEqual(quote.amountPerChunk, "4142000000")
+        XCTAssertEqual(quote.swapInput, "515100000000000000", "the buy's swap cap")
         XCTAssertEqual(quote.xdaiToSendDisplay, "0.4801")
         XCTAssertFalse(quote.sufficientFunds)
         XCTAssertTrue(quote.includesSettlementDeposit)
@@ -34,11 +35,12 @@ final class StorageQuoteTests: XCTestCase {
          "total_cost_bzz":"0.8686","settlement_deposit_plur":"0","settlement_deposit_bzz":"0.0000",
          "capacity_bytes":2147483648,"account_bzz":"50000000000000000","account_bzz_display":"5.0000","account_xdai":"0",
          "account_xdai_display":"0.0000","needed_bzz":"0","needed_bzz_display":"0.0000",
-         "xdai_required":"15000000000000000","xdai_required_display":"0.0150","xdai_to_send":"0.015",
+         "swap_input":"0","xdai_required":"15000000000000000","xdai_required_display":"0.0150","xdai_to_send":"0.015",
          "xdai_to_send_display":"0.0150","sufficient_funds":false}
         """
         let quote = try StorageQuote.decode(json)
         XCTAssertTrue(quote.coveredByNodeBzz)
+        XCTAssertEqual(quote.swapInput, "0", "nothing to swap: the cap allows none")
         XCTAssertEqual(StorageFundingView.sendLine(for: quote), "send 0.02 xDAI for fees")
         XCTAssertTrue(StorageFundingView.coverageLine(for: quote).hasPrefix("Your node already holds the 0.8686 xBZZ"))
     }
@@ -47,11 +49,12 @@ final class StorageQuoteTests: XCTestCase {
         let deposit = try SettlementDeposit.decode("""
         {"enabled":true,"chequebook":"0xabc","deposit_plur":"0","deposit_bzz":"0.0000","target_plur":"10000000000000000",
          "target_bzz":"1.0000","shortfall_plur":"10000000000000000","shortfall_bzz":"1.0000","needs_top_up":true,
-         "xdai_required":"0.4","xdai_required_display":"0.4000","xdai_to_send":"0.35","xdai_to_send_display":"0.3500",
+         "swap_input":"380000000000000000","xdai_required":"0.4","xdai_required_display":"0.4000","xdai_to_send":"0.35","xdai_to_send_display":"0.3500",
          "sufficient_funds":false}
         """)
         XCTAssertTrue(deposit.needsTopUp)
         XCTAssertEqual(deposit.shortfallBzz, "1.0000")
+        XCTAssertEqual(deposit.swapInput, "380000000000000000")
         let status = try StorageStatus.decode(#"{"enabled":true,"batch_id":"deadbeef","batch_depth":20}"#)
         XCTAssertEqual(status.batchID, "deadbeef")
         let off = try StorageStatus.decode(#"{"enabled":false}"#)

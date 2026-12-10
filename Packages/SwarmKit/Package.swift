@@ -25,8 +25,8 @@ let package = Package(
     ],
     targets: [
         // Combined Swarm + IPFS + Myotis Rust staticlib from
-        // solardev-xyz/freedom-mobile-ffi (built from ant v0.5.71 +
-        // freedom-ipfs v0.4.5 + myotis v0.1.15 + libradicle v0.8.0). SHA256 verified by
+        // solardev-xyz/freedom-mobile-ffi (built from ant v0.5.81 +
+        // freedom-ipfs v0.4.6 + myotis v0.1.25 + libradicle v0.8.0). SHA256 verified by
         // SwiftPM before unpacking; bumps require a new release tag +
         // checksum.
         // Local-path development override: comment out the URL/checksum
@@ -36,8 +36,8 @@ let package = Package(
         // `../freedom-mobile-ffi`.
         .binaryTarget(
             name: "FreedomMobile",
-            url: "https://github.com/solardev-xyz/freedom-mobile-ffi/releases/download/v0.12.19/FreedomMobile.xcframework.zip",
-            checksum: "260b4b94ca393dc2e7df92072463b553a23105328e2f9573c307d322d889edfa"
+            url: "https://github.com/solardev-xyz/freedom-mobile-ffi/releases/download/v0.13.0/FreedomMobile.xcframework.zip",
+            checksum: "ef7bc05100ac1ff335ec16737a4bf464c49212d394ecda6bf301d37a20f3b0d6"
         ),
         .target(
             name: "SwarmKit",
