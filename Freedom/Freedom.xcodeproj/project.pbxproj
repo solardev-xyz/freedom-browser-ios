@@ -543,7 +543,7 @@
 			repositoryURL = "https://github.com/corpus-core/colibri-stateless-swift.git";
 			requirement = {
 				kind = exactVersion;
-				version = 3.0.0;
+				version = 3.2.4;
 			};
 		};
 		17CFC0852F9EAD0B00A6E66C /* XCRemoteSwiftPackageReference "CryptoSwift" */ = {
