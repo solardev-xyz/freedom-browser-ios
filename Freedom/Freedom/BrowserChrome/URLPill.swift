@@ -66,7 +66,10 @@ struct URLPill: View {
                 .textFieldStyle(.plain)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
-                .keyboardType(.URL)
+                // Safari's address-bar keyboard: a space bar for searches
+                // plus "." and the Go key. `.URL` has no space bar, so a
+                // multi-word search couldn't be typed at all.
+                .keyboardType(.webSearch)
                 .submitLabel(.go)
                 .focused($isFocused)
                 .onSubmit(onSubmit)

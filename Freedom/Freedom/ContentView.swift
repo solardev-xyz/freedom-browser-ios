@@ -152,6 +152,13 @@ struct ContentView: View {
         // FREEDOM_DEBUG_SHOW=swarm|radicle opens that node's sheet (screenshots).
         if ProcessInfo.processInfo.environment["FREEDOM_DEBUG_SHOW"] == "swarm" { isShowingNode = true }
         if ProcessInfo.processInfo.environment["FREEDOM_DEBUG_SHOW"] == "radicle" { isShowingRadicleNode = true }
+        // FREEDOM_DEBUG_SHOW=address focuses the address bar (keyboard screenshots).
+        if ProcessInfo.processInfo.environment["FREEDOM_DEBUG_SHOW"] == "address" {
+            Task {
+                try? await Task.sleep(for: .seconds(2))
+                addressFocused = true
+            }
+        }
         guard let raw = ProcessInfo.processInfo.environment["FREEDOM_DEBUG_SETTINGS"], !raw.isEmpty else { return }
         Logger(subsystem: "com.browser.Freedom", category: "DebugOpen").notice("[debug-settings] opening \(raw, privacy: .public)")
         // ens | ens:<method> | chains | chain:<id> | chain:<id>:<source>
