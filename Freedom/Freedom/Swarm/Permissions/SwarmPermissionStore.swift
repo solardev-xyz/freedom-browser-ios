@@ -208,6 +208,8 @@ final class SwarmPermissionStore {
         permission.messagingGrantedAt = nil
         permission.autoApproveMessaging = false
         save()
+        // SWIP messaging §"Revocation": the origin's subscriptions go too.
+        NotificationCenter.default.post(name: .swarmMessagingRevoked, object: nil, userInfo: ["origin": origin])
         notify(origin: origin, projection: "messagingGrant", source: source)
     }
 

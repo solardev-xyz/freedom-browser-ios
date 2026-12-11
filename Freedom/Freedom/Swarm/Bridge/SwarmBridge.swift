@@ -1735,6 +1735,40 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         services.subscriptionRegistry.cancelByOwner(subscriptionOwnerID)
     }
 
+    /// Counts the main frame's documents; a subscription belongs to the
+    /// one that asked for it.
+    private(set) var documentEpoch = 0
+
+    /// The main frame committed a new document (not a same-document
+    /// navigation, and not a navigation that never commits, such as a
+    /// download): the previous page's subscriptions end here (SWIP:
+    /// torn down when the document is replaced).
+    func documentDidCommit() {
+        documentEpoch &+= 1
+        cancelSubscriptions()
+    }
+
+    /// GSOC derivation failures (SWIP messaging §"Error Format").
+    private func replyGsocDerivationError(id: Int, _ error: Swift.Error) {
+        let Code = SwarmRouter.ErrorPayload.Code.self
+        let Reason = SwarmRouter.ErrorPayload.Reason.self
+        switch error {
+        case SwarmMessagingService.MessagingError.newTopicRateLimited(let retryAfterMs):
+            replyError(id: id, code: Code.invalidParams,
+                       message: "Too many new GSOC topics — retry later.",
+                       reason: Reason.rateLimited,
+                       details: SwarmRouter.ErrorDetails(values: [
+                           "retryAfterMs": .int(retryAfterMs),
+                           "limit": .int(SwarmMessagingService.newTopicsPerWindow),
+                           "windowMs": .int(Int(SwarmMessagingService.newTopicWindow * 1000)),
+                       ]))
+        default:
+            replyError(id: id, code: Code.internalError,
+                       message: "GSOC derivation failed: \(error)",
+                       reason: Reason.gsocMiningFailed)
+        }
+    }
+
     /// Messaging-tier gate. `true` when the grant exists; otherwise
     /// prompts (grant sheet) and persists on approval. The sheet's
     /// approve() writes the grant before resolving — same contract as
@@ -1871,6 +1905,18 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
                               message: "kind must be \"gsoc\" or \"pss\".",
                               reason: Reason.invalidKind)
         }
+        // SWIP messaging §"swarm_subscribe" `history` (mailbox): a boolean,
+        // PSS only (ignored for GSOC). iOS always runs its own Ant, which
+        // has the mailbox, so `true` is honoured rather than refused.
+        let history: Bool
+        switch params["history"] {
+        case nil, is NSNull:
+            history = false
+        case let flag as NSNumber where CFGetTypeID(flag) == CFBooleanGetTypeID():
+            history = flag.boolValue && kind == "pss"
+        default:
+            return replyError(id: id, code: Code.invalidParams, message: "history must be a boolean.")
+        }
 
         let hasTopic = !(params["topic"] == nil || params["topic"] is NSNull)
         let hasAddress = !(params["address"] == nil || params["address"] is NSNull)
@@ -1927,39 +1973,54 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
             } else {
                 do {
                     key = try await services.messagingService
-                        .gsocDerivation(topic: topic!).addressHex
+                        .gsocDerivation(topic: topic!, origin: origin.key).addressHex
                 } catch {
-                    return replyError(id: id, code: Code.internalError,
-                                      message: "GSOC derivation failed: \(error)")
+                    return replyGsocDerivationError(id: id, error)
                 }
             }
         } else {
             key = SwarmMessagingService.pssTopicHex(topic!)
         }
 
+        // Page-scoped (SWIP): a subscription belongs to the document that
+        // asked. One that establishes after the page moved on is closed,
+        // and nothing of it reaches the next document.
+        let epoch = documentEpoch
         do {
             let subscriptionId = try await services.subscriptionRegistry.subscribe(
                 origin: origin.key,
                 owner: subscriptionOwnerID,
                 kind: kind,
                 key: key,
+                history: history,
                 deliver: { [weak self] payload in
-                    self?.emit(event: "message", data: payload)
+                    guard let self, self.documentEpoch == epoch else { return }
+                    self.emit(event: "message", data: payload)
                 }
             )
+            guard documentEpoch == epoch else {
+                services.subscriptionRegistry.unsubscribe(origin: origin.key, id: subscriptionId)
+                return replyError(id: id, code: Code.nodeUnavailable,
+                                  message: "The page moved on before the subscription was established.",
+                                  reason: Reason.subscriptionCancelled)
+            }
             services.permissionStore.touchLastUsed(origin: origin.key)
             reply(id: id, result: [
                 "subscriptionId": subscriptionId,
                 "kind": kind,
                 "key": key,
             ])
-        } catch SwarmSubscriptionRegistry.RegistryError.tooManySubscriptions {
+        } catch SwarmSubscriptionRegistry.RegistryError.tooManySubscriptions(let limit) {
             replyError(
                 id: id, code: Code.invalidParams,
-                message: "Subscription limit reached "
-                    + "(\(SwarmCapabilities.Limits.defaults.maxSubscriptions) per site).",
-                reason: Reason.tooManySubscriptions
+                message: "Subscription limit reached (\(limit) per site).",
+                reason: Reason.tooManySubscriptions,
+                details: SwarmRouter.ErrorDetails(values: ["limit": .int(limit)])
             )
+        } catch SwarmSubscriptionRegistry.RegistryError.subscriptionCancelled {
+            replyError(id: id, code: Code.nodeUnavailable,
+                       message: "The subscription was torn down before it was established.",
+                       reason: Reason.subscriptionCancelled)
         } catch SwarmSubscriptionRegistry.RegistryError.nodeSubscriptionLimit {
             // Node-wide lurker pool exhausted — NOT a parameter error:
             // other origins' subscriptions caused it and it's
@@ -1994,15 +2055,9 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
             return replyError(id: id, code: Code.invalidParams,
                               message: "subscriptionId must be a non-empty string.")
         }
-        guard services.subscriptionRegistry.unsubscribe(
-            origin: origin.key, id: subscriptionId
-        ) else {
-            return replyError(
-                id: id, code: Code.invalidParams,
-                message: "No active subscription with that id.",
-                reason: SwarmRouter.ErrorPayload.Reason.subscriptionNotFound
-            )
-        }
+        // SWIP: idempotent, and the same answer for an id that is closed,
+        // never existed or is another origin's — no probing for ids.
+        services.subscriptionRegistry.unsubscribe(origin: origin.key, id: subscriptionId)
         reply(id: id, result: ["unsubscribed": true])
     }
 
@@ -2172,7 +2227,7 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
 
         do {
             let address = try await services.messagingService.sendGsoc(
-                topic: topic, payload: payload, batchID: batch.batchID
+                topic: topic, payload: payload, batchID: batch.batchID, origin: origin.key
             )
             services.permissionStore.touchLastUsed(origin: origin.key)
             reply(id: id, result: ["sent": true, "address": address])
@@ -2180,6 +2235,9 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
             replyError(id: id, code: Code.nodeUnavailable,
                        message: "Bee unreachable.",
                        reason: Reason.nodeStopped)
+        } catch let error as SwarmMessagingService.MessagingError
+                    where error != .unreachable && !(error.isOther) {
+            replyGsocDerivationError(id: id, error)
         } catch {
             replyError(id: id, code: Code.internalError,
                        message: "sendGsoc failed: \(error)")

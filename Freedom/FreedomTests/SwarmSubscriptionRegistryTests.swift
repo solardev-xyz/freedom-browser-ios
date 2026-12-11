@@ -10,13 +10,18 @@ final class SwarmSubscriptionRegistryTests: XCTestCase {
     private final class Harness {
         var handles: [String: StubSubscriptionHandle] = [:]
         var dialCount = 0
+        var historyDials = 0
+        /// Applied to each new handle before it establishes.
+        var configure: ((StubSubscriptionHandle) -> Void)?
 
         @MainActor
         func makeRegistry(cap: Int = 4) -> SwarmSubscriptionRegistry {
             SwarmSubscriptionRegistry(
-                connect: { kind, key in
+                connect: { kind, key, history in
                     self.dialCount += 1
+                    if history { self.historyDials += 1 }
                     let handle = StubSubscriptionHandle()
+                    self.configure?(handle)
                     self.handles["\(kind):\(key)"] = handle
                     return handle
                 },
@@ -95,7 +100,8 @@ final class SwarmSubscriptionRegistryTests: XCTestCase {
                 deliver: { _ in }
             )
             XCTFail("expected tooManySubscriptions")
-        } catch SwarmSubscriptionRegistry.RegistryError.tooManySubscriptions {
+        } catch SwarmSubscriptionRegistry.RegistryError.tooManySubscriptions(let limit) {
+            XCTAssertEqual(limit, 2)
         }
         // A different origin still has budget.
         _ = try await registry.subscribe(
@@ -112,7 +118,7 @@ final class SwarmSubscriptionRegistryTests: XCTestCase {
         let limited = StubSubscriptionHandle()
         limited.establishError = .nodeSubscriptionLimit
         let registry2 = SwarmSubscriptionRegistry(
-            connect: { _, _ in limited }, maxSubscriptionsPerOrigin: 4
+            connect: { _, _, _ in limited }, maxSubscriptionsPerOrigin: 4
         )
         do {
             _ = try await registry2.subscribe(
@@ -162,4 +168,114 @@ final class SwarmSubscriptionRegistryTests: XCTestCase {
         XCTAssertEqual(registry.activeCount(origin: "https://a.example"), 0)
         XCTAssertTrue(try XCTUnwrap(harness.handles["gsoc:\(Self.key)"]).cancelled)
     }
+
+    // MARK: - Current SWIP messaging rules
+
+    /// SWIP: a genuine repeat (a second "ok") must reach the page.
+    func testIdenticalPayloadsAreAllDelivered() async throws {
+        let harness = Harness()
+        let registry = harness.makeRegistry()
+        var count = 0
+        _ = try await registry.subscribe(
+            origin: "https://a.example", owner: owner, kind: "pss", key: Self.key,
+            deliver: { _ in count += 1 }
+        )
+        let handle = try XCTUnwrap(harness.handles["pss:\(Self.key)"])
+        handle.push(Data("ok".utf8))
+        handle.push(Data("ok".utf8))
+        handle.push(Data())
+        handle.push(Data())
+        XCTAssertEqual(count, 4)
+    }
+
+    /// A mailbox backlog arrives while the subscription is still being
+    /// established: held and delivered before subscribe returns.
+    func testMessagesArrivingWhileEstablishingAreHeldNotDropped() async throws {
+        let harness = Harness()
+        harness.configure = { $0.deliverWhileEstablishing = [Data("one".utf8), Data("two".utf8)] }
+        let registry = harness.makeRegistry()
+        var payloads: [String] = []
+        let id = try await registry.subscribe(
+            origin: "https://a.example", owner: owner, kind: "pss", key: Self.key, history: true,
+            deliver: { message in
+                let result = message["result"] as? [String: Any]
+                payloads.append((result?["data"] as? String).flatMap { Data(base64Encoded: $0) }.map { String(decoding: $0, as: UTF8.self) } ?? "?")
+                XCTAssertNotNil(message["subscription"] as? String)
+            }
+        )
+        XCTAssertEqual(payloads, ["one", "two"], "held, in order, before subscribe returned")
+        XCTAssertFalse(id.isEmpty)
+    }
+
+    /// Ant sends the backlog only to the socket that asked for it.
+    func testHistorySubscriptionsGetTheirOwnSocket() async throws {
+        let harness = Harness()
+        let registry = harness.makeRegistry()
+        _ = try await registry.subscribe(origin: "https://a.example", owner: owner, kind: "pss", key: Self.key, deliver: { _ in })
+        _ = try await registry.subscribe(origin: "https://a.example", owner: owner, kind: "pss", key: Self.key, deliver: { _ in })
+        XCTAssertEqual(harness.dialCount, 1, "live subscriptions share a socket")
+        _ = try await registry.subscribe(origin: "https://a.example", owner: owner, kind: "pss", key: Self.key, history: true, deliver: { _ in })
+        XCTAssertEqual(harness.dialCount, 2)
+        XCTAssertEqual(harness.historyDials, 1)
+    }
+
+    /// SWIP: subscriptions still being established count toward the cap.
+    func testEstablishingSubscriptionsCountTowardTheCap() async throws {
+        let harness = Harness()
+        let registry = harness.makeRegistry(cap: 1)
+        var refused = false
+        harness.configure = { handle in
+            handle.whileEstablishing = { @MainActor in
+                do {
+                    _ = try await registry.subscribe(
+                        origin: "https://a.example", owner: self.owner, kind: "gsoc",
+                        key: String(repeating: "cd", count: 32), deliver: { _ in }
+                    )
+                } catch SwarmSubscriptionRegistry.RegistryError.tooManySubscriptions {
+                    refused = true
+                } catch {}
+            }
+        }
+        _ = try await registry.subscribe(origin: "https://a.example", owner: owner, kind: "gsoc", key: Self.key, deliver: { _ in })
+        XCTAssertTrue(refused)
+    }
+
+    /// Torn down (the page moved on) while establishing: cancelled, and the
+    /// pipeline is released.
+    func testATeardownWhileEstablishingCancelsTheSubscription() async throws {
+        let harness = Harness()
+        let registry = harness.makeRegistry()
+        harness.configure = { handle in
+            handle.whileEstablishing = { @MainActor in registry.cancelByOwner(self.owner) }
+        }
+        do {
+            _ = try await registry.subscribe(origin: "https://a.example", owner: owner, kind: "gsoc", key: Self.key, deliver: { _ in })
+            XCTFail("expected subscriptionCancelled")
+        } catch {
+            XCTAssertEqual(error as? SwarmSubscriptionRegistry.RegistryError, .subscriptionCancelled)
+        }
+        XCTAssertTrue(try XCTUnwrap(harness.handles["gsoc:\(Self.key)"]).cancelled)
+        XCTAssertEqual(registry.activeCount(origin: "https://a.example"), 0)
+    }
+
+    /// Revoking only the messaging grant tears the origin's subscriptions down.
+    func testRevokingMessagingTearsDownTheOrigin() async throws {
+        let harness = Harness()
+        let registry = harness.makeRegistry()
+        _ = try await registry.subscribe(origin: "https://a.example", owner: owner, kind: "gsoc", key: Self.key, deliver: { _ in })
+        NotificationCenter.default.post(name: .swarmMessagingRevoked, object: nil, userInfo: ["origin": "https://a.example"])
+        XCTAssertEqual(registry.activeCount(origin: "https://a.example"), 0)
+        XCTAssertTrue(try XCTUnwrap(harness.handles["gsoc:\(Self.key)"]).cancelled)
+    }
+
+    func testTheHistorySocketAsksAntForTheMailbox() {
+        let key = String(repeating: "ab", count: 32)
+        XCTAssertEqual(SwarmSubscriptionSocket.url(kind: "pss", key: key, history: true).absoluteString,
+                       "ws://127.0.0.1:1633/pss/subscribe/\(key)?history=true")
+        XCTAssertEqual(SwarmSubscriptionSocket.url(kind: "pss", key: key, history: false).absoluteString,
+                       "ws://127.0.0.1:1633/pss/subscribe/\(key)")
+        XCTAssertEqual(SwarmSubscriptionSocket.url(kind: "gsoc", key: key, history: true).absoluteString,
+                       "ws://127.0.0.1:1633/gsoc/subscribe/\(key)", "a GSOC has no backlog")
+    }
+
 }

@@ -161,14 +161,23 @@ final class SwarmBridgeMessagingTests: XCTestCase {
         XCTAssertEqual(lastErrorReason(), "payload_too_large")
     }
 
-    func testUnsubscribeUnknownIdIsSubscriptionNotFound() async {
+    /// SWIP: unsubscribe is idempotent and answers an unknown id like a
+    /// closed one, so a page can't probe for other origins' ids.
+    func testUnsubscribeIsIdempotent() async {
         grantMessaging()
         await fixture.dispatch(
             method: "swarm_unsubscribe",
             params: ["subscriptionId": "nonexistent-subscription"], origin: origin
         )
+        XCTAssertEqual(fixture.recorder.errors.count, 0)
+        XCTAssertEqual(fixture.recorder.results.last?.value as? [String: Bool], ["unsubscribed": true])
+    }
+
+    func testUnsubscribeWithoutAnIdIsInvalidParams() async {
+        grantMessaging()
+        await fixture.dispatch(method: "swarm_unsubscribe", params: ["subscriptionId": ""], origin: origin)
         XCTAssertEqual(lastErrorCode(), -32602)
-        XCTAssertEqual(lastErrorReason(), "subscription_not_found")
+        XCTAssertEqual(lastErrorReason(), "invalid_params")
     }
 
     // MARK: - Grant flow
@@ -240,6 +249,88 @@ final class SwarmBridgeMessagingTests: XCTestCase {
         let unsub = try XCTUnwrap(fixture.recorder.results.last?.value as? [String: Any])
         XCTAssertEqual(unsub["unsubscribed"] as? Bool, true)
         XCTAssertTrue(handle.cancelled)
+    }
+
+    // MARK: - History, page scope, limits (current SWIP)
+
+    func testHistoryOpensTheMailbox() async throws {
+        grantMessaging()
+        await fixture.dispatch(
+            method: "swarm_subscribe",
+            params: ["kind": "pss", "topic": "dm:alice", "history": true], origin: origin
+        )
+        XCTAssertEqual(fixture.recorder.errors.count, 0)
+        XCTAssertEqual(fixture.stubs.historySubscriptions, 1)
+    }
+
+    func testHistoryIsIgnoredForGsoc() async throws {
+        grantMessaging()
+        await fixture.dispatch(
+            method: "swarm_subscribe",
+            params: ["kind": "gsoc", "address": String(repeating: "ab", count: 32), "history": true], origin: origin
+        )
+        XCTAssertEqual(fixture.recorder.errors.count, 0)
+        XCTAssertEqual(fixture.stubs.historySubscriptions, 0)
+    }
+
+    func testHistoryMustBeABoolean() async throws {
+        grantMessaging()
+        for (index, value) in [("yes" as Any), (1 as Any)].enumerated() {
+            await fixture.dispatch(
+                method: "swarm_subscribe",
+                params: ["kind": "pss", "topic": "dm:alice", "history": value], origin: origin, id: index + 1
+            )
+            XCTAssertEqual(lastErrorCode(), -32602)
+            XCTAssertEqual(lastErrorReason(), "invalid_params")
+        }
+    }
+
+    /// A subscribe that establishes after the page moved on is cancelled,
+    /// and nothing reaches the next document.
+    func testANavigationWhileEstablishingCancelsTheSubscription() async throws {
+        grantMessaging()
+        var opened: StubSubscriptionHandle?
+        fixture.stubs.configureSubscriptionHandle = { [fixture] handle in
+            opened = handle
+            handle.whileEstablishing = { @MainActor in fixture!.bridge.documentDidCommit() }
+        }
+        await fixture.dispatch(
+            method: "swarm_subscribe",
+            params: ["kind": "pss", "topic": "dm:alice"], origin: origin
+        )
+        XCTAssertEqual(lastErrorCode(), 4900)
+        XCTAssertEqual(lastErrorReason(), "subscription_cancelled")
+        opened?.push(Data("late".utf8))
+        XCTAssertTrue(fixture.recorder.events.isEmpty)
+    }
+
+    func testANewDocumentEndsThePagesSubscriptions() async throws {
+        grantMessaging()
+        await fixture.dispatch(
+            method: "swarm_subscribe",
+            params: ["kind": "pss", "topic": "dm:alice"], origin: origin
+        )
+        let key = SwarmMessagingService.pssTopicHex("dm:alice")
+        let handle = try XCTUnwrap(fixture.stubs.subscriptionHandles["pss:\(key)"])
+        fixture.bridge.documentDidCommit()
+        XCTAssertTrue(handle.cancelled)
+        handle.push(Data("after".utf8))
+        XCTAssertTrue(fixture.recorder.events.isEmpty)
+    }
+
+    func testTooManySubscriptionsCarriesTheLimit() async throws {
+        grantMessaging()
+        let cap = SwarmCapabilities.Limits.defaults.maxSubscriptions
+        for i in 0...cap {
+            await fixture.dispatch(
+                method: "swarm_subscribe",
+                params: ["kind": "pss", "topic": "t\(i)"], origin: origin, id: i + 1
+            )
+        }
+        XCTAssertEqual(fixture.recorder.errors.count, 1)
+        XCTAssertEqual(lastErrorReason(), "too_many_subscriptions")
+        let data = try XCTUnwrap(fixture.recorder.errors.last?.dict["data"] as? [String: Any])
+        XCTAssertEqual(data["limit"] as? Int, cap)
     }
 
     func testPssSubscribeKeyIsHashedTopic() async throws {

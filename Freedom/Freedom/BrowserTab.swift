@@ -590,11 +590,6 @@ final class BrowserTab {
     fileprivate func reinstallPreloads() {
         installUserScripts()
         lastSelection = ""
-        // SWIP messaging: subscriptions are session-scoped — the page
-        // that opened them is going away (this runs from
-        // didStartProvisionalNavigation), so tear them down like
-        // desktop's `did-navigate` hook does.
-        swarmBridge?.cancelSubscriptions()
         swarmBridge?.documentWillChange()
     }
 
@@ -2112,6 +2107,11 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         MainActor.assumeIsolated {
+            // SWIP messaging: subscriptions are page-scoped — they end
+            // when the main frame commits a new document (desktop's
+            // `did-navigate`), not when a navigation merely starts: one
+            // that never commits (a download, a cancel) leaves the page.
+            owner?.swarmBridge?.documentDidCommit()
             owner?.applySurfaceForCommittedPage()
         }
     }

@@ -14,4 +14,7 @@ extension Notification.Name {
     /// `userInfo["origin"]` carries the `OriginIdentity.key` so the
     /// bridge can match affected tabs and emit `disconnect`.
     static let swarmPermissionRevoked = Notification.Name("swarmPermissionRevoked")
+    /// Only the messaging grant was revoked (the connection stays): the
+    /// origin's subscriptions are torn down.
+    static let swarmMessagingRevoked = Notification.Name("swarmMessagingRevoked")
 }

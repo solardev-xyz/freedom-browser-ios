@@ -152,6 +152,11 @@ final class SwarmRouter {
             /// deliberately distinct from `too_many_subscriptions`
             /// (same vocabulary as desktop).
             static let nodeSubscriptionLimit = "node_subscription_limit"
+            /// 4900: torn down (navigation, tab close, revoke) before it
+            /// was established.
+            static let subscriptionCancelled = "subscription_cancelled"
+            /// -32603: deriving a topic's GSOC signer failed.
+            static let gsocMiningFailed = "gsoc_mining_failed"
         }
     }
 
