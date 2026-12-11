@@ -14,6 +14,9 @@ import WebKit
 /// installs a `__handleResponse(id, result, error)` and
 /// `__handleEvent(name, data)` on that global; this class produces
 /// matching `evaluateJavaScript` calls.
+///
+/// With a `BridgePageGate`, reply ids are the gate's tagged ids: a reply
+/// whose document is gone is dropped, and the page gets back its own id.
 @MainActor
 final class BridgeReplyChannel {
     private let jsGlobal: String
@@ -22,23 +25,35 @@ final class BridgeReplyChannel {
     /// the tab alive). Mirroring weak-ness here keeps the channel from
     /// extending the webView's life past tab teardown.
     private weak var webView: WKWebView?
+    private let gate: BridgePageGate?
 
-    init(jsGlobal: String, webView: WKWebView) {
+    init(jsGlobal: String, webView: WKWebView, gate: BridgePageGate? = nil) {
         self.jsGlobal = jsGlobal
         self.webView = webView
+        self.gate = gate
     }
 
     func reply(id: Int, result: Any) {
+        guard let pageID = pageID(for: id) else { return }
         evaluate(call: "__handleResponse",
-                 args: [String(id), Self.jsonLiteral(result), "null"])
+                 args: [String(pageID), Self.jsonLiteral(result), "null"])
     }
 
     /// `errorObject` is the wire-format error dict — `{code, message}`
     /// for the Ethereum bridge, optionally `{code, message, data: {...}}`
     /// for the Swarm bridge. Caller composes; channel only encodes.
     func reply(id: Int, errorObject: [String: Any]) {
+        guard let pageID = pageID(for: id) else { return }
         evaluate(call: "__handleResponse",
-                 args: [String(id), "null", Self.jsonLiteral(errorObject)])
+                 args: [String(pageID), "null", Self.jsonLiteral(errorObject)])
+    }
+
+    /// The id the page used, or nil when the reply belongs to a document
+    /// the main frame has since replaced.
+    private func pageID(for id: Int) -> Int? {
+        guard let gate else { return id }
+        guard gate.isCurrent(id) else { return nil }
+        return BridgePageGate.pageID(of: id)
     }
 
     func emit(event: String, data: Any) {

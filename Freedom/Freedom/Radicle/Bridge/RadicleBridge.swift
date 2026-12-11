@@ -67,6 +67,9 @@ final class RadicleBridge: NSObject, WKScriptMessageHandler {
     /// Weak: WKUserContentController strongly retains us as a handler.
     private weak var contentController: WKUserContentController?
     private let replies: any SwarmBridgeReplies
+    /// Admits only the tab's own top-level page (see `BridgePageGate`).
+    /// Set by the production init; tests drive `dispatch` directly.
+    private var gate: BridgePageGate?
     private let seedListenerToken = UUID()
     private var revocationObserver: (any NSObjectProtocol)?
 
@@ -88,9 +91,10 @@ final class RadicleBridge: NSObject, WKScriptMessageHandler {
         services: RadicleServices
     ) {
         let replies = BridgeReplyChannel(
-            jsGlobal: "__freedomRadicle", webView: tab.webView
+            jsGlobal: "__freedomRadicle", webView: tab.webView, gate: tab.bridgeGate
         )
         self.init(host: tab, services: services, replies: replies)
+        self.gate = tab.bridgeGate
         self.contentController = contentController
         contentController.add(self, name: Self.messageHandlerName)
         installUserScript()
@@ -146,7 +150,8 @@ final class RadicleBridge: NSObject, WKScriptMessageHandler {
     private static let userScript = WKUserScript(
         source: preloadSource,
         injectionTime: .atDocumentStart,
-        forMainFrameOnly: false
+        // Top frame only, like window.swarm (`BridgePageGate`).
+        forMainFrameOnly: true
     )
 
     func installUserScript() {
@@ -162,8 +167,9 @@ final class RadicleBridge: NSObject, WKScriptMessageHandler {
         guard message.name == Self.messageHandlerName,
               let body = message.body as? [String: Any],
               (body["type"] as? String) == "request",
-              let id = body["id"] as? Int,
-              let method = body["method"] as? String else { return }
+              let pageID = body["id"] as? Int,
+              let method = body["method"] as? String,
+              let id = gate?.admit(message, pageID: pageID, bridge: "radicle") else { return }
         let params = body["params"] as? [String: Any] ?? [:]
         let origin = currentOrigin()
 
