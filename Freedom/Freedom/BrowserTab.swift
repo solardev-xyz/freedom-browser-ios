@@ -553,6 +553,15 @@ final class BrowserTab {
                     throw SwarmRouter.ChunkReadError.unreachable
                 }
             },
+            readBytes: { reference in
+                do {
+                    return try await swarm.bee.downloadBytes(reference: reference)
+                } catch BeeAPIClient.Error.notFound {
+                    throw SwarmRouter.ChunkReadError.notFound
+                } catch BeeAPIClient.Error.notRunning {
+                    throw SwarmRouter.ChunkReadError.unreachable
+                }
+            },
             readBudget: swarm.readBudget
         )
         self.swarmBridge = SwarmBridge(
