@@ -44,6 +44,26 @@ struct OriginIdentity: Equatable, Hashable, Sendable {
         }
     }
 
+    /// Which origins `window.swarm` serves. Wider than the wallet: the
+    /// SWIP keys every one of these (§"Origin Normalization" lists ipfs,
+    /// ipns and rad roots), and desktop gates no scheme. A grant is still
+    /// per origin, so an IPFS or plain-http page gets only what the user
+    /// grants that page. Refused: pages without a stable key (`.other`:
+    /// data:, about:, internal pages) and `.openlv`, which never comes
+    /// from a tab.
+    var isEligibleForSwarm: Bool {
+        switch scheme {
+        case .https, .http, .ens, .bzz, .ipfs, .ipns, .rad, .web3, .tez: return true
+        case .other, .openlv: return false
+        }
+    }
+
+    /// A plain-http page off this device: anyone on the network path can
+    /// rewrite it, and with it use whatever the user granted it.
+    var isUnencryptedRemote: Bool {
+        scheme == .http && !isLoopbackHost
+    }
+
     /// `http://127.0.0.1[:port]` / `http://localhost[:port]` / `[::1]`.
     /// Only meaningful for `.http`/`.https` keys, which are stored as
     /// `scheme://host[:port]`.

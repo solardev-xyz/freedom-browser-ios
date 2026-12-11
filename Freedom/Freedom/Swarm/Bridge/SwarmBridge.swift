@@ -324,7 +324,7 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
                          message: "Could not refresh this app’s permission manifest.",
                          dataReason: nil)
         case .consent(let token, let model):
-            guard origin.isEligibleForWallet else {
+            guard origin.isEligibleForSwarm else {
                 return .init(code: Code.unauthorized, message: "Origin not permitted.",
                              dataReason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
             }
@@ -366,13 +366,13 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
 
     // MARK: - Approval-flow guards
 
-    /// `true` iff the origin is on the wallet allowlist and no other
+    /// `true` iff the origin is one window.swarm serves and no other
     /// swarm approval is currently parked. Mirrors
     /// `EthereumBridge.assertEligibleAndFree` (different pending slot).
     /// Replies with the appropriate error and returns `false` otherwise.
     private func assertEligibleAndFree(id: Int, origin: OriginIdentity) -> Bool {
         let Code = SwarmRouter.ErrorPayload.Code.self
-        guard origin.isEligibleForWallet else {
+        guard origin.isEligibleForSwarm else {
             replyError(id: id, code: Code.unauthorized,
                        message: "Origin not permitted.",
                        reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
@@ -951,7 +951,7 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
     ) async {
         let Code = SwarmRouter.ErrorPayload.Code.self
 
-        guard origin.isEligibleForWallet else {
+        guard origin.isEligibleForSwarm else {
             return replyError(id: id, code: Code.unauthorized,
                               message: "Origin not permitted.",
                               reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
@@ -1656,7 +1656,7 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
     private func handleGetSigningIdentity(id: Int, origin: OriginIdentity) async {
         let Code = SwarmRouter.ErrorPayload.Code.self
 
-        guard origin.isEligibleForWallet else {
+        guard origin.isEligibleForSwarm else {
             return replyError(id: id, code: Code.unauthorized,
                               message: "Origin not permitted.",
                               reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
@@ -1854,7 +1854,7 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
     private func handleGetMessagingIdentity(id: Int, origin: OriginIdentity) async {
         let Code = SwarmRouter.ErrorPayload.Code.self
 
-        guard origin.isEligibleForWallet else {
+        guard origin.isEligibleForSwarm else {
             return replyError(id: id, code: Code.unauthorized,
                               message: "Origin not permitted.",
                               reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
@@ -1893,7 +1893,7 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         let Code = SwarmRouter.ErrorPayload.Code.self
         let Reason = SwarmRouter.ErrorPayload.Reason.self
 
-        guard origin.isEligibleForWallet else {
+        guard origin.isEligibleForSwarm else {
             return replyError(id: id, code: Code.unauthorized,
                               message: "Origin not permitted.",
                               reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
@@ -2141,7 +2141,7 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
     ) async {
         let Code = SwarmRouter.ErrorPayload.Code.self
 
-        guard origin.isEligibleForWallet else {
+        guard origin.isEligibleForSwarm else {
             return replyError(id: id, code: Code.unauthorized,
                               message: "Origin not permitted.",
                               reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
@@ -2170,7 +2170,7 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         let Code = SwarmRouter.ErrorPayload.Code.self
         let Reason = SwarmRouter.ErrorPayload.Reason.self
 
-        guard origin.isEligibleForWallet else {
+        guard origin.isEligibleForSwarm else {
             return replyError(id: id, code: Code.unauthorized,
                               message: "Origin not permitted.",
                               reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
@@ -2266,7 +2266,7 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         let Code = SwarmRouter.ErrorPayload.Code.self
         let Reason = SwarmRouter.ErrorPayload.Reason.self
 
-        guard origin.isEligibleForWallet else {
+        guard origin.isEligibleForSwarm else {
             return replyError(id: id, code: Code.unauthorized,
                               message: "Origin not permitted.",
                               reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)

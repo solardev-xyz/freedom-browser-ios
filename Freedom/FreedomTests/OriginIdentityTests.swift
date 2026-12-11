@@ -77,6 +77,28 @@ final class OriginIdentityTests: XCTestCase {
         XCTAssertFalse(rad.isEligibleForWallet)
     }
 
+    /// window.swarm serves every origin the SWIP keys (desktop has no
+    /// scheme gate); the wallet stays narrower.
+    func testSwarmEligibility() {
+        for raw in ["https://app.example.com", "http://plain.example.com", "myapp.eth", "ens://myapp.eth",
+                    "bzz://abc123", "ipfs://QmABC/docs", "ipns://host.tld/guide", "rad://z123abc/tree",
+                    "web3://0x0000000000000000000000000000000000000001/", "name.tez"] {
+            let id = OriginIdentity.from(string: raw)!
+            XCTAssertTrue(id.isEligibleForSwarm, raw)
+        }
+        for raw in ["data:text/plain,hello", "about:blank", "freedom-internal"] {
+            XCTAssertFalse(OriginIdentity.from(string: raw)!.isEligibleForSwarm, raw)
+        }
+        XCTAssertFalse(OriginIdentity(key: "openlv:session", scheme: .openlv).isEligibleForSwarm)
+    }
+
+    func testOnlyRemotePlainHttpIsUnencrypted() {
+        XCTAssertTrue(OriginIdentity.from(string: "http://plain.example.com")!.isUnencryptedRemote)
+        XCTAssertFalse(OriginIdentity.from(string: "http://127.0.0.1:4175")!.isUnencryptedRemote)
+        XCTAssertFalse(OriginIdentity.from(string: "https://app.example.com")!.isUnencryptedRemote)
+        XCTAssertFalse(OriginIdentity.from(string: "ipfs://QmABC")!.isUnencryptedRemote)
+    }
+
     func testDwebRefStopsAtQueryAndFragment() {
         XCTAssertEqual(OriginIdentity.from(string: "ipfs://QmABC?x=1")?.key, "ipfs://QmABC")
         XCTAssertEqual(OriginIdentity.from(string: "bzz://abc123#frag")?.key, "bzz://abc123")
