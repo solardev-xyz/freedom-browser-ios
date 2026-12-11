@@ -154,6 +154,11 @@ struct SwarmFeedAccessDetails: Equatable {
         /// signing without a named feed (raw SOC write or publisher-
         /// identity disclosure).
         case signing
+        /// `swarm_getEncryptionKey` (`keyCount` nil) /
+        /// `swarm_deriveSharedSecrets` (with how many keys): the site's
+        /// encryption key, in the signing tier. SWIP: the prompt SHOULD name
+        /// the encryption key, as distinct from the publisher identity.
+        case encryptionKey(keyCount: Int?)
     }
 
     let scope: Scope

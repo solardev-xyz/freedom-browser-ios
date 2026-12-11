@@ -1177,6 +1177,96 @@ final class SwarmBridgeTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 0.3)
     }
 
+    // MARK: - Encryption key (SWIP encryption-key extension)
+
+    private let generatorKey = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+
+    func testCapabilitiesAdvertiseTheEncryptionKey() async throws {
+        await fixture.dispatch(method: "swarm_getCapabilities", origin: connectedOrigin)
+        let dict = try XCTUnwrap(fixture.recorder.results.last?.value as? [String: Any])
+        XCTAssertTrue((dict["features"] as? [String])?.contains("encryption-key") ?? false)
+        XCTAssertEqual((dict["limits"] as? [String: Any])?["maxSharedSecretKeys"] as? Int, 256)
+    }
+
+    func testTheFirstEncryptionKeyCallAcquiresTheGrantAndTheKeyIsStable() async throws {
+        connect()
+        var parked: ApprovalRequest.Kind?
+        fixture.setNextDecision(.approved, sideEffect: { [fixture, connectedOrigin] request in
+            parked = request.kind
+            fixture!.feedStore.setFeedIdentity(origin: connectedOrigin.key, identityMode: .appScoped)
+        })
+        await fixture.dispatch(method: "swarm_getEncryptionKey", origin: connectedOrigin)
+        guard case .swarmFeedAccess(let details) = parked, case .encryptionKey(nil) = details.scope else {
+            return XCTFail("expected the encryption-key sheet, got \(String(describing: parked))")
+        }
+        let first = try XCTUnwrap(fixture.recorder.results.last?.value as? [String: Any])
+        XCTAssertEqual(first["curve"] as? String, "secp256k1")
+        let publicKey = try XCTUnwrap(first["publicKey"] as? String)
+        XCTAssertEqual(publicKey.count, 66)
+        let expected = try SwarmEncryptionKey.publicKeyHex(
+            privateKey: fixture.vault.signingKey(at: .siteEncryptionKey(permissionKey: connectedOrigin.key)).privateKey
+        )
+        XCTAssertEqual(publicKey, expected)
+
+        // Granted: no second prompt, same key.
+        await fixture.dispatch(method: "swarm_getEncryptionKey", origin: connectedOrigin, id: 2)
+        XCTAssertEqual((fixture.recorder.results.last?.value as? [String: Any])?["publicKey"] as? String, publicKey)
+    }
+
+    /// Keys are checked before any prompt (no decision is queued: a prompt
+    /// would fail the test), and one bad key refuses the call.
+    func testAnInvalidPublicKeyIsRefusedBeforeAnyPrompt() async throws {
+        grantConnectedFeedIdentity()
+        await fixture.dispatch(
+            method: "swarm_deriveSharedSecrets",
+            params: ["publicKeys": [generatorKey, "02" + String(repeating: "00", count: 32)]],
+            origin: connectedOrigin
+        )
+        try assertSingleError(code: -32602, reason: "invalid_public_key")
+        let data = try XCTUnwrap(fixture.recorder.errors.first?.dict["data"] as? [String: Any])
+        XCTAssertEqual(data["index"] as? Int, 1)
+    }
+
+    func testTooManyPublicKeysIsPayloadTooLarge() async throws {
+        grantConnectedFeedIdentity()
+        await fixture.dispatch(
+            method: "swarm_deriveSharedSecrets",
+            params: ["publicKeys": Array(repeating: generatorKey, count: 257)],
+            origin: connectedOrigin
+        )
+        try assertSingleError(code: -32602, reason: Reason.payloadTooLarge)
+        let data = try XCTUnwrap(fixture.recorder.errors.first?.dict["data"] as? [String: Any])
+        XCTAssertEqual(data["limit"] as? Int, 256)
+        XCTAssertEqual(data["actual"] as? Int, 257)
+    }
+
+    func testAMissingKeyListIsInvalidPublicKey() async throws {
+        grantConnectedFeedIdentity()
+        await fixture.dispatch(method: "swarm_deriveSharedSecrets", params: ["publicKeys": []], origin: connectedOrigin)
+        try assertSingleError(code: -32602, reason: "invalid_public_key")
+    }
+
+    /// One prompt per call (signing tier) unless signing is auto-approved;
+    /// ECDH with G gives the x of the site's own public key.
+    func testDerivingSharedSecretsPromptsUnlessSigningIsAutoApproved() async throws {
+        grantConnectedFeedIdentity()
+        fixture.setNextDecision(.denied)
+        await fixture.dispatch(
+            method: "swarm_deriveSharedSecrets", params: ["publicKeys": [generatorKey]], origin: connectedOrigin
+        )
+        try assertSingleError(code: 4001)
+
+        fixture.permissionStore.setAutoApproveSigning(origin: connectedOrigin.key, enabled: true)
+        await fixture.dispatch(
+            method: "swarm_deriveSharedSecrets", params: ["publicKeys": [generatorKey]], origin: connectedOrigin, id: 2
+        )
+        let secrets = try XCTUnwrap((fixture.recorder.results.last?.value as? [String: Any])?["sharedSecrets"] as? [String])
+        let publicKey = try SwarmEncryptionKey.publicKeyHex(
+            privateKey: fixture.vault.signingKey(at: .siteEncryptionKey(permissionKey: connectedOrigin.key)).privateKey
+        )
+        XCTAssertEqual(secrets, [String(publicKey.dropFirst(2))])
+    }
+
     // MARK: - Events (SWIP §"Standard Events")
 
     func testRevokingSendsDisconnectToTheOriginsPage() async throws {

@@ -1,4 +1,5 @@
 import Foundation
+import secp256k1
 import web3
 import WebKit
 
@@ -58,6 +59,8 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
     private static let nodeIndependentMethods: Set<String> = [
         "swarm_getCapabilities", "swarm_requestAccess", "swarm_listFeeds",
         "swarm_unsubscribe", "swarm_getSigningIdentity",
+        // SWIP encryption-key extension: MUST NOT require the node.
+        "swarm_getEncryptionKey", "swarm_deriveSharedSecrets",
     ]
     /// One manifest check per (page load, origin). A user rejection
     /// stays cached so the page can't re-prompt until it navigates;
@@ -245,6 +248,12 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
             return
         case "swarm_getSigningIdentity":
             await handleGetSigningIdentity(id: id, origin: origin)
+            return
+        case "swarm_getEncryptionKey":
+            await handleGetEncryptionKey(id: id, origin: origin)
+            return
+        case "swarm_deriveSharedSecrets":
+            await handleDeriveSharedSecrets(id: id, origin: origin, params: params)
             return
         case "swarm_getMessagingIdentity":
             await handleGetMessagingIdentity(id: id, origin: origin)
@@ -2032,6 +2041,95 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
             replyError(id: id, code: Code.nodeUnavailable,
                        message: "Bee unreachable.",
                        reason: Reason.nodeStopped)
+        }
+    }
+
+    // MARK: - Encryption key (SWIP encryption-key extension)
+
+    /// `swarm_getEncryptionKey`: the origin's encryption public key, in the
+    /// signing tier. The first call acquires the feed grant; after that it
+    /// answers without a prompt, like `swarm_getSigningIdentity` (the key
+    /// is public — sites publish it). A locked vault shows the sheet's
+    /// unlock strip. Needs no node.
+    private func handleGetEncryptionKey(id: Int, origin: OriginIdentity) async {
+        let Code = SwarmRouter.ErrorPayload.Code.self
+        guard assertEligibleAndFree(id: id, origin: origin),
+              requireConnectedOrigin(id: id, origin: origin) else { return }
+
+        if !(services.permissionStore.hasFeedGrant(origin.key) && services.vault.state == .unlocked) {
+            let decision = await approveFeedTier(origin: origin, tier: .signing, scope: .encryptionKey(keyCount: nil))
+            guard case .approved = decision else {
+                return replyError(id: id, code: Code.userRejected, message: "User rejected the request.")
+            }
+        }
+        do {
+            let key = try services.vault.signingKey(at: .siteEncryptionKey(permissionKey: origin.key)).privateKey
+            services.permissionStore.touchLastUsed(origin: origin.key)
+            reply(id: id, result: [
+                "publicKey": try SwarmEncryptionKey.publicKeyHex(privateKey: key),
+                "curve": "secp256k1",
+            ])
+        } catch {
+            replyError(id: id, code: Code.internalError, message: "Couldn't derive the encryption key: \(error)")
+        }
+    }
+
+    /// `swarm_deriveSharedSecrets`: ECDH between the origin's encryption
+    /// key and each given public key, in the signing tier — one prompt for
+    /// the whole list unless the user lets the site sign without asking.
+    /// Every key is checked as a point on the curve before the private key
+    /// is touched, and before any prompt; one bad key refuses the call.
+    private func handleDeriveSharedSecrets(
+        id: Int, origin: OriginIdentity, params: [String: Any]
+    ) async {
+        let Code = SwarmRouter.ErrorPayload.Code.self
+        let Reason = SwarmRouter.ErrorPayload.Reason.self
+        guard assertEligibleAndFree(id: id, origin: origin),
+              requireConnectedOrigin(id: id, origin: origin) else { return }
+
+        do {
+            try SwarmRouter.requireEmptyOptions(params)
+        } catch let SwarmRouter.RouterError.invalidParams(reason, message, details) {
+            return replyError(id: id, code: Code.invalidParams, message: message, reason: reason, details: details)
+        } catch {
+            return replyError(id: id, code: Code.internalError, message: "\(error)")
+        }
+        guard let list = params["publicKeys"] as? [Any], !list.isEmpty else {
+            return replyError(id: id, code: Code.invalidParams,
+                              message: "publicKeys must be a non-empty array of secp256k1 public keys.",
+                              reason: Reason.invalidPublicKey)
+        }
+        let limit = SwarmEncryptionKey.maxSharedSecretKeys
+        guard list.count <= limit else {
+            return replyError(id: id, code: Code.invalidParams,
+                              message: "At most \(limit) public keys per call.",
+                              reason: Reason.payloadTooLarge,
+                              details: .limit(limit, actual: list.count))
+        }
+        var publicKeys: [secp256k1.KeyAgreement.PublicKey] = []
+        for (index, raw) in list.enumerated() {
+            guard let key = SwarmEncryptionKey.parsePublicKey(raw) else {
+                return replyError(id: id, code: Code.invalidParams,
+                                  message: "publicKeys[\(index)] is not a secp256k1 public key.",
+                                  reason: Reason.invalidPublicKey,
+                                  details: SwarmRouter.ErrorDetails(values: ["index": .int(index)]))
+            }
+            publicKeys.append(key)
+        }
+
+        let decision = await approveFeedTier(
+            origin: origin, tier: .signing, scope: .encryptionKey(keyCount: publicKeys.count)
+        )
+        guard case .approved = decision else {
+            return replyError(id: id, code: Code.userRejected, message: "User rejected the request.")
+        }
+        do {
+            let key = try services.vault.signingKey(at: .siteEncryptionKey(permissionKey: origin.key)).privateKey
+            let secrets = try SwarmEncryptionKey.sharedSecrets(privateKey: key, publicKeys: publicKeys)
+            services.permissionStore.touchLastUsed(origin: origin.key)
+            reply(id: id, result: ["sharedSecrets": secrets])
+        } catch {
+            replyError(id: id, code: Code.internalError, message: "Couldn't derive the shared secrets: \(error)")
         }
     }
 

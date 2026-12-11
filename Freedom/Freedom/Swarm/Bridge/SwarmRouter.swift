@@ -157,6 +157,9 @@ final class SwarmRouter {
             static let subscriptionCancelled = "subscription_cancelled"
             /// -32603: deriving a topic's GSOC signer failed.
             static let gsocMiningFailed = "gsoc_mining_failed"
+            /// -32602 (encryption-key extension): a public key that isn't a
+            /// point on secp256k1; `data.index` names the entry.
+            static let invalidPublicKey = "invalid_public_key"
         }
     }
 

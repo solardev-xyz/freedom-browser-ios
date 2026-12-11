@@ -235,6 +235,9 @@
     writeSingleOwnerChunk: function (params) { return makeRequest('swarm_writeSingleOwnerChunk', params); },
     readSingleOwnerChunk: function (params) { return makeRequest('swarm_readSingleOwnerChunk', params); },
     getSigningIdentity: function () { return makeRequest('swarm_getSigningIdentity'); },
+    // Encryption-key extension (SWIP §"Convenience Methods").
+    getEncryptionKey: function () { return makeRequest('swarm_getEncryptionKey'); },
+    deriveSharedSecrets: function (params) { return makeRequest('swarm_deriveSharedSecrets', params); },
     // Messaging extension (SWIP messaging §"Convenience Methods").
     getMessagingIdentity: function () { return makeRequest('swarm_getMessagingIdentity'); },
     subscribe: function (params) { return makeRequest('swarm_subscribe', params); },
