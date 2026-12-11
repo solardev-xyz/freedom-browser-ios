@@ -226,9 +226,21 @@ struct FreedomApp: App {
             // Composed once; closure reads the three observables live so a
             // sync tick / stamp purchase is reflected on the next
             // swarm_getCapabilities without rebuilding anything.
+            let nodePhase: @MainActor () -> SwarmNodePhase = {
+                SwarmNodePhase.of(
+                    status: swarmInstance.status,
+                    identitySwapping: beeIdentity.status == .swapping,
+                    enabled: settings.swarmNodeEnabled
+                )
+            }
             let nodeFailureReason: @MainActor () -> String? = {
-                if swarmInstance.status != .running {
-                    return SwarmRouter.ErrorPayload.Reason.nodeStopped
+                // SWIP §"4900 reasons": a node that is starting or being
+                // restarted is `node-not-ready`; `node-stopped` is one that
+                // is off, has failed or doesn't answer.
+                switch nodePhase() {
+                case .comingUp: return SwarmRouter.ErrorPayload.Reason.nodeNotReady
+                case .off: return SwarmRouter.ErrorPayload.Reason.nodeStopped
+                case .ready: break
                 }
                 if readiness.state != .ready {
                     return SwarmRouter.ErrorPayload.Reason.nodeNotReady
@@ -267,7 +279,8 @@ struct FreedomApp: App {
                 feedWriteLock: SwarmFeedWriteLock(),
                 nodeFailureReason: nodeFailureReason,
                 currentStamps: { stamps.stamps },
-                getTag: { try await swarmBee.getTag(uid: $0) }
+                getTag: { try await swarmBee.getTag(uid: $0) },
+                nodePhase: nodePhase
             )
             self._swarmUserPublisher = State(wrappedValue: SwarmUserPublisher(
                 publishService: swarmServices.publishService,

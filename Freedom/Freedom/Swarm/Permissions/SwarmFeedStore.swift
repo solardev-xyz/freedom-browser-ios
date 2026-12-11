@@ -86,22 +86,16 @@ final class SwarmFeedStore {
         source: SwarmMutationSource = .user
     ) {
         if feedIdentity(origin: origin) != nil { return }
+        // New app-scoped identities follow the SWIP recipe (n = 0, the
+        // origin's first); `publisherKeyIndex` stays for older rows.
         let identity = SwarmFeedIdentity(
             origin: origin,
             identityMode: identityMode,
-            publisherKeyIndex: identityMode == .appScoped
-                ? computeNextPublisherKeyIndex() : nil
+            recipeIndex: identityMode == .appScoped ? 0 : nil
         )
         context.insert(identity)
         save()
         if source == .user { onUserMutation?(origin, "identity") }
-    }
-
-    private func computeNextPublisherKeyIndex() -> Int {
-        let descriptor = FetchDescriptor<SwarmFeedIdentity>()
-        let rows = (try? context.fetch(descriptor)) ?? []
-        let max = rows.compactMap(\.publisherKeyIndex).max() ?? -1
-        return max + 1
     }
 
     private func save() { context.saveLogging("SwarmFeedStore", to: log) }

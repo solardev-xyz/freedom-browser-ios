@@ -53,6 +53,12 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         "swarm_getCapabilities", "swarm_readFeedEntry", "swarm_readChunk", "swarm_readData",
         "swarm_readSingleOwnerChunk", "swarm_listFeeds", "swarm_unsubscribe",
     ]
+    /// Methods that answer without the node (local state or a prompt), so
+    /// they never wait for one that is coming up.
+    private static let nodeIndependentMethods: Set<String> = [
+        "swarm_getCapabilities", "swarm_requestAccess", "swarm_listFeeds",
+        "swarm_unsubscribe", "swarm_getSigningIdentity",
+    ]
     /// One manifest check per (page load, origin). A user rejection
     /// stays cached so the page can't re-prompt until it navigates;
     /// anything else that failed is dropped so the next call retries.
@@ -180,6 +186,19 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
                 code: SwarmRouter.ErrorPayload.Code.unauthorized,
                 message: "No origin identity — cannot route request.",
                 reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin
+            )
+        }
+
+        // SWIP §"4900 reasons": while the node is starting or being
+        // restarted by the app, calls wait for it (bounded) instead of
+        // failing with node-stopped. getCapabilities reports
+        // node-not-ready meanwhile, and methods that don't touch the node
+        // answer at once.
+        if !Self.nodeIndependentMethods.contains(method), !(await nodeIsUp()) {
+            return replyError(
+                id: id, code: SwarmRouter.ErrorPayload.Code.nodeUnavailable,
+                message: "The Swarm node is still starting.",
+                reason: SwarmRouter.ErrorPayload.Reason.nodeNotReady
             )
         }
 
@@ -320,6 +339,20 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
             return allowed ? nil : .init(code: Code.userRejected,
                                          message: "User rejected the request.", dataReason: nil)
         }
+    }
+
+    /// Waits while the node is coming up, for at most
+    /// `services.nodeHoldTimeout`. False when it is still coming up then;
+    /// a node that is (or turns) off lets the call through to fail as it
+    /// would anyway.
+    private func nodeIsUp() async -> Bool {
+        guard services.nodePhase() == .comingUp else { return true }
+        let deadline = Date().addingTimeInterval(services.nodeHoldTimeout)
+        while services.nodePhase() == .comingUp {
+            guard Date() < deadline else { return false }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        return true
     }
 
     // MARK: - Approval-flow guards

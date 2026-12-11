@@ -61,4 +61,10 @@ struct SwarmServices {
     /// so unit tests can stub without `URLSession`/`URLProtocol`
     /// mocking — same pattern as `currentStamps` / `nodeFailureReason`.
     let getTag: @MainActor (Int) async throws -> BeeAPIClient.TagResponse
+    /// Whether the node is up, coming up (starting, or restarted by the
+    /// app), or off. Read live; calls wait while it is coming up.
+    var nodePhase: @MainActor () -> SwarmNodePhase = { .ready }
+    /// How long a page's call waits for a node that is coming up before it
+    /// fails with `node-not-ready` (desktop waits 30 s as well).
+    var nodeHoldTimeout: TimeInterval = 30
 }
