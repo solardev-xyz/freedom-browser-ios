@@ -42,10 +42,12 @@ final class SwarmFeedWriteLockTests: XCTestCase {
         }
         _ = try await (first, second)
         let timings = await recorder.snapshot()
-        XCTAssertNotNil(timings["A"])
-        XCTAssertNotNil(timings["B"])
-        // B starts AFTER A ends (within @MainActor scheduling tolerance).
-        XCTAssertGreaterThanOrEqual(timings["B"]!.start, timings["A"]!.end)
+        let a = try XCTUnwrap(timings["A"])
+        let b = try XCTUnwrap(timings["B"])
+        // `async let` doesn't promise which child takes the lock first,
+        // so assert only that the two bodies never overlapped.
+        let (earlier, later) = a.start <= b.start ? (a, b) : (b, a)
+        XCTAssertGreaterThanOrEqual(later.start, earlier.end)
     }
 
     /// Concurrent calls on *different* topics run in parallel — B's
