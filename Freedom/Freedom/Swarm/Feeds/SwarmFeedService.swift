@@ -9,9 +9,12 @@ struct SwarmFeedService {
         _ owner: String, _ topic: String, _ batchID: String
     ) async throws -> String
 
-    typealias ReadFeed = @MainActor (
-        _ owner: String, _ topic: String, _ index: UInt64?
-    ) async throws -> BeeAPIClient.FeedReadResult
+    /// The index the next append to a feed writes at (0 for an empty
+    /// feed). Live: `SwarmFeedReader.nextWriteIndex`, which checks a lookup
+    /// "not found" against the update chunks before starting over at 0.
+    typealias NextWriteIndex = @MainActor (
+        _ owner: String, _ topic: String
+    ) async throws -> UInt64
 
     typealias UploadSOC = @MainActor (
         _ owner: String, _ identifier: String, _ sig: String,
@@ -30,7 +33,7 @@ struct SwarmFeedService {
     typealias GetChunk = @MainActor (_ reference: String) async throws -> Data
 
     let createFeedManifest: CreateManifest
-    let readFeed: ReadFeed
+    let nextWriteIndex: NextWriteIndex
     let uploadSOC: UploadSOC
     let uploadBytes: UploadBytes
     let getChunk: GetChunk
@@ -42,10 +45,8 @@ struct SwarmFeedService {
                     owner: owner, topic: topic, batchID: batchID
                 )
             },
-            readFeed: { owner, topic, index in
-                try await bee.getFeedPayload(
-                    owner: owner, topic: topic, index: index
-                )
+            nextWriteIndex: { owner, topic in
+                try await SwarmFeedReader.live(bee: bee).nextWriteIndex(owner: owner, topic: topic)
             },
             uploadSOC: { owner, identifier, sig, body, batchID in
                 try await bee.postSOC(
@@ -307,16 +308,14 @@ struct SwarmFeedService {
         }
     }
 
-    /// Latest-update read: bee returns `feedIndexNext` for the next
-    /// writable index. Empty feed (bee 404) starts at 0.
+    /// The next writable index (0 for an empty feed). A feed whose latest
+    /// entry the node's lookup can't resolve is continued, not restarted
+    /// under its own head (`SwarmFeedReader.nextWriteIndex`).
     private func resolveNextIndex(
         ownerHex: String, topicHex: String
     ) async throws -> UInt64 {
         do {
-            let read = try await readFeed(ownerHex, topicHex, nil)
-            return read.nextIndex ?? read.index + 1
-        } catch BeeAPIClient.Error.notFound {
-            return 0
+            return try await nextWriteIndex(ownerHex, topicHex)
         } catch BeeAPIClient.Error.notRunning {
             throw FeedServiceError.unreachable
         } catch {

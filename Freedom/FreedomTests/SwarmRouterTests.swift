@@ -154,7 +154,7 @@ final class SwarmRouterTests: XCTestCase {
                 method: method, params: params, origin: connectedOrigin
             )
             XCTFail("Expected invalidParams", file: file, line: line)
-        } catch SwarmRouter.RouterError.invalidParams(let thrownReason, _) {
+        } catch SwarmRouter.RouterError.invalidParams(let thrownReason, _, _) {
             if let reason {
                 XCTAssertEqual(thrownReason, reason, file: file, line: line)
             }
@@ -330,7 +330,7 @@ final class SwarmRouterTests: XCTestCase {
                 method: "swarm_listFeeds", params: [:], origin: connectedOrigin
             )
             XCTFail("Expected rate_limited")
-        } catch SwarmRouter.RouterError.invalidParams(let reason, _) {
+        } catch SwarmRouter.RouterError.invalidParams(let reason, _, _) {
             XCTAssertEqual(reason, SwarmRouter.ErrorPayload.Reason.rateLimited)
         }
     }

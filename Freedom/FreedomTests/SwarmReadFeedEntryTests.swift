@@ -201,18 +201,46 @@ final class SwarmReadFeedEntryTests: XCTestCase {
         XCTAssertEqual(result["encoding"] as? String, "base64")
     }
 
-    func testSpecificIndexReadHasNullNextIndex() async throws {
+    /// SWIP §"swarm_readFeedEntry" `nextIndex`: an explicit read gives
+    /// `index + 1` whether or not that slot is taken (the Feed Journal
+    /// test case expects 1 after reading index 0).
+    func testSpecificIndexReadGivesIndexPlusOne() async throws {
         var stubs = Stubs()
-        stubs.readResult = .success(.init(
-            payload: payloadBytes, index: 3, nextIndex: 4  // bee reports it; SWIP says drop
-        ))
+        stubs.readResult = .success(.init(payload: payloadBytes, index: 3, nextIndex: nil))
         let router = makeRouter(stubs)
         let result = try await router.readFeedEntry(
             params: ["topic": validTopic, "owner": validOwner, "index": 3],
             origin: origin
         )
         XCTAssertEqual(result["index"] as? Int, 3)
+        XCTAssertEqual(result["nextIndex"] as? Int, 4)
+    }
+
+    func testNextIndexPastMaxSafeIntegerIsNull() async throws {
+        let maxSafe = Int(SwarmRouter.maxSafeInteger)
+        var stubs = Stubs()
+        stubs.readResult = .success(.init(payload: payloadBytes, index: UInt64(maxSafe), nextIndex: nil))
+        let router = makeRouter(stubs)
+        let result = try await router.readFeedEntry(
+            params: ["topic": validTopic, "owner": validOwner, "index": maxSafe],
+            origin: origin
+        )
+        XCTAssertEqual(result["index"] as? Int, maxSafe)
         XCTAssertTrue(result["nextIndex"] is NSNull)
+    }
+
+    /// A latest index past 2^53 − 1 can't reach the page intact; it is
+    /// refused rather than rounded (or trapping on `Int(_:)` past Int.max).
+    func testLatestIndexPastMaxSafeIntegerIsRefused() async throws {
+        var stubs = Stubs()
+        stubs.readResult = .success(.init(payload: payloadBytes, index: .max, nextIndex: nil))
+        let router = makeRouter(stubs)
+        do {
+            _ = try await router.readFeedEntry(params: ["topic": validTopic, "owner": validOwner], origin: origin)
+            XCTFail("expected a refusal")
+        } catch SwarmRouter.RouterError.internalError {
+            // expected
+        }
     }
 
     // MARK: - Helpers
@@ -226,7 +254,7 @@ final class SwarmReadFeedEntryTests: XCTestCase {
         do {
             _ = try await router.readFeedEntry(params: params, origin: origin)
             XCTFail("expected invalidParams", file: file, line: line)
-        } catch SwarmRouter.RouterError.invalidParams(let reason, _) {
+        } catch SwarmRouter.RouterError.invalidParams(let reason, _, _) {
             if let expected {
                 XCTAssertEqual(reason, expected, file: file, line: line)
             }

@@ -83,7 +83,7 @@ final class SwarmFeedServiceTests: XCTestCase {
     func testUpdateFeedOnEmptyFeedStartsAtIndexZero() async throws {
         var captured: (owner: String, identifier: String, sig: String, body: Data, batchID: String)?
         let service = makeService(
-            readFeed: { _, _, _ in throw BeeAPIClient.Error.notFound },
+            nextWriteIndex: { _, _ in 0 },
             uploadSOC: { owner, identifier, sig, body, batchID in
                 captured = (owner, identifier, sig, body, batchID)
                 return (reference: self.testManifestRef, tagUid: 7)
@@ -115,9 +115,7 @@ final class SwarmFeedServiceTests: XCTestCase {
     func testUpdateFeedUsesFeedIndexNextWhenBeeProvidesIt() async throws {
         var capturedIdentifier: String?
         let service = makeService(
-            readFeed: { _, _, _ in
-                BeeAPIClient.FeedReadResult(payload: Data(), index: 4, nextIndex: 5)
-            },
+            nextWriteIndex: { _, _ in 5 },
             uploadSOC: { _, identifier, _, _, _ in
                 capturedIdentifier = identifier
                 return (reference: self.testManifestRef, tagUid: nil)
@@ -134,26 +132,6 @@ final class SwarmFeedServiceTests: XCTestCase {
             topic: Data(hex: testTopic)!, index: 5
         ).hexString
         XCTAssertEqual(capturedIdentifier, expectedId)
-    }
-
-    /// Bee may omit `feedIndexNext`; service falls back to
-    /// `feedIndex + 1`.
-    func testUpdateFeedFallsBackToFeedIndexPlusOne() async throws {
-        let service = makeService(
-            readFeed: { _, _, _ in
-                BeeAPIClient.FeedReadResult(payload: Data(), index: 9, nextIndex: nil)
-            },
-            uploadSOC: { _, _, _, _, _ in
-                (reference: self.testManifestRef, tagUid: nil)
-            }
-        )
-        let result = try await service.updateFeed(
-            ownerHex: testOwner, topicHex: testTopic,
-            contentReference: testContentRef,
-            privateKey: testPrivateKey,
-            batchID: testBatchID
-        )
-        XCTAssertEqual(result.index, 10)
     }
 
     func testUpdateFeedRejectsMalformedTopicHex() async {
@@ -192,7 +170,7 @@ final class SwarmFeedServiceTests: XCTestCase {
 
     func testUpdateFeedMapsReadFeedUnreachable() async {
         let service = makeService(
-            readFeed: { _, _, _ in throw BeeAPIClient.Error.notRunning }
+            nextWriteIndex: { _, _ in throw BeeAPIClient.Error.notRunning }
         )
         await assertThrows(SwarmFeedService.FeedServiceError.unreachable) {
             try await service.updateFeed(
@@ -205,7 +183,7 @@ final class SwarmFeedServiceTests: XCTestCase {
 
     func testUpdateFeedMapsUploadSOCUnreachable() async {
         let service = makeService(
-            readFeed: { _, _, _ in throw BeeAPIClient.Error.notFound },
+            nextWriteIndex: { _, _ in 0 },
             uploadSOC: { _, _, _, _, _ in throw BeeAPIClient.Error.notRunning }
         )
         await assertThrows(SwarmFeedService.FeedServiceError.unreachable) {
@@ -225,7 +203,7 @@ final class SwarmFeedServiceTests: XCTestCase {
     func testWriteFeedEntryAutoIndexEmptyFeed() async throws {
         var capturedBody: Data?
         let service = makeService(
-            readFeed: { _, _, _ in throw BeeAPIClient.Error.notFound },
+            nextWriteIndex: { _, _ in 0 },
             uploadSOC: { _, _, _, body, _ in
                 capturedBody = body
                 return (reference: self.testManifestRef, tagUid: 7)
@@ -247,9 +225,7 @@ final class SwarmFeedServiceTests: XCTestCase {
     /// the latest read.
     func testWriteFeedEntryAutoIndexUsesNextIndex() async throws {
         let service = makeService(
-            readFeed: { _, _, _ in
-                BeeAPIClient.FeedReadResult(payload: Data(), index: 4, nextIndex: 5)
-            },
+            nextWriteIndex: { _, _ in 5 },
             uploadSOC: { _, _, _, _, _ in
                 (reference: self.testManifestRef, tagUid: nil)
             }
@@ -337,7 +313,7 @@ final class SwarmFeedServiceTests: XCTestCase {
         var getChunkCalled = false
         var capturedSocBody: Data?
         let service = makeService(
-            readFeed: { _, _, _ in throw BeeAPIClient.Error.notFound },
+            nextWriteIndex: { _, _ in 0 },
             uploadSOC: { _, _, _, body, _ in
                 capturedSocBody = body
                 return (reference: self.testManifestRef, tagUid: nil)
@@ -405,7 +381,7 @@ final class SwarmFeedServiceTests: XCTestCase {
     /// surface "wrong closure called" via `FeedServiceError.other`.
     private func makeService(
         createManifest: SwarmFeedService.CreateManifest? = nil,
-        readFeed: SwarmFeedService.ReadFeed? = nil,
+        nextWriteIndex: SwarmFeedService.NextWriteIndex? = nil,
         uploadSOC: SwarmFeedService.UploadSOC? = nil,
         uploadBytes: SwarmFeedService.UploadBytes? = nil,
         getChunk: SwarmFeedService.GetChunk? = nil
@@ -414,9 +390,9 @@ final class SwarmFeedServiceTests: XCTestCase {
             createFeedManifest: createManifest ?? { _, _, _ in
                 XCTFail("createFeedManifest unexpectedly called"); return ""
             },
-            readFeed: readFeed ?? { _, _, _ in
-                XCTFail("readFeed unexpectedly called")
-                return BeeAPIClient.FeedReadResult(payload: Data(), index: 0, nextIndex: nil)
+            nextWriteIndex: nextWriteIndex ?? { _, _ in
+                XCTFail("nextWriteIndex unexpectedly called")
+                return 0
             },
             uploadSOC: uploadSOC ?? { _, _, _, _, _ in
                 XCTFail("uploadSOC unexpectedly called")

@@ -203,8 +203,8 @@ final class SwarmBridgeHistoryTests: XCTestCase {
         grantConnectedFeedIdentity(name: "posts")
         fixture.permissionStore.setAutoApproveFeeds(origin: connectedOrigin.key, enabled: true)
         armUsableStamps()
-        fixture.stubs.readFeedFromService = { _, _, _ in
-            throw BeeAPIClient.Error.notFound  // empty feed → next index = 0
+        fixture.stubs.nextWriteIndex = { _, _ in
+            0  // empty feed → next index = 0
         }
         fixture.stubs.uploadSOC = { _, _, _, _, _ in
             (reference: self.testManifestRef, tagUid: 13)
@@ -232,8 +232,8 @@ final class SwarmBridgeHistoryTests: XCTestCase {
         grantConnectedFeedIdentity(name: "log")
         fixture.permissionStore.setAutoApproveFeeds(origin: connectedOrigin.key, enabled: true)
         armUsableStamps()
-        fixture.stubs.readFeedFromService = { _, _, _ in
-            BeeAPIClient.FeedReadResult(payload: Data(), index: 3, nextIndex: 4)
+        fixture.stubs.nextWriteIndex = { _, _ in
+            4
         }
         fixture.stubs.uploadSOC = { _, _, _, _, _ in
             (reference: self.testManifestRef, tagUid: 99)

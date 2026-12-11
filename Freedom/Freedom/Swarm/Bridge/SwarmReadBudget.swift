@@ -64,6 +64,20 @@ final class SwarmReadBudget {
         windows[origin] = window
     }
 
+    /// SWIP `rate_limited` extra fields: the budget that was exceeded and
+    /// when the window rolls over.
+    func refusalDetails(origin: String, isConnected: Bool) -> SwarmRouter.ErrorDetails {
+        let limits: Limits = isConnected ? .connected : .anonymous
+        let window = currentWindow(origin: origin)
+        let remaining = max(0, Self.window - now().timeIntervalSince(window.start))
+        return SwarmRouter.ErrorDetails(values: [
+            "windowMs": .int(Int(Self.window * 1000)),
+            "maxRequests": .int(limits.maxRequests),
+            "maxBytes": .int(limits.maxBytes),
+            "retryAfterMs": .int(Int((remaining * 1000).rounded(.up))),
+        ])
+    }
+
     private func currentWindow(origin: String) -> Window {
         let current = now()
         if let window = windows[origin],

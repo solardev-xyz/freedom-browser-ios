@@ -123,6 +123,17 @@ enum SwarmChunkCodec {
     /// JSON-safe span for read replies: `Int` within the JS
     /// safe-integer range, decimal `String` above it (the JS preload
     /// converts strings back to `BigInt`).
+    /// The data size a root chunk's span stands for. The span's most
+    /// significant byte carries the erasure-coding redundancy level when
+    /// it is above 128 (bee `redundancy.IsLevelEncoded`; bee-js and desktop
+    /// `dataSizeFromSpan`), so it is cleared first (SWIP §"swarm_readData").
+    static func dataSize(span: Data) -> UInt64 {
+        precondition(span.count == 8, "span must be 8 bytes")
+        var bytes = [UInt8](span)
+        if bytes[7] > 128 { bytes[7] = 0 }
+        return bytes.withUnsafeBytes { UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self)) }
+    }
+
     static func spanJSON(_ value: UInt64) -> Any {
         value <= maxSafeJSInteger ? Int(value) : String(value)
     }

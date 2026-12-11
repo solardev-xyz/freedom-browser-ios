@@ -128,9 +128,9 @@ final class SwarmProviderComplianceTests: XCTestCase {
             }),
             feedService: SwarmFeedService(
                 createFeedManifest: { _, _, _ in XCTFail("createFeedManifest called"); return "" },
-                readFeed: { _, _, _ in
-                    XCTFail("readFeed called")
-                    return BeeAPIClient.FeedReadResult(payload: Data(), index: 0, nextIndex: nil)
+                nextWriteIndex: { _, _ in
+                    XCTFail("nextWriteIndex called")
+                    return 0
                 },
                 uploadSOC: { _, _, _, _, _ in XCTFail("feed uploadSOC called"); return ("", nil) },
                 uploadBytes: { _, _ in XCTFail("uploadBytes called"); return "" },
@@ -390,9 +390,9 @@ final class SwarmProviderComplianceTests: XCTestCase {
             }),
             feedService: SwarmFeedService(
                 createFeedManifest: { _, _, _ in XCTFail("createFeedManifest called"); return "" },
-                readFeed: { _, _, _ in
-                    XCTFail("readFeed called")
-                    return BeeAPIClient.FeedReadResult(payload: Data(), index: 0, nextIndex: nil)
+                nextWriteIndex: { _, _ in
+                    XCTFail("nextWriteIndex called")
+                    return 0
                 },
                 uploadSOC: { _, _, _, _, _ in XCTFail("feed uploadSOC called"); return ("", nil) },
                 uploadBytes: { _, _ in XCTFail("uploadBytes called"); return "" },

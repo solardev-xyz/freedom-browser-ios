@@ -178,7 +178,7 @@ final class SwarmUserPublisher {
             if let tag = try? await getTag(tagUid) {
                 guard !Task.isCancelled else { return }
                 state = .uploading(label: label, progress: tag.progressPercent)
-                if tag.isDone { return }
+                if tag.allSent { return }
             } else {
                 return
             }
