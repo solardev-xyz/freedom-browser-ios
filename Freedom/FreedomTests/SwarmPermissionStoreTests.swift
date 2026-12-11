@@ -18,6 +18,16 @@ final class SwarmPermissionStoreTests: XCTestCase {
         XCTAssertTrue(store.isConnected("foo.eth"))
     }
 
+    func testConnectedAtFollowsTheConnection() {
+        XCTAssertNil(store.connectedAt("foo.eth"))
+        store.grant(origin: "foo.eth")
+        let since = try? XCTUnwrap(store.connectedAt("foo.eth"))
+        XCTAssertNotNil(since)
+        XCTAssertLessThanOrEqual(abs(since?.timeIntervalSinceNow ?? 99), 5)
+        store.revoke(origin: "foo.eth")
+        XCTAssertNil(store.connectedAt("foo.eth"))
+    }
+
     func testGrantTwiceIsIdempotent() {
         store.grant(origin: "foo.eth")
         store.grant(origin: "foo.eth")

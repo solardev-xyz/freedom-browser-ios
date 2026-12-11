@@ -27,9 +27,10 @@ struct SiteSettingsButton: View {
             SiteSettingsSheet(host: host, permissions: permissions, onReload: onReload)
         }
         #if DEBUG
-        // FREEDOM_DEBUG_SHOW=site opens the sheet for screenshots.
+        // FREEDOM_DEBUG_SHOW=site opens the sheet for screenshots
+        // (site-large: at full height).
         .task {
-            if ProcessInfo.processInfo.environment["FREEDOM_DEBUG_SHOW"] == "site" {
+            if ["site", "site-large"].contains(ProcessInfo.processInfo.environment["FREEDOM_DEBUG_SHOW"]) {
                 try? await Task.sleep(for: .seconds(2))
                 showingSheet = true
             }
@@ -39,20 +40,21 @@ struct SiteSettingsButton: View {
 }
 
 /// Per-site controls, Safari's "Website Settings": ad blocking for this
-/// site and the permissions it holds.
+/// site, the permissions it holds and its Swarm access.
 struct SiteSettingsSheet: View {
     let host: String
     var permissions: SitePermissionContext? = nil
     let onReload: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var detent = Self.initialDetent
 
     var body: some View {
         NavigationStack {
             List {
                 SiteAdblockSection(host: host, onReload: onReload)
                 if let permissions {
-                    SitePermissionsSection(permissions: permissions)
+                    SiteAccessSections(permissions: permissions)
                 }
             }
             .navigationTitle(host)
@@ -63,7 +65,14 @@ struct SiteSettingsSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.medium, .large], selection: $detent)
+    }
+
+    private static var initialDetent: PresentationDetent {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["FREEDOM_DEBUG_SHOW"] == "site-large" { return .large }
+        #endif
+        return .medium
     }
 }
 
@@ -116,6 +125,30 @@ struct SiteAdblockSection: View {
             return "Off for all of \(entry). Turning it on here turns it back on there too."
         }
         return "Turning it off allows ads, trackers and scriptlets on \(adblock.normalizedHost(host) ?? host) and reloads the page. All exceptions are listed in Settings → Ad Blocking."
+    }
+}
+
+/// What a site may do: its browser permissions, then its Swarm access
+/// when it has any (the rows of Settings → Swarm → Connected sites). The
+/// empty permissions placeholder shows only when there is no Swarm
+/// section either, so a site connected to Swarm doesn't read as one that
+/// "hasn't asked for anything".
+struct SiteAccessSections: View {
+    let permissions: SitePermissionContext
+
+    @Environment(SwarmPermissionStore.self) private var swarmPermissions
+    @Environment(SwarmManifestStore.self) private var swarmManifests
+
+    var body: some View {
+        let swarmOrigin = permissions.swarmOriginWithAccess(
+            permissionStore: swarmPermissions, manifestStore: swarmManifests
+        )
+        if swarmOrigin == nil || !permissions.entries.isEmpty {
+            SitePermissionsSection(permissions: permissions)
+        }
+        if let swarmOrigin {
+            SwarmSiteSection(origin: swarmOrigin, placement: .pageSheet)
+        }
     }
 }
 

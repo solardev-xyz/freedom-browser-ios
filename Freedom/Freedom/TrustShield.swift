@@ -140,7 +140,7 @@ private struct TrustDetailsSheet: View {
                     SiteAdblockSection(host: adblockHost, onReload: onReload)
                 }
                 if let permissions {
-                    SitePermissionsSection(permissions: permissions)
+                    SiteAccessSections(permissions: permissions)
                 }
             }
             .navigationTitle("Trust")

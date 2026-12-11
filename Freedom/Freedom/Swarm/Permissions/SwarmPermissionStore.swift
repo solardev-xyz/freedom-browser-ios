@@ -74,6 +74,12 @@ final class SwarmPermissionStore {
         connectedOrigins.contains(origin)
     }
 
+    /// When the site connected; `nil` when it isn't.
+    func connectedAt(_ origin: String) -> Date? {
+        guard isConnected(origin) else { return nil }
+        return fetch(origin: origin)?.connectedAt
+    }
+
     /// Every connected origin, for Settings → Swarm → Connected sites.
     var connectedOriginKeys: [String] {
         connectedOrigins.sorted()

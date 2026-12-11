@@ -12,9 +12,10 @@ struct URLPill: View {
     @FocusState.Binding var isFocused: Bool
     let trust: ENSTrust?
     var onchain: OnchainAppProvenance? = nil
-    /// The page's site permissions: in the site-settings sheet on web
-    /// pages, a section in the shield's sheet when there is a shield, or an
-    /// indicator where the shield sits on other pages with decisions.
+    /// The page's site permissions and Swarm access: in the site-settings
+    /// sheet on web pages, sections in the shield's sheet when there is a
+    /// shield, or an indicator where the shield sits on other pages that
+    /// hold either.
     var permissions: SitePermissionContext? = nil
     /// Private tab: a glyph where the shield sits, and a darker field.
     var isPrivate: Bool = false
@@ -31,6 +32,9 @@ struct URLPill: View {
     let onSubmit: () -> Void
     let onReload: () -> Void
     let onStop: () -> Void
+
+    @Environment(SwarmPermissionStore.self) private var swarmPermissions
+    @Environment(SwarmManifestStore.self) private var swarmManifests
 
     static let placeholder = "Search or enter address"
 
@@ -50,7 +54,10 @@ struct URLPill: View {
                     )
                 } else if webPage, let host = siteHost ?? displayURL?.host {
                     SiteSettingsButton(host: host, permissions: permissions, isPrivate: isPrivate, onReload: onReload)
-                } else if let permissions, !permissions.entries.isEmpty {
+                } else if let permissions, !permissions.entries.isEmpty
+                            || permissions.swarmOriginWithAccess(
+                                permissionStore: swarmPermissions, manifestStore: swarmManifests
+                            ) != nil {
                     SitePermissionIndicator(context: permissions)
                 } else if isPrivate {
                     Image(systemName: "eye.slash.fill")
