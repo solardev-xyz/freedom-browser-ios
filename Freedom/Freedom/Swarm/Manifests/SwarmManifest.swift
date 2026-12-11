@@ -2,9 +2,11 @@ import CryptoKit
 import Foundation
 
 /// A capability a bzz-hosted app can declare in its permission manifest
-/// (`bzz://<host>/freedom-manifest.json`). Same four keys, labels and
-/// details as desktop's `CAPABILITY_KEYS` / `CAPABILITY_META` so a
-/// manifest reads identically on both platforms.
+/// (`bzz://<host>/swarm-manifest.json`, or the older
+/// `freedom-manifest.json`). Same keys, labels and details as desktop's
+/// `CAPABILITY_KEYS` / `CAPABILITY_META` so a manifest reads identically
+/// on both platforms. `storage` is a valid key (SWIP storage extension)
+/// that iOS doesn't implement yet: see `SwarmManifest.unsupportedCapabilities`.
 enum SwarmManifestCapability: String, CaseIterable, Codable, Sendable {
     case publish
     case feeds
@@ -30,15 +32,15 @@ enum SwarmManifestCapability: String, CaseIterable, Codable, Sendable {
     }
 
     /// What "Allow all" turns on for this capability, in application
-    /// order (connection first — the auto-approve flags and the
-    /// messaging grant live on the connection row). Desktop's
-    /// `PROJECTIONS`, minus its separate feed-grant flag: on iOS the
-    /// feed grant *is* the `SwarmFeedIdentity` row, and feeds and
-    /// signing share one auto-approve flag (one feed/signing tier).
+    /// order (connection first — the grants and auto-approve flags live
+    /// on the connection row). Desktop's `PROJECTIONS`: feeds and signing
+    /// share the identity and the feed grant, and each has its own
+    /// auto-approve (SWIP §"What a capability grants").
     var projections: [SwarmManifestProjection] {
         switch self {
         case .publish: [.connection, .autoApprovePublish]
-        case .feeds, .signing: [.connection, .identity, .autoApproveFeeds]
+        case .feeds: [.connection, .identity, .feedGrant, .autoApproveFeeds]
+        case .signing: [.connection, .identity, .feedGrant, .autoApproveSigning]
         case .messaging: [.connection, .messagingGrant, .autoApproveMessaging]
         }
     }
@@ -50,18 +52,34 @@ enum SwarmManifestCapability: String, CaseIterable, Codable, Sendable {
 enum SwarmManifestProjection: String, CaseIterable, Codable, Sendable {
     case connection
     case identity
+    case feedGrant
     case messagingGrant
     case autoApprovePublish = "autoApprove.publish"
     case autoApproveFeeds = "autoApprove.feeds"
+    case autoApproveSigning = "autoApprove.signing"
     case autoApproveMessaging = "autoApprove.messaging"
 }
 
 /// A validated manifest — only the fields the sheet and the store use.
 struct SwarmManifest: Equatable, Sendable {
-    static let schema = "freedom-manifest/1"
+    /// Where a site declares its manifest, newest name first (desktop
+    /// `MANIFEST_FILES`): `swarm-manifest.json` is the SWIP's name,
+    /// `freedom-manifest.json` Freedom's original one, still read so apps
+    /// that ship it keep working. Each file carries its own schema.
+    static let files: [(name: String, schema: String)] = [
+        ("swarm-manifest.json", "swarm-manifest/1"),
+        ("freedom-manifest.json", "freedom-manifest/1"),
+    ]
+    /// Both schemas are the same v1 format, so the new one fingerprints
+    /// as the original: records and consent tokens from before the
+    /// rename still match, and a rename never prompts.
+    static let fingerprintSchemaAliases = ["swarm-manifest/1": "freedom-manifest/1"]
+    /// Capabilities the SWIP defines that iOS doesn't implement. A manifest
+    /// naming one is still valid (the SWIP lists them); they are neither
+    /// asked for nor granted, and the origin's other capabilities work.
+    static let unsupportedCapabilities = ["storage"]
     /// Desktop `MAX_BYTES`: a manifest body larger than this is invalid.
     static let maxBytes = 8 * 1024
-    static let fileName = "freedom-manifest.json"
 
     let schema: String
     let name: String
@@ -79,7 +97,8 @@ struct SwarmManifest: Equatable, Sendable {
     /// `{schema, capabilities: sortedKeys}`).
     var fingerprint: String {
         let keys = capabilities.keys.map(\.rawValue).sorted().map { "\"\($0)\"" }.joined(separator: ",")
-        let json = "{\"schema\":\"\(schema)\",\"capabilities\":[\(keys)]}"
+        let fingerprintSchema = Self.fingerprintSchemaAliases[schema] ?? schema
+        let json = "{\"schema\":\"\(fingerprintSchema)\",\"capabilities\":[\(keys)]}"
         return Self.sha256Hex(Data(json.utf8))
     }
 
@@ -101,7 +120,7 @@ struct SwarmManifest: Equatable, Sendable {
     /// Desktop's `validateManifest`: exact key sets at every level, a
     /// supported schema, and display text that is short and free of
     /// control / bidi characters (it is rendered verbatim on the sheet).
-    static func validate(_ data: Data) throws -> SwarmManifest {
+    static func validate(_ data: Data, schema: String = files[0].schema) throws -> SwarmManifest {
         guard let object = try? JSONSerialization.jsonObject(with: data) else {
             throw ValidationError.notJSON
         }
@@ -121,10 +140,19 @@ struct SwarmManifest: Equatable, Sendable {
         let capabilities = try exactKeys(root["capabilities"], allowed: ["swarm"], label: "capabilities")
         let swarm = try exactKeys(
             capabilities["swarm"],
-            allowed: SwarmManifestCapability.allCases.map(\.rawValue),
+            allowed: SwarmManifestCapability.allCases.map(\.rawValue) + unsupportedCapabilities,
             label: "capabilities.swarm"
         )
         guard !swarm.isEmpty else { throw ValidationError.emptyCapabilities }
+        // An unsupported capability must still be well-formed.
+        for key in unsupportedCapabilities {
+            guard let raw = swarm[key] else { continue }
+            let row = try exactKeys(raw, allowed: ["why"], label: "capability \(key)")
+            guard let why = row["why"] as? String, !hasUnsafeText(why, maxLength: 140),
+                  !why.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ValidationError.invalidReason(key)
+            }
+        }
 
         var declared: [SwarmManifestCapability: String] = [:]
         for capability in SwarmManifestCapability.allCases {

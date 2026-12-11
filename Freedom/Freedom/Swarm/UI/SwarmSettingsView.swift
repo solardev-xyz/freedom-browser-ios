@@ -76,11 +76,11 @@ struct SwarmSettingsView: View {
             }
 
             Section {
-                NavigationLink("App permissions") { SwarmManifestSettingsView() }
+                NavigationLink("Connected sites", value: SettingsPath.swarmSites)
             } header: {
-                Text("Apps")
+                Text("Sites")
             } footer: {
-                Text("Swarm apps that declare their permissions up front, and whether you let the declaration apply or kept asking each time.")
+                Text("Sites that can use your Swarm node: what they may do without asking, what their manifest declared, and disconnecting them.")
             }
 
             Section {

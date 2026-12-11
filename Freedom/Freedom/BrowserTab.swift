@@ -595,6 +595,7 @@ final class BrowserTab {
         // didStartProvisionalNavigation), so tear them down like
         // desktop's `did-navigate` hook does.
         swarmBridge?.cancelSubscriptions()
+        swarmBridge?.documentWillChange()
     }
 
     /// Every document-start script for the page about to load. WebKit has

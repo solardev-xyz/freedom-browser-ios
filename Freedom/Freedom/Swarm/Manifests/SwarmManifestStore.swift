@@ -434,15 +434,53 @@ final class SwarmManifestStore {
         runTransaction(origin: origin, record: record, operations: [])
     }
 
+    /// One-time move of persisted records to the split feed tiers (run
+    /// once, with `SwarmPermissionStore.migrateToSplitFeedTiers`). Before
+    /// it, `signing` owned `autoApprove.feeds` and the feed grant was the
+    /// identity: hand `signing`'s share of the former to
+    /// `autoApprove.signing`, and give `feedGrant` the identity's owners,
+    /// so a manifest that later drops a capability withdraws what it
+    /// granted.
+    func migrateToSplitFeedTiers() {
+        var changed = false
+        for (origin, var record) in records {
+            let feedsKey = SwarmManifestProjection.autoApproveFeeds.rawValue
+            let signingKey = SwarmManifestProjection.autoApproveSigning.rawValue
+            if let owners = record.managed[feedsKey], owners.contains(SwarmManifestCapability.signing.rawValue) {
+                let remaining = owners.filter { $0 != SwarmManifestCapability.signing.rawValue }
+                record.managed[feedsKey] = remaining.isEmpty ? nil : remaining
+                if remaining.isEmpty {
+                    // Only signing wanted it on: the flag goes with it.
+                    permissionStore.setAutoApproveFeeds(origin: origin, enabled: false, source: .manifest)
+                }
+                if permissionStore.isAutoApproveSigning(origin: origin) {
+                    record.managed[signingKey] = [SwarmManifestCapability.signing.rawValue]
+                }
+            }
+            if let owners = record.managed[SwarmManifestProjection.identity.rawValue],
+               record.managed[SwarmManifestProjection.feedGrant.rawValue] == nil,
+               permissionStore.hasFeedGrant(origin) {
+                record.managed[SwarmManifestProjection.feedGrant.rawValue] = owners
+            }
+            if records[origin] != record {
+                records[origin] = record
+                changed = true
+            }
+        }
+        if changed { save() }
+    }
+
     // MARK: - Projections
 
     private func currentValue(origin: String, projection: SwarmManifestProjection) -> Bool {
         switch projection {
         case .connection: permissionStore.isConnected(origin)
         case .identity: feedStore.feedIdentity(origin: origin) != nil
+        case .feedGrant: permissionStore.hasFeedGrant(origin)
         case .messagingGrant: permissionStore.hasMessagingGrant(origin)
         case .autoApprovePublish: permissionStore.isAutoApprovePublish(origin: origin)
         case .autoApproveFeeds: permissionStore.isAutoApproveFeeds(origin: origin)
+        case .autoApproveSigning: permissionStore.isAutoApproveSigning(origin: origin)
         case .autoApproveMessaging: permissionStore.isAutoApproveMessaging(origin: origin)
         }
     }
@@ -461,6 +499,12 @@ final class SwarmManifestStore {
             if enabled, feedStore.feedIdentity(origin: origin) == nil {
                 feedStore.setFeedIdentity(origin: origin, identityMode: .appScoped, source: .manifest)
             }
+        case .feedGrant:
+            if enabled {
+                permissionStore.grantFeeds(origin: origin, source: .manifest)
+            } else {
+                permissionStore.revokeFeeds(origin: origin, source: .manifest)
+            }
         case .messagingGrant:
             if enabled {
                 permissionStore.grantMessaging(origin: origin, source: .manifest)
@@ -471,6 +515,8 @@ final class SwarmManifestStore {
             permissionStore.setAutoApprovePublish(origin: origin, enabled: enabled, source: .manifest)
         case .autoApproveFeeds:
             permissionStore.setAutoApproveFeeds(origin: origin, enabled: enabled, source: .manifest)
+        case .autoApproveSigning:
+            permissionStore.setAutoApproveSigning(origin: origin, enabled: enabled, source: .manifest)
         case .autoApproveMessaging:
             permissionStore.setAutoApproveMessaging(origin: origin, enabled: enabled, source: .manifest)
         }

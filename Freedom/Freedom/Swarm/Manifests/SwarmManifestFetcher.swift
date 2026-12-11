@@ -3,7 +3,8 @@ import OSLog
 
 private let log = Logger(subsystem: "com.browser.Freedom", category: "SwarmManifest")
 
-/// Fetches `bzz://<host>/freedom-manifest.json` for a committed `bzz://`
+/// Fetches `bzz://<host>/swarm-manifest.json` (or the older
+/// `freedom-manifest.json`) for a committed `bzz://`
 /// page through the same resolution the page itself used: an ENS host
 /// goes through `ENSResolver.resolveContent`, a bare reference straight
 /// to the local bee gateway. Desktop's `discover()` over
@@ -23,9 +24,15 @@ struct SwarmManifestFetcher {
         self.session = session
     }
 
+    /// Desktop's `discover()`: the first valid manifest wins, trying
+    /// `SwarmManifest.files` in order. A transient failure ends the lookup,
+    /// so a flaky fetch can't read the site from one file now and the other
+    /// next time. An invalid new file still lets the old one answer: Bee
+    /// serves a site's error document (often its index page) with a 200 for
+    /// any missing path. When neither is valid, the first file that isn't
+    /// missing decides.
     func discover(committedURL: URL) async -> SwarmManifestDiscovery {
-        guard committedURL.scheme?.lowercased() == "bzz", let host = committedURL.host, !host.isEmpty,
-              let manifestURL = URL(string: "bzz://\(host)/\(SwarmManifest.fileName)") else {
+        guard committedURL.scheme?.lowercased() == "bzz", let host = committedURL.host, !host.isEmpty else {
             return .unsupported
         }
 
@@ -40,7 +47,25 @@ struct SwarmManifestFetcher {
                 return .unresolved
             }
         }
-        guard let upstream = BzzSchemeHandler.localHTTPURL(for: manifestURL, resolvedTo: contentRef) else {
+
+        var outcome = SwarmManifestDiscovery.absent
+        for file in SwarmManifest.files {
+            let found = await discoverFile(host: host, file: file, contentRef: contentRef)
+            switch found {
+            case .found, .unresolved, .unsupported:
+                return found
+            case .absent, .invalid:
+                if outcome == .absent { outcome = found }
+            }
+        }
+        return outcome
+    }
+
+    private func discoverFile(
+        host: String, file: (name: String, schema: String), contentRef: String?
+    ) async -> SwarmManifestDiscovery {
+        guard let manifestURL = URL(string: "bzz://\(host)/\(file.name)"),
+              let upstream = BzzSchemeHandler.localHTTPURL(for: manifestURL, resolvedTo: contentRef) else {
             return .unsupported
         }
 
@@ -56,13 +81,13 @@ struct SwarmManifestFetcher {
             for try await byte in bytes {
                 body.append(byte)
                 if body.count > SwarmManifest.maxBytes {
-                    log.info("manifest at \(host, privacy: .public) exceeds \(SwarmManifest.maxBytes) bytes")
+                    log.info("\(file.name, privacy: .public) at \(host, privacy: .public) exceeds \(SwarmManifest.maxBytes) bytes")
                     return .invalid
                 }
             }
-            return Self.accept(body: body, host: host)
+            return Self.accept(body: body, host: host, schema: file.schema)
         } catch {
-            log.info("manifest for \(host, privacy: .public): fetch failed — \(error)")
+            log.info("\(file.name, privacy: .public) for \(host, privacy: .public): fetch failed — \(error)")
             return .unresolved
         }
     }
@@ -78,9 +103,11 @@ struct SwarmManifestFetcher {
         }
     }
 
-    static func accept(body: Data, host: String) -> SwarmManifestDiscovery {
+    static func accept(
+        body: Data, host: String, schema: String = SwarmManifest.files[0].schema
+    ) -> SwarmManifestDiscovery {
         do {
-            let manifest = try SwarmManifest.validate(body)
+            let manifest = try SwarmManifest.validate(body, schema: schema)
             return .found(manifest: manifest, rawHash: SwarmManifest.sha256Hex(body))
         } catch {
             log.info("manifest at \(host, privacy: .public) rejected: \(String(describing: error), privacy: .public)")

@@ -57,6 +57,9 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
     /// stays cached so the page can't re-prompt until it navigates;
     /// anything else that failed is dropped so the next call retries.
     private var manifestGate: ManifestGate?
+    /// `.swarmPermissionRevoked` → `disconnect` to this tab's page when
+    /// it belongs to the revoked origin (SWIP: to every loaded page of it).
+    private var revocationObserver: (any NSObjectProtocol)?
 
     private struct ManifestGate {
         let navigationKey: String
@@ -79,6 +82,35 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         self.services = services
         self.replies = replies
         super.init()
+        revocationObserver = NotificationCenter.default.addObserver(
+            forName: .swarmPermissionRevoked, object: nil, queue: .main
+        ) { [weak self] notification in
+            MainActor.assumeIsolated {
+                guard let origin = notification.userInfo?["origin"] as? String else { return }
+                self?.originRevoked(origin)
+            }
+        }
+    }
+
+    deinit {
+        if let revocationObserver {
+            NotificationCenter.default.removeObserver(revocationObserver)
+        }
+    }
+
+    /// SWIP §"Standard Events": `disconnect` goes to every loaded page of
+    /// the origin whose connection was revoked — each tab's bridge checks
+    /// its own page.
+    func originRevoked(_ origin: String) {
+        guard OriginIdentity.from(displayURL: host?.displayURL)?.key == origin else { return }
+        emit(event: "disconnect", data: ["origin": origin])
+    }
+
+    /// The tab is leaving its document: a manifest check made for it
+    /// doesn't cover the next one (SWIP: at least once per loaded
+    /// document), even on a reload of the same URL.
+    func documentWillChange() {
+        manifestGate = nil
     }
 
     convenience init(
@@ -151,9 +183,17 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
             )
         }
 
+        let wasConnected = services.permissionStore.isConnected(origin.key)
         if !Self.publicMethods.contains(method),
            let error = await ensureManifestFresh(origin: origin, eager: method == "swarm_requestAccess") {
             return reply(id: id, error: error)
+        }
+        // SWIP §"Standard Events": `connect` goes to the page whose
+        // swarm_requestAccess established the connection, whichever
+        // consent UI did — here a manifest sheet, before the handler,
+        // which then finds the origin already connected.
+        if method == "swarm_requestAccess", !wasConnected, services.permissionStore.isConnected(origin.key) {
+            emit(event: "connect", data: ["origin": origin.key])
         }
 
         switch method {
@@ -333,15 +373,45 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         return true
     }
 
-    /// True when feed auto-approve grant exists *and* the vault is
-    /// unlocked. The auto-approve toggle skips the sheet, but the
-    /// sheet bakes in `ApprovalUnlockStrip` — silently firing
-    /// `signingKey(...)` on a locked vault would 4900 with `notUnlocked`
-    /// instead of giving the user a chance to unlock. So a locked
-    /// vault has to fall through to the sheet regardless.
-    private func feedAutoApproveActive(origin: OriginIdentity) -> Bool {
-        services.permissionStore.isAutoApproveFeeds(origin: origin.key)
-            && services.vault.state == .unlocked
+    /// SWIP §"Permission Tiers": the feeds and signing tiers share one
+    /// feed grant and differ in which auto-approve skips the prompt.
+    private enum FeedTier { case feeds, signing }
+
+    /// True when the origin holds the feed grant, the tier's auto-approve
+    /// is on, *and* the vault is unlocked. The auto-approve toggle skips
+    /// the sheet, but the sheet bakes in `ApprovalUnlockStrip` — silently
+    /// firing `signingKey(...)` on a locked vault would 4900 with
+    /// `notUnlocked` instead of giving the user a chance to unlock. So a
+    /// locked vault has to fall through to the sheet regardless.
+    private func feedPromptSkippable(origin: OriginIdentity, tier: FeedTier) -> Bool {
+        let store = services.permissionStore
+        guard store.hasFeedGrant(origin.key), services.vault.state == .unlocked else { return false }
+        switch tier {
+        case .feeds: return store.isAutoApproveFeeds(origin: origin.key)
+        case .signing: return store.isAutoApproveSigning(origin: origin.key)
+        }
+    }
+
+    /// Feeds- and signing-tier consent. The first call (or the first after
+    /// a disconnect, which revokes the feed grant) always shows the sheet,
+    /// with the identity picker when the origin has no identity yet; later
+    /// calls skip it under the tier's auto-approve. Approval records the
+    /// feed grant.
+    private func approveFeedTier(
+        origin: OriginIdentity, tier: FeedTier, scope: SwarmFeedAccessDetails.Scope
+    ) async -> ApprovalRequest.Decision {
+        let isFirstGrant = services.feedStore.feedIdentity(origin: origin.key) == nil
+        if !isFirstGrant && feedPromptSkippable(origin: origin, tier: tier) {
+            return .approved
+        }
+        let decision = await parkAndAwait(
+            origin: origin,
+            kind: .swarmFeedAccess(SwarmFeedAccessDetails(scope: scope, isFirstGrant: isFirstGrant))
+        )
+        if case .approved = decision {
+            services.permissionStore.grantFeeds(origin: origin.key)
+        }
+        return decision
     }
 
     /// Routes through the router's `capabilities` (same vocabulary as
@@ -941,18 +1011,7 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         // First grant always shows the sheet so the user can pick the
         // identity mode; auto-approve only kicks in for subsequent
         // grants once the mode is locked.
-        let isFirstGrant = services.feedStore.feedIdentity(origin: origin.key) == nil
-        let decision: ApprovalRequest.Decision
-        if !isFirstGrant && feedAutoApproveActive(origin: origin) {
-            decision = .approved
-        } else {
-            decision = await parkAndAwait(
-                origin: origin,
-                kind: .swarmFeedAccess(SwarmFeedAccessDetails(
-                    scope: .feed(name: name), isFirstGrant: isFirstGrant
-                ))
-            )
-        }
+        let decision = await approveFeedTier(origin: origin, tier: .feeds, scope: .feed(name: name))
         guard case .approved = decision else {
             return replyError(id: id, code: Code.userRejected,
                               message: "User rejected the request.")
@@ -1083,19 +1142,9 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
 
         guard requireCanPublish(id: id, origin: origin) else { return }
 
-        // updateFeed is never a first grant — identity was chosen at
-        // create-time, so auto-approve is eligible.
-        let decision: ApprovalRequest.Decision
-        if feedAutoApproveActive(origin: origin) {
-            decision = .approved
-        } else {
-            decision = await parkAndAwait(
-                origin: origin,
-                kind: .swarmFeedAccess(SwarmFeedAccessDetails(
-                    scope: .feed(name: feedId), isFirstGrant: false
-                ))
-            )
-        }
+        // The identity was chosen at create time; the feed grant may still
+        // be missing after a disconnect.
+        let decision = await approveFeedTier(origin: origin, tier: .feeds, scope: .feed(name: feedId))
         guard case .approved = decision else {
             return replyError(id: id, code: Code.userRejected,
                               message: "User rejected the request.")
@@ -1218,17 +1267,7 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
 
         guard requireCanPublish(id: id, origin: origin) else { return }
 
-        let decision: ApprovalRequest.Decision
-        if feedAutoApproveActive(origin: origin) {
-            decision = .approved
-        } else {
-            decision = await parkAndAwait(
-                origin: origin,
-                kind: .swarmFeedAccess(SwarmFeedAccessDetails(
-                    scope: .feed(name: name), isFirstGrant: false
-                ))
-            )
-        }
+        let decision = await approveFeedTier(origin: origin, tier: .feeds, scope: .feed(name: name))
         guard case .approved = decision else {
             return replyError(id: id, code: Code.userRejected,
                               message: "User rejected the request.")
@@ -1501,20 +1540,9 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
 
         guard requireCanPublish(id: id, origin: origin) else { return }
 
-        // First grant always shows the sheet (identity-mode picker);
-        // same contract as handleCreateFeed.
-        let isFirstGrant = services.feedStore.feedIdentity(origin: origin.key) == nil
-        let decision: ApprovalRequest.Decision
-        if !isFirstGrant && feedAutoApproveActive(origin: origin) {
-            decision = .approved
-        } else {
-            decision = await parkAndAwait(
-                origin: origin,
-                kind: .swarmFeedAccess(SwarmFeedAccessDetails(
-                    scope: .signing, isFirstGrant: isFirstGrant
-                ))
-            )
-        }
+        // Signing tier: same feed grant as the feeds tier, its own
+        // auto-approve (SWIP §"Permission Tiers").
+        let decision = await approveFeedTier(origin: origin, tier: .signing, scope: .signing)
         guard case .approved = decision else {
             return replyError(id: id, code: Code.userRejected,
                               message: "User rejected the request.")
@@ -1593,7 +1621,8 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         }
         guard requireConnectedOrigin(id: id, origin: origin) else { return }
 
-        if let identity = services.feedStore.feedIdentity(origin: origin.key) {
+        if let identity = services.feedStore.feedIdentity(origin: origin.key),
+           services.permissionStore.hasFeedGrant(origin.key) {
             // Grant exists — return without prompting when we can
             // resolve the owner. Deriving needs the unlocked vault;
             // with it locked, any existing feed record carries the
@@ -1625,15 +1654,10 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
             return replySigningIdentity(id: id, origin: origin, identity: identity)
         }
 
-        // No grant yet — acquire it (identity-mode picker on the sheet,
-        // same first-grant flow as swarm_createFeed).
+        // No feed grant (a first call, or the first after a disconnect) —
+        // acquire it; the identity picker shows when the origin has none.
         guard assertEligibleAndFree(id: id, origin: origin) else { return }
-        let decision = await parkAndAwait(
-            origin: origin,
-            kind: .swarmFeedAccess(SwarmFeedAccessDetails(
-                scope: .signing, isFirstGrant: true
-            ))
-        )
+        let decision = await approveFeedTier(origin: origin, tier: .signing, scope: .signing)
         guard case .approved = decision else {
             return replyError(id: id, code: Code.userRejected,
                               message: "User rejected the request.")

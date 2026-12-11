@@ -43,6 +43,7 @@ final class SwarmBridgeHistoryTests: XCTestCase {
     private func grantConnectedFeedIdentity(name: String = "posts") {
         connect()
         fixture.feedStore.setFeedIdentity(origin: connectedOrigin.key, identityMode: .appScoped)
+        fixture.permissionStore.grantFeeds(origin: connectedOrigin.key)
         fixture.feedStore.upsert(
             origin: connectedOrigin.key, name: name,
             topic: testTopic, owner: testOwner,
