@@ -315,6 +315,8 @@ struct ContentView: View {
                 SwarmMessagingSheet(approval: approval, details: details)
             case .swarmManifest(let details):
                 SwarmManifestSheet(approval: approval, details: details)
+            case .swarmStorage(let details):
+                SwarmStorageSheet(approval: approval, details: details)
             case .connect, .personalSign, .typedData,
                  .sendTransaction, .switchChain,
                  .radicleConnect, .radicleSeed, .radicleSigning:

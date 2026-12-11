@@ -52,6 +52,10 @@ struct ApprovalRequest: Identifiable {
         /// consent token on `SwarmManifestStore` itself (allow all /
         /// ask each time / deny) before resolving the continuation.
         case swarmManifest(SwarmManifestConsentDetails)
+        /// Storage tier (SWIP storage extension): the storage grant, a
+        /// batch's add, a sign-in, or only an unlock when the grant is
+        /// held and the vault is locked.
+        case swarmStorage(SwarmStorageDetails)
         /// `radicle_requestAccess` — per-origin connection grant to the
         /// embedded Radicle node.
         case radicleConnect
@@ -165,6 +169,26 @@ struct SwarmFeedAccessDetails: Equatable {
     /// `true` iff no `SwarmFeedIdentity` row exists for this origin —
     /// drives the identity-mode picker's visibility.
     let isFirstGrant: Bool
+}
+
+/// What a storage-tier sheet asks (SWIP storage extension).
+struct SwarmStorageDetails: Equatable {
+    enum Operation: Equatable {
+        /// The first storage-tier call: the storage grant.
+        case grant
+        /// `swarm_addBatch`, as checked against the chain and the node.
+        case add(SwarmStorageService.AddDescription)
+        /// `swarm_signIn` for `domain`.
+        case signIn(domain: String)
+        /// The grant is held but the vault is locked: unlock, then go on.
+        case unlock
+    }
+
+    let operation: Operation
+    /// The call needs no consent once the vault is unlocked (a sign-in
+    /// or re-add under storage auto-approve): the sheet resolves itself
+    /// after the unlock.
+    var approvesOnUnlock = false
 }
 
 /// Per-call metadata for the messaging tier. One sheet covers both the

@@ -84,6 +84,17 @@ final class SwarmBridgeStubs {
     /// Emulates the node-wide lurker pool: when set, dialing more than
     /// this many concurrent pipelines fails like a WS close 1013.
     var nodePipelineCapacity: Int?
+
+    // Storage extension stubs. The node stamps with the test vault's
+    // node wallet (hardhat account #1) unless a test says otherwise.
+    var storageNodeAddress: String? = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+    var storageHealth: [String: Any] = ["status": "ok", "walletScan": ["state": "done"]]
+    var storageStamps: [[String: Any]] = []
+    /// `eth_call` data → (result hex, verified).
+    var storageChain: [String: (String, Bool)] = [:]
+    var storageChainCalls = 0
+    var storageConnect: SwarmStorage.ConnectAnswer = .adopted
+    var storageConnects: [(batchId: String, relay: String?)] = []
 }
 
 /// Controllable in-memory `SwarmSubscriptionHandle` — the fixture's
@@ -128,6 +139,7 @@ final class SwarmBridgeTestFixture {
     let tagOwnership: TagOwnership
     let feedWriteLock: SwarmFeedWriteLock
     let vault: Vault
+    let storageClaims: SwarmStorageClaimStore
     private let vaultService: String
 
     let host: StubBridgeHost
@@ -212,6 +224,11 @@ final class SwarmBridgeTestFixture {
             }
         )
 
+        let storageClaims = SwarmStorageClaimStore(
+            fileURL: FileManager.default.temporaryDirectory
+                .appendingPathComponent("swarm-storage-claims-test-\(UUID().uuidString).json")
+        )
+        self.storageClaims = storageClaims
         let services = SwarmServices(
             permissionStore: permissionStore,
             feedStore: feedStore,
@@ -297,7 +314,30 @@ final class SwarmBridgeTestFixture {
                 return try await stub(uid)
             },
             nodePhase: { [stubs] in stubs.nodePhase },
-            nodeHoldTimeout: 0.6
+            nodeHoldTimeout: 0.6,
+            storage: SwarmStorageService(
+                nodeAddress: { [stubs] in
+                    guard let address = stubs.storageNodeAddress else { throw BeeAPIClient.Error.notRunning }
+                    return address
+                },
+                health: { [stubs] in stubs.storageHealth },
+                stamps: { [stubs] in stubs.storageStamps },
+                connect: { [stubs] batchId, relay in
+                    stubs.storageConnects.append((batchId, relay))
+                    return stubs.storageConnect
+                },
+                postageCall: { [stubs] data in
+                    stubs.storageChainCalls += 1
+                    guard let answer = stubs.storageChain[data] else { throw BeeAPIClient.Error.timedOut }
+                    return answer
+                },
+                ownerKey: { [vault] in
+                    guard vault.state == .unlocked, let key = try? vault.signingKey(at: .beeWallet),
+                          let address = try? key.ethereumAddress else { return nil }
+                    return (address, key.privateKey)
+                }
+            ),
+            storageClaims: storageClaims
         )
 
         let router = SwarmRouter(

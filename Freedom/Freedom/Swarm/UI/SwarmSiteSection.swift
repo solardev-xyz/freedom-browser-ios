@@ -21,6 +21,7 @@ struct SwarmSiteSection: View {
 
     @Environment(SwarmPermissionStore.self) private var permissionStore
     @Environment(SwarmManifestStore.self) private var manifestStore
+    @Environment(SwarmStorageClaimStore.self) private var storageClaims
 
     /// True when `origin` is connected or holds a manifest record: the
     /// section has something to show.
@@ -61,6 +62,21 @@ struct SwarmSiteSection: View {
                         permissionStore.setAutoApproveMessaging(origin: origin, enabled: $0)
                     }
                 }
+                if permissionStore.hasStorageGrant(origin) {
+                    // Off revokes the storage grant (desktop's per-site
+                    // "Storage access" switch); the site asks again.
+                    toggle("Storage access", isOn: true) { on in
+                        if !on { permissionStore.revokeStorage(origin: origin) }
+                    }
+                    toggle("Sign in and update storage without asking",
+                           isOn: permissionStore.isAutoApproveStorage(origin: origin)) {
+                        permissionStore.setAutoApproveStorage(origin: origin, enabled: $0)
+                    }
+                }
+            }
+            let added = storageClaims.count(of: origin)
+            if added > 0 {
+                LabeledContent("Storage it paid for", value: added == 1 ? "1 batch" : "\(added) batches")
             }
             if let record {
                 ForEach(record.acknowledgedCapabilities, id: \.capability) { entry in

@@ -98,6 +98,7 @@ struct SwarmManifestSheet: View {
         case .feeds: "dot.radiowaves.up.forward"
         case .signing: "signature"
         case .messaging: "envelope"
+        case .storage: "externaldrive"
         }
     }
 

@@ -234,6 +234,47 @@ final class SwarmPermissionStore {
         notify(origin: origin, projection: "autoApprove.messaging", source: source)
     }
 
+    // MARK: - Storage tier (SWIP storage extension)
+
+    func hasStorageGrant(_ origin: String) -> Bool {
+        fetch(origin: origin)?.storageGrantedAt != nil
+    }
+
+    /// No-op without a connection row: the storage tier sits on top of
+    /// the connection.
+    func grantStorage(origin: String, source: SwarmMutationSource = .user) {
+        guard let permission = fetch(origin: origin) else { return }
+        guard permission.storageGrantedAt == nil else { return }
+        permission.storageGrantedAt = .now
+        save()
+        notify(origin: origin, projection: "storageGrant", source: source)
+    }
+
+    /// Drops the storage tier and its auto-approve, keeping the
+    /// connection. The batches the origin added stay with the node and
+    /// stay claimed by it (`SwarmStorageClaimStore`); they are only no
+    /// longer reported to it.
+    func revokeStorage(origin: String, source: SwarmMutationSource = .user) {
+        guard let permission = fetch(origin: origin) else { return }
+        guard permission.storageGrantedAt != nil || permission.autoApproveStorage else { return }
+        permission.storageGrantedAt = nil
+        permission.autoApproveStorage = false
+        save()
+        notify(origin: origin, projection: "storageGrant", source: source)
+    }
+
+    func isAutoApproveStorage(origin: String) -> Bool {
+        fetch(origin: origin)?.autoApproveStorage ?? false
+    }
+
+    func setAutoApproveStorage(origin: String, enabled: Bool, source: SwarmMutationSource = .user) {
+        guard let permission = fetch(origin: origin) else { return }
+        guard permission.autoApproveStorage != enabled else { return }
+        permission.autoApproveStorage = enabled
+        save()
+        notify(origin: origin, projection: "autoApprove.storage", source: source)
+    }
+
     private func notify(origin: String, projection: String, source: SwarmMutationSource) {
         guard source == .user else { return }
         onUserMutation?(origin, projection)

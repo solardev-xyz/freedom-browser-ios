@@ -5,13 +5,14 @@ import Foundation
 /// (`bzz://<host>/swarm-manifest.json`, or the older
 /// `freedom-manifest.json`). Same keys, labels and details as desktop's
 /// `CAPABILITY_KEYS` / `CAPABILITY_META` so a manifest reads identically
-/// on both platforms. `storage` is a valid key (SWIP storage extension)
-/// that iOS doesn't implement yet: see `SwarmManifest.unsupportedCapabilities`.
+/// on both platforms.
 enum SwarmManifestCapability: String, CaseIterable, Codable, Sendable {
     case publish
     case feeds
     case signing
     case messaging
+    /// SWIP storage extension: site-funded batches and sign-in.
+    case storage
 
     var label: String {
         switch self {
@@ -19,6 +20,7 @@ enum SwarmManifestCapability: String, CaseIterable, Codable, Sendable {
         case .feeds: "Manage feeds"
         case .signing: "Sign Swarm content"
         case .messaging: "Send and receive messages"
+        case .storage: "Provide storage"
         }
     }
 
@@ -28,6 +30,7 @@ enum SwarmManifestCapability: String, CaseIterable, Codable, Sendable {
         case .feeds: "Create and update app feeds without repeated approval."
         case .signing: "Use an app-scoped publisher identity and this site’s encryption key."
         case .messaging: "Use PSS and GSOC messaging."
+        case .storage: "Learn your node’s wallet address, add storage it paid for, and sign you in with that address."
         }
     }
 
@@ -42,6 +45,8 @@ enum SwarmManifestCapability: String, CaseIterable, Codable, Sendable {
         case .feeds: [.connection, .identity, .feedGrant, .autoApproveFeeds]
         case .signing: [.connection, .identity, .feedGrant, .autoApproveSigning]
         case .messaging: [.connection, .messagingGrant, .autoApproveMessaging]
+        // A batch's first add still prompts: auto-approve never answers it.
+        case .storage: [.connection, .storageGrant, .autoApproveStorage]
         }
     }
 }
@@ -54,10 +59,12 @@ enum SwarmManifestProjection: String, CaseIterable, Codable, Sendable {
     case identity
     case feedGrant
     case messagingGrant
+    case storageGrant
     case autoApprovePublish = "autoApprove.publish"
     case autoApproveFeeds = "autoApprove.feeds"
     case autoApproveSigning = "autoApprove.signing"
     case autoApproveMessaging = "autoApprove.messaging"
+    case autoApproveStorage = "autoApprove.storage"
 }
 
 /// A validated manifest — only the fields the sheet and the store use.
@@ -77,7 +84,8 @@ struct SwarmManifest: Equatable, Sendable {
     /// Capabilities the SWIP defines that iOS doesn't implement. A manifest
     /// naming one is still valid (the SWIP lists them); they are neither
     /// asked for nor granted, and the origin's other capabilities work.
-    static let unsupportedCapabilities = ["storage"]
+    /// None at present.
+    static let unsupportedCapabilities: [String] = []
     /// Desktop `MAX_BYTES`: a manifest body larger than this is invalid.
     static let maxBytes = 8 * 1024
 

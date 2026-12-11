@@ -160,6 +160,9 @@ final class SwarmRouter {
             /// -32602 (encryption-key extension): a public key that isn't a
             /// point on secp256k1; `data.index` names the entry.
             static let invalidPublicKey = "invalid_public_key"
+            // storage-extension reasons (SWIP storage §"swarm_addBatch")
+            static let limitExceeded = "limit_exceeded"
+            static let storageNotGranted = "storage_not_granted"
         }
     }
 

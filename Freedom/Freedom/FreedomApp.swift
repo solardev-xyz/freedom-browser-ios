@@ -40,6 +40,7 @@ struct FreedomApp: App {
     @State private var swarmFeedStore: SwarmFeedStore
     @State private var swarmPublishHistoryStore: SwarmPublishHistoryStore
     @State private var swarmManifestStore: SwarmManifestStore
+    @State private var swarmStorageClaims: SwarmStorageClaimStore
     @State private var swarmUserPublisher: SwarmUserPublisher
     @State private var walletTransactionHistory: WalletTransactionHistoryStore
     @State private var walletBalances: WalletBalanceStore
@@ -218,6 +219,8 @@ struct FreedomApp: App {
                 discover: { await manifestFetcher.discover(committedURL: $0) }
             )
             self._swarmManifestStore = State(wrappedValue: manifestStore)
+            let storageClaims = SwarmStorageClaimStore()
+            self._swarmStorageClaims = State(wrappedValue: storageClaims)
             // Once: the feeds and signing tiers split (separate feed grant,
             // signing auto-approve). Grants carry over, nothing re-prompts.
             if swarmPermissions.migrateToSplitFeedTiers(hasIdentity: { feedStore.feedIdentity(origin: $0) != nil }) {
@@ -280,7 +283,9 @@ struct FreedomApp: App {
                 nodeFailureReason: nodeFailureReason,
                 currentStamps: { stamps.stamps },
                 getTag: { try await swarmBee.getTag(uid: $0) },
-                nodePhase: nodePhase
+                nodePhase: nodePhase,
+                storage: .live(bee: swarmBee, chain: registry.walletRPC.router, vault: vault),
+                storageClaims: storageClaims
             )
             self._swarmUserPublisher = State(wrappedValue: SwarmUserPublisher(
                 publishService: swarmServices.publishService,
@@ -375,6 +380,7 @@ struct FreedomApp: App {
                 .environment(swarmFeedStore)
                 .environment(swarmPublishHistoryStore)
                 .environment(swarmManifestStore)
+                .environment(swarmStorageClaims)
                 .environment(swarmUserPublisher)
                 .environment(adblock)
                 .environment(adblockUpdate)
@@ -532,8 +538,8 @@ struct FreedomApp: App {
     /// (`log stream --predicate 'category == "DebugAccount"'`).
     /// Screenshot hook (DEBUG, simulator only):
     /// `FREEDOM_DEBUG_SWARM_GRANT=<origin>[,<origin>…]` connects each
-    /// origin to the Swarm node with the feed and messaging grants and
-    /// some auto-approvals, so Settings → Swarm → Connected sites
+    /// origin to the Swarm node with the feed, messaging and storage
+    /// grants and some auto-approvals, so Settings → Swarm → Connected sites
     /// (`FREEDOM_DEBUG_SETTINGS=swarm-sites`) can be checked without
     /// tapping through consent sheets. Never on a device.
     private func debugSwarmGrantIfRequested() {
@@ -545,6 +551,8 @@ struct FreedomApp: App {
             swarmPermissionStore.grantMessaging(origin: origin)
             swarmPermissionStore.setAutoApprovePublish(origin: origin, enabled: true)
             swarmPermissionStore.setAutoApproveSigning(origin: origin, enabled: true)
+            swarmPermissionStore.grantStorage(origin: origin)
+            swarmPermissionStore.setAutoApproveStorage(origin: origin, enabled: true)
         }
         #endif
     }
