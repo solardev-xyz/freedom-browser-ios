@@ -231,6 +231,7 @@
     listFeeds: function () { return makeRequest('swarm_listFeeds'); },
     publishChunk: function (params) { return makeRequest('swarm_publishChunk', params); },
     readChunk: function (params) { return makeRequest('swarm_readChunk', params); },
+    readData: function (params) { return makeRequest('swarm_readData', params); },
     writeSingleOwnerChunk: function (params) { return makeRequest('swarm_writeSingleOwnerChunk', params); },
     readSingleOwnerChunk: function (params) { return makeRequest('swarm_readSingleOwnerChunk', params); },
     getSigningIdentity: function () { return makeRequest('swarm_getSigningIdentity'); },

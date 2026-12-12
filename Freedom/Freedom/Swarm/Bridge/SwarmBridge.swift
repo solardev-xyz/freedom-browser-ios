@@ -50,7 +50,7 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
     /// Methods that never touch the origin's grants — no manifest check
     /// (desktop `PUBLIC_METHODS`).
     private static let publicMethods: Set<String> = [
-        "swarm_getCapabilities", "swarm_readFeedEntry", "swarm_readChunk",
+        "swarm_getCapabilities", "swarm_readFeedEntry", "swarm_readChunk", "swarm_readData",
         "swarm_readSingleOwnerChunk", "swarm_listFeeds", "swarm_unsubscribe",
     ]
     /// One manifest check per (page load, origin). A user rejection

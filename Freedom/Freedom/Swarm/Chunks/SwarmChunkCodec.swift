@@ -129,9 +129,12 @@ enum SwarmChunkCodec {
     /// `dataSizeFromSpan`), so it is cleared first (SWIP §"swarm_readData").
     static func dataSize(span: Data) -> UInt64 {
         precondition(span.count == 8, "span must be 8 bytes")
-        var bytes = [UInt8](span)
-        if bytes[7] > 128 { bytes[7] = 0 }
-        return bytes.withUnsafeBytes { UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self)) }
+        return dataSize(rawSpan: span.withUnsafeBytes { UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self)) })
+    }
+
+    /// `dataSize(span:)` for a span already read as a number.
+    static func dataSize(rawSpan: UInt64) -> UInt64 {
+        rawSpan >> 56 > 128 ? rawSpan & 0x00FF_FFFF_FFFF_FFFF : rawSpan
     }
 
     static func spanJSON(_ value: UInt64) -> Any {
