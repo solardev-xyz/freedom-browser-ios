@@ -85,6 +85,59 @@ final class SwarmPermissionStoreTests: XCTestCase {
         XCTAssertFalse(store.isAutoApproveFeeds(origin: "foo.eth"))
     }
 
+    // MARK: - feed grant and signing tier
+
+    func testFeedGrantNeedsAConnectionAndDiesWithIt() {
+        store.grantFeeds(origin: "foo.eth")
+        XCTAssertFalse(store.hasFeedGrant("foo.eth"), "no connection row: no grant")
+        store.grant(origin: "foo.eth")
+        store.grantFeeds(origin: "foo.eth")
+        store.setAutoApproveSigning(origin: "foo.eth", enabled: true)
+        XCTAssertTrue(store.hasFeedGrant("foo.eth"))
+        store.revoke(origin: "foo.eth")
+        store.grant(origin: "foo.eth")
+        XCTAssertFalse(store.hasFeedGrant("foo.eth"), "SWIP: disconnect revokes every tier grant")
+        XCTAssertFalse(store.isAutoApproveSigning(origin: "foo.eth"))
+    }
+
+    func testSigningAutoApproveIsIndependentOfFeeds() {
+        store.grant(origin: "foo.eth")
+        store.setAutoApproveFeeds(origin: "foo.eth", enabled: true)
+        XCTAssertFalse(store.isAutoApproveSigning(origin: "foo.eth"))
+        store.setAutoApproveSigning(origin: "foo.eth", enabled: true)
+        store.setAutoApproveFeeds(origin: "foo.eth", enabled: false)
+        XCTAssertTrue(store.isAutoApproveSigning(origin: "foo.eth"))
+    }
+
+    /// Before the split, a connected origin with an identity held the feed
+    /// grant, and auto-approved signing whenever it auto-approved feeds.
+    func testTheSplitMigrationKeepsWhatOriginsHad() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "split-\(UUID().uuidString)"))
+        store.grant(origin: "withidentity.eth")
+        store.setAutoApproveFeeds(origin: "withidentity.eth", enabled: true)
+        store.grant(origin: "noidentity.eth")
+
+        XCTAssertTrue(store.migrateToSplitFeedTiers(hasIdentity: { $0 == "withidentity.eth" }, defaults: defaults))
+        XCTAssertTrue(store.hasFeedGrant("withidentity.eth"))
+        XCTAssertTrue(store.isAutoApproveSigning(origin: "withidentity.eth"))
+        XCTAssertFalse(store.hasFeedGrant("noidentity.eth"))
+        XCTAssertFalse(store.isAutoApproveSigning(origin: "noidentity.eth"))
+
+        // Once only: a later revoke + reconnect isn't re-granted.
+        store.revoke(origin: "withidentity.eth")
+        store.grant(origin: "withidentity.eth")
+        XCTAssertFalse(store.migrateToSplitFeedTiers(hasIdentity: { _ in true }, defaults: defaults))
+        XCTAssertFalse(store.hasFeedGrant("withidentity.eth"))
+    }
+
+    func testConnectedOriginKeysFollowGrantsAndRevokes() {
+        store.grant(origin: "b.eth")
+        store.grant(origin: "a.eth")
+        XCTAssertEqual(store.connectedOriginKeys, ["a.eth", "b.eth"])
+        store.revoke(origin: "a.eth")
+        XCTAssertEqual(store.connectedOriginKeys, ["b.eth"])
+    }
+
     // MARK: - messaging tier (SWIP messaging extension)
 
     func testMessagingGrantLifecycle() {

@@ -9,7 +9,7 @@ final class SwarmManifestTests: XCTestCase {
     }
 
     private func manifest(
-        schema: String = "freedom-manifest/1",
+        schema: String = "swarm-manifest/1",
         name: String = "Notes",
         description: String? = "A tiny notes app",
         swarm: [String: Any] = ["publish": ["why": "Save your notes to Swarm"]]
@@ -68,6 +68,36 @@ final class SwarmManifestTests: XCTestCase {
         // Desktop: sha256(JSON.stringify({schema, capabilities: sortedKeys})).
         let expected = SwarmManifest.sha256Hex(Data("{\"schema\":\"freedom-manifest/1\",\"capabilities\":[\"feeds\",\"publish\"]}".utf8))
         XCTAssertEqual(a.fingerprint, expected)
+    }
+
+    /// Freedom's original file keeps its own schema, and fingerprints the
+    /// same as the SWIP's, so a rename never prompts.
+    func testTheOriginalSchemaValidatesForItsFileAndFingerprintsTheSame() throws {
+        let body = [("publish", "one")].reduce(into: [String: Any]()) { $0[$1.0] = ["why": $1.1] }
+        let old = try SwarmManifest.validate(json(manifest(schema: "freedom-manifest/1", swarm: body)), schema: "freedom-manifest/1")
+        let new = try SwarmManifest.validate(json(manifest(schema: "swarm-manifest/1", swarm: body)))
+        XCTAssertEqual(old.fingerprint, new.fingerprint)
+        XCTAssertThrowsError(try SwarmManifest.validate(json(manifest(schema: "freedom-manifest/1", swarm: body))),
+                             "swarm-manifest.json must carry swarm-manifest/1")
+        XCTAssertEqual(SwarmManifest.files.map(\.name), ["swarm-manifest.json", "freedom-manifest.json"])
+    }
+
+    /// `storage` is a SWIP capability iOS doesn't implement: the manifest
+    /// is valid, the capability is neither asked for nor granted.
+    func testStorageIsValidButNotGranted() throws {
+        let both = try SwarmManifest.validate(json(manifest(swarm: ["publish": ["why": "a"], "storage": ["why": "b"]])))
+        XCTAssertEqual(both.declared, [.publish])
+        let only = try SwarmManifest.validate(json(manifest(swarm: ["storage": ["why": "b"]])))
+        XCTAssertEqual(only.declared, [])
+        XCTAssertThrowsError(try SwarmManifest.validate(json(manifest(swarm: ["storage": ["why": ""]]))))
+        XCTAssertThrowsError(try SwarmManifest.validate(json(manifest(swarm: ["storage": ["why": "b", "extra": 1]]))))
+    }
+
+    func testFeedsAndSigningGrantTheirOwnAutoApprove() {
+        XCTAssertEqual(SwarmManifestCapability.feeds.projections, [.connection, .identity, .feedGrant, .autoApproveFeeds])
+        XCTAssertEqual(SwarmManifestCapability.signing.projections, [.connection, .identity, .feedGrant, .autoApproveSigning])
+        XCTAssertEqual(SwarmManifestProjection.autoApproveSigning.rawValue, "autoApprove.signing")
+        XCTAssertEqual(SwarmManifestProjection.feedGrant.rawValue, "feedGrant")
     }
 
     func testStatusClassification() {

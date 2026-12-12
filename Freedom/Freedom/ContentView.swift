@@ -156,7 +156,7 @@ struct ContentView: View {
         Logger(subsystem: "com.browser.Freedom", category: "DebugOpen").notice("[debug-settings] opening \(raw, privacy: .public)")
         // ens | ens:<method> | chains | chain:<id> | chain:<id>:<source>
         // | about | licenses | license:<inventory id> | find:<query>
-        // | wallet | swarm | ipfs | myotis | adblock | search | permissions
+        // | wallet | swarm | swarm-sites | ipfs | myotis | adblock | search | permissions
         let parts = raw.split(separator: ":").map(String.init)
         switch parts.first {
         case "find":
@@ -178,6 +178,7 @@ struct ContentView: View {
             debugSettingsPath = [.rpc]
         case "wallet": debugSettingsPath = [.wallet]
         case "swarm": debugSettingsPath = [.swarm]
+        case "swarm-sites": debugSettingsPath = [.swarm, .swarmSites]
         case "ipfs": debugSettingsPath = [.ipfs]
         case "myotis": debugSettingsPath = [.myotis]
         case "adblock": debugSettingsPath = [.adblock]

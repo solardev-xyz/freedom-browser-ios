@@ -218,6 +218,11 @@ struct FreedomApp: App {
                 discover: { await manifestFetcher.discover(committedURL: $0) }
             )
             self._swarmManifestStore = State(wrappedValue: manifestStore)
+            // Once: the feeds and signing tiers split (separate feed grant,
+            // signing auto-approve). Grants carry over, nothing re-prompts.
+            if swarmPermissions.migrateToSplitFeedTiers(hasIdentity: { feedStore.feedIdentity(origin: $0) != nil }) {
+                manifestStore.migrateToSplitFeedTiers()
+            }
             // Composed once; closure reads the three observables live so a
             // sync tick / stamp purchase is reflected on the next
             // swarm_getCapabilities without rebuilding anything.
@@ -390,6 +395,7 @@ struct FreedomApp: App {
                 .task { await debugAccountIfRequested() }
                 .task { await debugOpenURLIfRequested() }
                 .task { await debugVaultIfRequested() }
+                .task { debugSwarmGrantIfRequested() }
                 .task { await startRadicleIfNeeded() }
                 .task { beeReadiness.start() }
                 .task { stampService.start() }
@@ -511,6 +517,25 @@ struct FreedomApp: App {
     /// served/failed with the time taken — the Gnosis twin of the resolve
     /// hook, used to probe seed peers
     /// (`log stream --predicate 'category == "DebugAccount"'`).
+    /// Screenshot hook (DEBUG, simulator only):
+    /// `FREEDOM_DEBUG_SWARM_GRANT=<origin>[,<origin>…]` connects each
+    /// origin to the Swarm node with the feed and messaging grants and
+    /// some auto-approvals, so Settings → Swarm → Connected sites
+    /// (`FREEDOM_DEBUG_SETTINGS=swarm-sites`) can be checked without
+    /// tapping through consent sheets. Never on a device.
+    private func debugSwarmGrantIfRequested() {
+        #if DEBUG && targetEnvironment(simulator)
+        guard let raw = ProcessInfo.processInfo.environment["FREEDOM_DEBUG_SWARM_GRANT"], !raw.isEmpty else { return }
+        for origin in raw.split(separator: ",").map(String.init) {
+            swarmPermissionStore.grant(origin: origin)
+            swarmPermissionStore.grantFeeds(origin: origin)
+            swarmPermissionStore.grantMessaging(origin: origin)
+            swarmPermissionStore.setAutoApprovePublish(origin: origin, enabled: true)
+            swarmPermissionStore.setAutoApproveSigning(origin: origin, enabled: true)
+        }
+        #endif
+    }
+
     /// Smoke-test hook (DEBUG, simulator only): `FREEDOM_DEBUG_VAULT=import:<phrase>`
     /// creates the vault from a phrase at launch when none exists, then
     /// reports for a minute whether the Radicle node's DID has moved to

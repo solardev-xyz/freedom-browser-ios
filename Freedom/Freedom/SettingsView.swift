@@ -149,6 +149,8 @@ struct SettingsView: View {
             SearchSettingsView()
         case .sitePermissions:
             SitePermissionsSettingsView()
+        case .swarmSites:
+            SwarmConnectedSitesView()
         case .about:
             AboutView()
         case .licenses:
