@@ -58,6 +58,24 @@ final class RPCRouter {
     /// Non-nil while the tab is on an onchain app.
     func pinnedChain() -> Chain? { pinnedChainSource() }
 
+    /// Read-only methods a page may call without connecting, passed to
+    /// the chain-data router as they come (desktop `READ_ONLY_METHODS` in
+    /// dapp-provider.js; `eth_chainId` and `net_version` are answered
+    /// above). The router picks the source per method: stateful filters
+    /// and `web3_*` go to a direct endpoint only
+    /// (`ChainDataRouter.directOnlyMethods`).
+    static let readMethods: Set<String> = [
+        "eth_blockNumber", "eth_getBalance", "eth_getCode", "eth_getStorageAt",
+        "eth_getTransactionCount", "eth_getBlockByNumber", "eth_getBlockByHash",
+        "eth_getTransactionByHash", "eth_getTransactionReceipt",
+        "eth_call", "eth_estimateGas",
+        "eth_gasPrice", "eth_feeHistory", "eth_maxPriorityFeePerGas",
+        "eth_getLogs",
+        "eth_getFilterChanges", "eth_getFilterLogs", "eth_newFilter",
+        "eth_newBlockFilter", "eth_newPendingTransactionFilter", "eth_uninstallFilter",
+        "web3_clientVersion", "web3_sha3",
+    ]
+
     func handle(method: String, params: [Any], origin: OriginIdentity) async throws -> Any {
         guard origin.isEligibleForWallet else {
             throw RouterError.unauthorized(method: method)
@@ -76,15 +94,13 @@ final class RPCRouter {
         // chain-data router treats them as interactive: a slow verified
         // source falls through after its interactive budget instead of
         // stalling the page.
-        case "eth_blockNumber":
-            return try await read(method, params: [], chain: chain, origin: origin)
         case "eth_getBalance":
             guard let address = params.first as? String else {
                 throw RouterError.invalidParams(method: method, detail: "expected [address, blockTag]")
             }
             let tag = params.count > 1 ? params[1] : "latest"
             return try await read(method, params: [address, tag], chain: chain, origin: origin)
-        case "eth_call":
+        case _ where Self.readMethods.contains(method):
             return try await read(method, params: params, chain: chain, origin: origin)
 
         case "eth_requestAccounts", "enable",
