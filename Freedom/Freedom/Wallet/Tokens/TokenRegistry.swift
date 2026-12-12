@@ -63,6 +63,28 @@ enum TokenRegistry {
             symbol: "EURe", name: "Monerium EUR emoney", decimals: 18,
             logoAsset: "token-eure"
         ),
+        // The Omnibridge USDC ("USD//C on xDai") — what CoW Swap and most
+        // Gnosis apps call USDC. Desktop lists only USDC.e.
+        Token(
+            chainID: Chain.gnosisID,
+            address: EthereumAddress("0xDDAfbb505ad214D7b80b1f830fcCc89B60fb7A83"),
+            symbol: "USDC", name: "USD//C on xDai", decimals: 6,
+            logoAsset: "token-usdc-eth"
+        ),
+        // Circle's bridged USDC standard (desktop tokens.json).
+        Token(
+            chainID: Chain.gnosisID,
+            address: EthereumAddress("0x2a22f9c3b484c3629090FeED35F17Ff8F88f76F0"),
+            symbol: "USDC.e", name: "Bridged USDC (Gnosis)", decimals: 6,
+            logoAsset: "token-usdc-eth"
+        ),
+        // Desktop tokens.json; no logo there either (monogram).
+        Token(
+            chainID: Chain.gnosisID,
+            address: EthereumAddress("0x9C58BAcC331c9aa871AFD802DB6379a98e80CEdb"),
+            symbol: "GNO", name: "Gnosis Token on xDai", decimals: 18,
+            logoAsset: nil
+        ),
     ]
 
     /// Native first (consistent placement at the top of the asset list),
