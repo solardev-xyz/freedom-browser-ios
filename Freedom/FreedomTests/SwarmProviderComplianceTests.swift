@@ -144,7 +144,7 @@ final class SwarmProviderComplianceTests: XCTestCase {
                 chunkService: chunkService
             ),
             subscriptionRegistry: SwarmSubscriptionRegistry(
-                connect: { _, _ in
+                connect: { _, _, _ in
                     XCTFail("subscription dialed in non-messaging suite")
                     return StubSubscriptionHandle()
                 }
@@ -327,7 +327,7 @@ final class SwarmProviderComplianceTests: XCTestCase {
         let nodePipelinePool = 8
 
         let registry = SwarmSubscriptionRegistry(
-            connect: { kind, key in
+            connect: { kind, key, _ in
                 let handle = StubSubscriptionHandle()
                 if pipelines.liveCount >= nodePipelinePool {
                     handle.establishError = .nodeSubscriptionLimit

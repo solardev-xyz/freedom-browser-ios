@@ -41,6 +41,13 @@ final class StubBridgeHost: SwarmBridgeHost {
 final class SwarmBridgeStubs {
     var stamps: [PostageBatch] = []
     var nodeReason: String?
+    /// What `SwarmServices.nodePhase` reports; flip it to exercise the
+    /// bridge's hold for a node that is coming up.
+    var nodePhase: SwarmNodePhase = .ready
+    /// Sockets opened with `history: true` (the mailbox).
+    var historySubscriptions = 0
+    /// Applied to each new subscription handle before it establishes.
+    var configureSubscriptionHandle: ((StubSubscriptionHandle) -> Void)?
     var routerNodeReason: String?
 
     var createFeedManifest: SwarmFeedService.CreateManifest?
@@ -85,9 +92,15 @@ final class SwarmBridgeStubs {
 final class StubSubscriptionHandle: SwarmSubscriptionHandle {
     var onMessage: (@MainActor (Data) -> Void)?
     var establishError: SwarmSubscriptionError?
+    /// Delivered while establishing — how Ant sends a mailbox backlog.
+    var deliverWhileEstablishing: [Data] = []
+    /// Lets a test act while the pipeline is still establishing.
+    var whileEstablishing: (@MainActor () async -> Void)?
     private(set) var cancelled = false
 
     func establish() async throws {
+        for payload in deliverWhileEstablishing { onMessage?(payload) }
+        await whileEstablishing?()
         if let establishError { throw establishError }
     }
 
@@ -168,13 +181,15 @@ final class SwarmBridgeTestFixture {
         // pushable handle; `nodePipelineCapacity` emulates the node's
         // lurker pool refusing with close 1013.
         let subscriptionRegistry = SwarmSubscriptionRegistry(
-            connect: { [stubs] kind, key in
+            connect: { [stubs] kind, key, history in
                 let handle = StubSubscriptionHandle()
+                stubs.configureSubscriptionHandle?(handle)
                 if let cap = stubs.nodePipelineCapacity,
                    stubs.subscriptionHandles.values.filter({ !$0.cancelled }).count >= cap {
                     handle.establishError = .nodeSubscriptionLimit
                 }
                 stubs.subscriptionHandles["\(kind):\(key)"] = handle
+                if history { stubs.historySubscriptions += 1 }
                 return handle
             }
         )
@@ -280,7 +295,9 @@ final class SwarmBridgeTestFixture {
                     )
                 }
                 return try await stub(uid)
-            }
+            },
+            nodePhase: { [stubs] in stubs.nodePhase },
+            nodeHoldTimeout: 0.6
         )
 
         let router = SwarmRouter(

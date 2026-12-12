@@ -64,6 +64,38 @@ final class SwarmReadBudget {
         windows[origin] = window
     }
 
+    /// The most bytes one read may return to this origin: its whole
+    /// window. A larger blob can never be read (`data_too_large`).
+    func maxBytes(isConnected: Bool) -> Int {
+        (isConnected ? Limits.connected : Limits.anonymous).maxBytes
+    }
+
+    /// Bytes that already came off the network, charged whatever happens
+    /// next. False when the window is now past its byte budget.
+    @discardableResult
+    func charge(origin: String, isConnected: Bool, bytes: Int) -> Bool {
+        var window = currentWindow(origin: origin)
+        window.bytes += bytes
+        windows[origin] = window
+        return window.bytes <= maxBytes(isConnected: isConnected)
+    }
+
+    /// Reserves bytes about to be downloaded, all or nothing: false (and
+    /// nothing reserved) when they don't fit what is left of the window.
+    /// Checked and taken in one step, so concurrent reads can't each start
+    /// a download the window has no room for. A reservation stands if the
+    /// download then fails; the node may already have fetched most of it.
+    func reserve(origin: String, isConnected: Bool, bytes: Int) -> Bool {
+        var window = currentWindow(origin: origin)
+        guard window.bytes + bytes <= maxBytes(isConnected: isConnected) else {
+            windows[origin] = window
+            return false
+        }
+        window.bytes += bytes
+        windows[origin] = window
+        return true
+    }
+
     /// SWIP `rate_limited` extra fields: the budget that was exceeded and
     /// when the window rolls over.
     func refusalDetails(origin: String, isConnected: Bool) -> SwarmRouter.ErrorDetails {

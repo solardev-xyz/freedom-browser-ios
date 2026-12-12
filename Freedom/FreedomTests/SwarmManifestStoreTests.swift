@@ -49,7 +49,7 @@ final class SwarmManifestStoreTests: XCTestCase {
     }
 
     private func manifest(_ capabilities: [SwarmManifestCapability: String], name: String = "Notes") -> SwarmManifestDiscovery {
-        let manifest = SwarmManifest(schema: SwarmManifest.schema, name: name, description: "Notes on Swarm", capabilities: capabilities)
+        let manifest = SwarmManifest(schema: "swarm-manifest/1", name: name, description: "Notes on Swarm", capabilities: capabilities)
         return .found(manifest: manifest, rawHash: SwarmManifest.sha256Hex(Data("\(name)-\(capabilities)".utf8)))
     }
 
@@ -320,4 +320,54 @@ final class SwarmManifestStoreTests: XCTestCase {
         XCTAssertEqual(reloaded.record(for: origin.key), before)
         XCTAssertEqual(reloaded.origins, [origin.key])
     }
+
+    // MARK: - Split feed tiers (one-time migration)
+
+    /// A record from before the split: `signing` owned `autoApprove.feeds`
+    /// and the identity stood for the feed grant.
+    private func seedPreSplitRecord(owners autoApproveFeedsOwners: [String]) throws {
+        let caps = autoApproveFeedsOwners.map { "\"\($0)\":{\"decision\":\"managed\",\"source\":\"sheet\",\"decidedAt\":0}" }
+        let owners = autoApproveFeedsOwners.map { "\"\($0)\"" }.joined(separator: ",")
+        let json = """
+        {"version":1,"records":{"\(origin.key)":{"acknowledged":{\(caps.joined(separator: ","))},
+        "managed":{"connection":[\(owners)],"identity":[\(owners)],"autoApprove.feeds":[\(owners)]},
+        "detached":{},"receipts":[],"revision":1}}}
+        """
+        try Data(json.utf8).write(to: fileURL)
+        permissions.grant(origin: origin.key)
+        feeds.setFeedIdentity(origin: origin.key, identityMode: .appScoped, source: .manifest)
+        permissions.setAutoApproveFeeds(origin: origin.key, enabled: true, source: .manifest)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "split-\(UUID().uuidString)"))
+        XCTAssertTrue(permissions.migrateToSplitFeedTiers(
+            hasIdentity: { [feeds] in feeds!.feedIdentity(origin: $0) != nil }, defaults: defaults
+        ))
+    }
+
+    func testTheSplitMigrationHandsSigningItsOwnAutoApprove() throws {
+        try seedPreSplitRecord(owners: ["signing"])
+        let migrated = makeStore()
+        migrated.migrateToSplitFeedTiers()
+
+        let record = try XCTUnwrap(migrated.record(for: origin.key))
+        XCTAssertNil(record.managed["autoApprove.feeds"])
+        XCTAssertEqual(record.managed["autoApprove.signing"], ["signing"])
+        XCTAssertEqual(record.managed["feedGrant"], ["signing"])
+        XCTAssertFalse(permissions.isAutoApproveFeeds(origin: origin.key), "only signing had wanted it")
+        XCTAssertTrue(permissions.isAutoApproveSigning(origin: origin.key))
+        XCTAssertTrue(permissions.hasFeedGrant(origin.key))
+    }
+
+    func testTheSplitMigrationKeepsFeedsAutoApproveWhenFeedsOwnsItToo() throws {
+        try seedPreSplitRecord(owners: ["feeds", "signing"])
+        let migrated = makeStore()
+        migrated.migrateToSplitFeedTiers()
+
+        let record = try XCTUnwrap(migrated.record(for: origin.key))
+        XCTAssertEqual(record.managed["autoApprove.feeds"], ["feeds"])
+        XCTAssertEqual(record.managed["autoApprove.signing"], ["signing"])
+        XCTAssertEqual(Set(record.managed["feedGrant"] ?? []), ["feeds", "signing"])
+        XCTAssertTrue(permissions.isAutoApproveFeeds(origin: origin.key))
+        XCTAssertTrue(permissions.isAutoApproveSigning(origin: origin.key))
+    }
+
 }

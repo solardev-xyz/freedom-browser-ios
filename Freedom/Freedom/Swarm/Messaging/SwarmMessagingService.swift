@@ -24,7 +24,24 @@ final class SwarmMessagingService {
     enum MessagingError: Swift.Error, Equatable {
         case unreachable
         case other(String)
+        /// Deriving a topic's GSOC signer failed (`gsoc_mining_failed`).
+        case miningFailed(String)
+        /// The origin started too many new GSOC topics in the window
+        /// (`rate_limited`, SWIP messaging §"Limits").
+        case newTopicRateLimited(retryAfterMs: Int)
+
+        var isOther: Bool {
+            if case .other = self { return true }
+            return false
+        }
     }
+
+    /// SWIP messaging §"Limits": deriving a new topic's GSOC signer is a
+    /// mining search, so an origin may start this many new topics per
+    /// window, across subscribe and sendGsoc (desktop: 16 per 60 s).
+    /// Topics already derived don't count.
+    static let newTopicsPerWindow = 16
+    static let newTopicWindow: TimeInterval = 60
 
     private let sendPssRaw: SendPss
     private let getAddresses: GetAddresses
@@ -34,15 +51,22 @@ final class SwarmMessagingService {
     private var gsocCache: [String: SwarmGsoc.Derivation] = [:]
     private var gsocCacheOrder: [String] = []
     private static let gsocCacheMax = 128
+    /// A derivation running for a topic: concurrent requests share it.
+    private var gsocInFlight: [String: Task<SwarmGsoc.Derivation, Swift.Error>] = [:]
+    /// Per-origin new-topic window.
+    private var newTopicWindows: [String: (start: Date, count: Int)] = [:]
+    private let now: () -> Date
 
     init(
         sendPss: @escaping SendPss,
         getAddresses: @escaping GetAddresses,
-        chunkService: SwarmChunkService
+        chunkService: SwarmChunkService,
+        now: @escaping () -> Date = Date.init
     ) {
         self.sendPssRaw = sendPss
         self.getAddresses = getAddresses
         self.chunkService = chunkService
+        self.now = now
     }
 
     static func live(bee: BeeAPIClient, chunkService: SwarmChunkService) -> SwarmMessagingService {
@@ -65,18 +89,44 @@ final class SwarmMessagingService {
     }
 
     /// Cached Freedom-profile GSOC derivation. Mining runs off-main —
-    /// it's pure CPU and would jank the main actor.
-    func gsocDerivation(topic: String) async throws -> SwarmGsoc.Derivation {
+    /// it's pure CPU and would jank the main actor. A topic being derived
+    /// already is shared, not mined twice; a new one counts against
+    /// `origin`'s new-topic budget (when given).
+    func gsocDerivation(topic: String, origin: String? = nil) async throws -> SwarmGsoc.Derivation {
         if let cached = gsocCache[topic] { return cached }
-        let derivation = try await Task.detached(priority: .userInitiated) {
+        if let running = gsocInFlight[topic] { return try await running.value }
+        if let origin { try admitNewTopic(origin: origin) }
+        let job = Task.detached(priority: .userInitiated) {
             try SwarmGsoc.derive(topic: topic)
-        }.value
+        }
+        gsocInFlight[topic] = job
+        defer { gsocInFlight[topic] = nil }
+        let derivation: SwarmGsoc.Derivation
+        do {
+            derivation = try await job.value
+        } catch {
+            throw MessagingError.miningFailed("\(error)")
+        }
         gsocCache[topic] = derivation
         gsocCacheOrder.append(topic)
         if gsocCacheOrder.count > Self.gsocCacheMax {
             gsocCache.removeValue(forKey: gsocCacheOrder.removeFirst())
         }
         return derivation
+    }
+
+    private func admitNewTopic(origin: String) throws {
+        let current = now()
+        var window = newTopicWindows[origin] ?? (current, 0)
+        if current.timeIntervalSince(window.start) >= Self.newTopicWindow {
+            window = (current, 0)
+        }
+        guard window.count < Self.newTopicsPerWindow else {
+            let remaining = Self.newTopicWindow - current.timeIntervalSince(window.start)
+            throw MessagingError.newTopicRateLimited(retryAfterMs: Int((remaining * 1000).rounded(.up)))
+        }
+        window.count += 1
+        newTopicWindows[origin] = window
     }
 
     func sendPss(
@@ -98,9 +148,9 @@ final class SwarmMessagingService {
     /// Returns the 64-hex GSOC address written to (== the subscribe key
     /// for the same topic).
     func sendGsoc(
-        topic: String, payload: Data, batchID: String
+        topic: String, payload: Data, batchID: String, origin: String? = nil
     ) async throws -> String {
-        let derivation = try await gsocDerivation(topic: topic)
+        let derivation = try await gsocDerivation(topic: topic, origin: origin)
         do {
             _ = try await chunkService.writeSingleOwnerChunk(
                 identifier: derivation.identifier,

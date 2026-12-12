@@ -15,6 +15,8 @@ enum SettingsPath: Hashable {
     case wallet
     case ens
     case swarm
+    /// Settings → Swarm → Connected sites.
+    case swarmSites
     case ipfs
     case myotis
     case rpc
@@ -42,7 +44,7 @@ enum SettingsPath: Hashable {
     var isAddChainStep: Bool {
         switch self {
         case .chainlistSearch, .addChainForm: return true
-        case .wallet, .ens, .swarm, .ipfs, .myotis, .rpc, .adblock, .search, .sitePermissions, .about, .licenses, .license,
+        case .wallet, .ens, .swarm, .swarmSites, .ipfs, .myotis, .rpc, .adblock, .search, .sitePermissions, .about, .licenses, .license,
              .chainEditor, .chainSource, .ensMethod: return false
         }
     }

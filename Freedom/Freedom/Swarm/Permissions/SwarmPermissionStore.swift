@@ -26,7 +26,12 @@ enum SwarmMutationSource {
 @Observable
 final class SwarmPermissionStore {
     @ObservationIgnored private let context: ModelContext
-    @ObservationIgnored private var connectedOrigins: Set<String>
+    /// Observed (not ignored) so the connected-sites list follows grants
+    /// and revokes; read on the hot path through `isConnected`.
+    private var connectedOrigins: Set<String>
+    /// Bumped on every saved change, so views showing per-origin flags
+    /// (which are SwiftData fetches, not observed) refresh.
+    private(set) var revision = 0
     /// Fired after a `.user`-sourced change, with the manifest projection
     /// key that changed (`connection`, `messagingGrant`, `autoApprove.*`).
     @ObservationIgnored var onUserMutation: ((_ origin: String, _ projection: String) -> Void)?
@@ -67,6 +72,11 @@ final class SwarmPermissionStore {
 
     func isConnected(_ origin: String) -> Bool {
         connectedOrigins.contains(origin)
+    }
+
+    /// Every connected origin, for Settings → Swarm → Connected sites.
+    var connectedOriginKeys: [String] {
+        connectedOrigins.sorted()
     }
 
     func touchLastUsed(origin: String) {
@@ -111,6 +121,63 @@ final class SwarmPermissionStore {
         notify(origin: origin, projection: "autoApprove.feeds", source: source)
     }
 
+    // MARK: - Feed grant and signing tier
+
+    /// SWIP §"Permission Tiers": the feeds and signing tiers share one
+    /// feed grant, acquired by the first call of either. Lives on the
+    /// connection row, so a disconnect revokes it (SWIP §"Permission
+    /// Lifecycle" 5) while the publisher identity survives.
+    func hasFeedGrant(_ origin: String) -> Bool {
+        fetch(origin: origin)?.feedGrantedAt != nil
+    }
+
+    /// No-op without a connection row.
+    func grantFeeds(origin: String, source: SwarmMutationSource = .user) {
+        guard let permission = fetch(origin: origin), permission.feedGrantedAt == nil else { return }
+        permission.feedGrantedAt = .now
+        save()
+        notify(origin: origin, projection: "feedGrant", source: source)
+    }
+
+    /// Withdraws the feed grant (a manifest that stops declaring feeds
+    /// and signing) but keeps the connection and the identity.
+    func revokeFeeds(origin: String, source: SwarmMutationSource = .user) {
+        guard let permission = fetch(origin: origin), permission.feedGrantedAt != nil else { return }
+        permission.feedGrantedAt = nil
+        save()
+        notify(origin: origin, projection: "feedGrant", source: source)
+    }
+
+    func isAutoApproveSigning(origin: String) -> Bool {
+        fetch(origin: origin)?.autoApproveSigning ?? false
+    }
+
+    func setAutoApproveSigning(origin: String, enabled: Bool, source: SwarmMutationSource = .user) {
+        guard let permission = fetch(origin: origin), permission.autoApproveSigning != enabled else { return }
+        permission.autoApproveSigning = enabled
+        save()
+        notify(origin: origin, projection: "autoApprove.signing", source: source)
+    }
+
+    /// One-time move to the split tiers. Before it, the feed grant was the
+    /// identity row and signing shared the feeds auto-approve, so every
+    /// connected origin with an identity held the grant, and auto-approved
+    /// signing exactly when it auto-approved feeds. Carries both over, so
+    /// nothing prompts that didn't before. Returns whether it ran.
+    @discardableResult
+    func migrateToSplitFeedTiers(hasIdentity: (String) -> Bool, defaults: UserDefaults = .standard) -> Bool {
+        let key = "swarm.permissions.splitFeedTiers.v1"
+        guard !defaults.bool(forKey: key) else { return false }
+        let rows = (try? context.fetch(FetchDescriptor<SwarmPermission>())) ?? []
+        for row in rows {
+            if row.feedGrantedAt == nil, hasIdentity(row.origin) { row.feedGrantedAt = row.connectedAt }
+            if row.autoApproveFeeds { row.autoApproveSigning = true }
+        }
+        save()
+        defaults.set(true, forKey: key)
+        return true
+    }
+
     // MARK: - Messaging tier (SWIP messaging extension)
 
     /// `true` once the user has approved the messaging-tier grant.
@@ -141,6 +208,8 @@ final class SwarmPermissionStore {
         permission.messagingGrantedAt = nil
         permission.autoApproveMessaging = false
         save()
+        // SWIP messaging §"Revocation": the origin's subscriptions go too.
+        NotificationCenter.default.post(name: .swarmMessagingRevoked, object: nil, userInfo: ["origin": origin])
         notify(origin: origin, projection: "messagingGrant", source: source)
     }
 
@@ -171,5 +240,8 @@ final class SwarmPermissionStore {
         return try? context.fetch(descriptor).first
     }
 
-    private func save() { context.saveLogging("SwarmPermission", to: log) }
+    private func save() {
+        context.saveLogging("SwarmPermission", to: log)
+        revision &+= 1
+    }
 }

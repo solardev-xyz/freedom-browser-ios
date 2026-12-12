@@ -71,6 +71,7 @@ final class SwarmBridgeTests: XCTestCase {
     private func grantConnectedFeedIdentity(name: String = "posts") {
         connect()
         fixture.feedStore.setFeedIdentity(origin: connectedOrigin.key, identityMode: .appScoped)
+        fixture.permissionStore.grantFeeds(origin: connectedOrigin.key)
         fixture.feedStore.upsert(
             origin: connectedOrigin.key, name: name,
             topic: testTopic, owner: testOwner,
@@ -743,7 +744,14 @@ final class SwarmBridgeTests: XCTestCase {
         XCTAssertEqual(result["identityMode"] as? String, "app-scoped")
         XCTAssertNotNil(fixture.feedStore.lookup(origin: connectedKey, name: "posts"))
         let identity = try XCTUnwrap(fixture.feedStore.feedIdentity(origin: connectedKey))
-        XCTAssertEqual(identity.publisherKeyIndex, 0)
+        // SWIP recipe: the origin's first app-scoped identity, and the
+        // feed's owner is that recipe key's address.
+        XCTAssertEqual(identity.recipeIndex, 0)
+        let recipeKey = try fixture.vault.signingKey(
+            at: .appScopedPublisherKey(permissionKey: connectedKey, n: 0)
+        ).privateKey
+        let recipeOwner = try FeedSigner.ownerAddressBytes(privateKey: recipeKey).web3.hexString.web3.noHexPrefix
+        XCTAssertEqual(capturedOwner?.lowercased(), recipeOwner.lowercased())
     }
 
     func testCreateFeedSubsequentGrantAutoApproveSkipsSheet() async throws {
@@ -1054,6 +1062,138 @@ final class SwarmBridgeTests: XCTestCase {
         try assertSingleError(code: 4001)
     }
 
+    // MARK: - Feed grant and signing tier (SWIP §"Permission Tiers")
+
+    /// SWIP §"Permission Lifecycle" 5: disconnecting revokes every tier
+    /// grant. The identity survives, so reconnecting prompts once for the
+    /// feed grant (no identity picker) and signs with the same key.
+    func testDisconnectRevokesTheFeedGrantButKeepsTheIdentity() async throws {
+        grantConnectedFeedIdentity()
+        fixture.permissionStore.revoke(origin: connectedOrigin.key)
+        XCTAssertNotNil(fixture.feedStore.feedIdentity(origin: connectedOrigin.key))
+        connect()
+        XCTAssertFalse(fixture.permissionStore.hasFeedGrant(connectedOrigin.key))
+
+        var parked: ApprovalRequest.Kind?
+        fixture.setNextDecision(.approved, sideEffect: { parked = $0.kind })
+        await fixture.dispatch(method: "swarm_getSigningIdentity", origin: connectedOrigin)
+        guard case .swarmFeedAccess(let details) = parked else { return XCTFail("expected the feed sheet") }
+        XCTAssertFalse(details.isFirstGrant, "the identity is kept: no picker")
+        XCTAssertTrue(fixture.permissionStore.hasFeedGrant(connectedOrigin.key))
+        XCTAssertEqual(fixture.recorder.results.count, 1)
+
+        // Granted again: no further prompt.
+        await fixture.dispatch(method: "swarm_getSigningIdentity", origin: connectedOrigin, id: 2)
+        XCTAssertEqual(fixture.recorder.results.count, 2)
+    }
+
+    /// Feeds auto-approve no longer covers signing: a SOC write prompts.
+    func testFeedsAutoApproveDoesNotSign() async throws {
+        grantConnectedFeedIdentity()
+        fixture.permissionStore.setAutoApproveFeeds(origin: connectedOrigin.key, enabled: true)
+        fixture.setNextDecision(.denied)
+        await fixture.dispatch(
+            method: "swarm_writeSingleOwnerChunk",
+            params: ["identifier": String(repeating: "ab", count: 32), "data": b64("x")],
+            origin: connectedOrigin
+        )
+        try assertSingleError(code: 4001)
+    }
+
+    func testSigningAutoApproveSkipsTheSigningPrompt() async throws {
+        grantConnectedFeedIdentity()
+        fixture.permissionStore.setAutoApproveSigning(origin: connectedOrigin.key, enabled: true)
+        // No decision queued: a prompt would fail the test. With no
+        // stamps the write then stops at batch selection.
+        await fixture.dispatch(
+            method: "swarm_writeSingleOwnerChunk",
+            params: ["identifier": String(repeating: "ab", count: 32), "data": b64("x")],
+            origin: connectedOrigin
+        )
+        try assertSingleError(code: 4900, reason: Reason.noUsableStamps)
+    }
+
+    func testSigningAutoApproveDoesNotWriteFeeds() async throws {
+        grantConnectedFeedIdentity(name: "posts")
+        fixture.permissionStore.setAutoApproveSigning(origin: connectedOrigin.key, enabled: true)
+        armUsableStamps()
+        fixture.setNextDecision(.denied)
+        await fixture.dispatch(
+            method: "swarm_updateFeed",
+            params: ["feedId": "posts", "reference": testContentRef],
+            origin: connectedOrigin
+        )
+        try assertSingleError(code: 4001)
+    }
+
+    // MARK: - Node coming up (SWIP §"4900 reasons")
+
+    /// A call made while the node is starting or being restarted waits for
+    /// it, instead of failing with node-stopped.
+    func testACallWaitsForANodeThatIsComingUp() async throws {
+        fixture.stubs.nodePhase = .comingUp
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(300))
+            self.fixture.stubs.nodePhase = .ready
+        }
+        await fixture.dispatch(
+            method: "swarm_readChunk",
+            params: ["reference": String(repeating: "ab", count: 32)],
+            origin: connectedOrigin
+        )
+        // Went through to the (stubbed) node: no chunk there.
+        try assertSingleError(code: -32602, reason: "chunk_not_found")
+    }
+
+    func testACallStillWaitingWhenTheHoldEndsIsNodeNotReady() async throws {
+        fixture.stubs.nodePhase = .comingUp
+        await fixture.dispatch(
+            method: "swarm_readChunk",
+            params: ["reference": String(repeating: "ab", count: 32)],
+            origin: connectedOrigin
+        )
+        try assertSingleError(code: 4900, reason: Reason.nodeNotReady)
+    }
+
+    /// getCapabilities, and methods that don't touch the node, answer at once.
+    func testCapabilitiesAndLocalMethodsDontWait() async throws {
+        fixture.stubs.nodePhase = .comingUp
+        let started = Date()
+        await fixture.dispatch(method: "swarm_getCapabilities", origin: connectedOrigin)
+        await fixture.dispatch(method: "swarm_listFeeds", origin: connectedOrigin, id: 2)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.3)
+        XCTAssertEqual(fixture.recorder.results.count, 2)
+    }
+
+    /// A node that is off is not waited for: the call fails as it would.
+    func testAnOffNodeIsNotWaitedFor() async throws {
+        fixture.stubs.nodePhase = .off
+        let started = Date()
+        await fixture.dispatch(
+            method: "swarm_readChunk",
+            params: ["reference": String(repeating: "ab", count: 32)],
+            origin: connectedOrigin
+        )
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.3)
+    }
+
+    // MARK: - Events (SWIP §"Standard Events")
+
+    func testRevokingSendsDisconnectToTheOriginsPage() async throws {
+        fixture.host.displayURL = URL(string: "https://app.uniswap.org/swap")
+        connect()
+        fixture.permissionStore.revoke(origin: connectedOrigin.key)
+        XCTAssertEqual(fixture.recorder.events.map(\.name), ["disconnect"])
+        XCTAssertEqual((fixture.recorder.events.first?.data as? [String: String])?["origin"], connectedOrigin.key)
+    }
+
+    func testRevokingAnotherOriginSendsNothing() async throws {
+        fixture.host.displayURL = URL(string: "https://other.example/")
+        connect()
+        fixture.permissionStore.revoke(origin: connectedOrigin.key)
+        XCTAssertTrue(fixture.recorder.events.isEmpty)
+    }
+
     // MARK: - swarm_publishChunk
 
     private let testChunkRef = String(repeating: "77", count: 32)
@@ -1270,6 +1410,7 @@ final class SwarmBridgeTests: XCTestCase {
         // XCTFail in the fixture.
         connect()
         fixture.feedStore.setFeedIdentity(origin: connectedOrigin.key, identityMode: .appScoped)
+        fixture.permissionStore.grantFeeds(origin: connectedOrigin.key)
         await fixture.dispatch(method: "swarm_getSigningIdentity", origin: connectedOrigin)
         XCTAssertEqual(fixture.recorder.errors.count, 0)
         XCTAssertEqual(fixture.recorder.results.count, 1)

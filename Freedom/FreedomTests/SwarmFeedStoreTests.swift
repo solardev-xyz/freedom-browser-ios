@@ -144,7 +144,8 @@ final class SwarmFeedStoreTests: XCTestCase {
         )
         let identity = try XCTUnwrap(store.feedIdentity(origin: "foo.eth"))
         XCTAssertEqual(identity.identityMode, .appScoped)
-        XCTAssertEqual(identity.publisherKeyIndex, 0)
+        XCTAssertEqual(identity.recipeIndex, 0)
+        XCTAssertNil(identity.publisherKeyIndex)
     }
 
     func testFeedIdentityIsImmutableAfterFirstSet() throws {
@@ -159,7 +160,7 @@ final class SwarmFeedStoreTests: XCTestCase {
         )
         let identity = try XCTUnwrap(store.feedIdentity(origin: "foo.eth"))
         XCTAssertEqual(identity.identityMode, .appScoped)
-        XCTAssertEqual(identity.publisherKeyIndex, 0)
+        XCTAssertEqual(identity.recipeIndex, 0)
     }
 
     func testFeedIdentityScopedPerOrigin() throws {
@@ -168,34 +169,23 @@ final class SwarmFeedStoreTests: XCTestCase {
         XCTAssertEqual(store.feedIdentity(origin: "foo.eth")?.identityMode, .appScoped)
         XCTAssertEqual(store.feedIdentity(origin: "bar.eth")?.identityMode, .beeWallet)
         XCTAssertNil(store.feedIdentity(origin: "bar.eth")?.publisherKeyIndex)
+        XCTAssertNil(store.feedIdentity(origin: "bar.eth")?.recipeIndex)
     }
 
-    // MARK: - publisher index allocation (insert-time)
+    // MARK: - App-scoped key recipe (SWIP §"Deriving app-scoped keys")
 
-    func testFirstAppScopedOriginGetsIndexZero() throws {
+    /// New app-scoped identities follow the recipe: the key comes from the
+    /// origin, not from a counter, so every one is its origin's first.
+    func testNewAppScopedIdentitiesFollowTheRecipe() throws {
         store.setFeedIdentity(origin: "a.eth", identityMode: .appScoped)
-        let identity = try XCTUnwrap(store.feedIdentity(origin: "a.eth"))
-        XCTAssertEqual(identity.publisherKeyIndex, 0)
-    }
-
-    func testSubsequentAppScopedOriginsAreMonotonic() throws {
-        store.setFeedIdentity(origin: "a.eth", identityMode: .appScoped)
-        store.setFeedIdentity(origin: "b.eth", identityMode: .appScoped)
-        store.setFeedIdentity(origin: "c.eth", identityMode: .appScoped)
-        XCTAssertEqual(try XCTUnwrap(store.feedIdentity(origin: "a.eth")).publisherKeyIndex, 0)
-        XCTAssertEqual(try XCTUnwrap(store.feedIdentity(origin: "b.eth")).publisherKeyIndex, 1)
-        XCTAssertEqual(try XCTUnwrap(store.feedIdentity(origin: "c.eth")).publisherKeyIndex, 2)
-    }
-
-    func testBeeWalletOriginsDontConsumeIndices() throws {
         store.setFeedIdentity(origin: "wallet.eth", identityMode: .beeWallet)
-        // Next app-scoped still starts at 0 — bee-wallet rows have
-        // nil publisherKeyIndex and don't perturb max+1.
-        store.setFeedIdentity(origin: "a.eth", identityMode: .appScoped)
-        XCTAssertEqual(try XCTUnwrap(store.feedIdentity(origin: "a.eth")).publisherKeyIndex, 0)
-        store.setFeedIdentity(origin: "wallet2.eth", identityMode: .beeWallet)
         store.setFeedIdentity(origin: "b.eth", identityMode: .appScoped)
-        XCTAssertEqual(try XCTUnwrap(store.feedIdentity(origin: "b.eth")).publisherKeyIndex, 1)
+        for origin in ["a.eth", "b.eth"] {
+            let identity = try XCTUnwrap(store.feedIdentity(origin: origin))
+            XCTAssertEqual(identity.recipeIndex, 0)
+            XCTAssertNil(identity.publisherKeyIndex)
+        }
+        XCTAssertNil(try XCTUnwrap(store.feedIdentity(origin: "wallet.eth")).recipeIndex)
     }
 
     func testListIsSortedByCreatedAt() throws {

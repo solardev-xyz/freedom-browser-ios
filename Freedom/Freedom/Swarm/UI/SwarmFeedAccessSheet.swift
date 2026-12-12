@@ -51,14 +51,18 @@ struct SwarmFeedAccessSheet: View {
             }
             // Sheet was opened only because the vault was locked at
             // request time (the bridge's auto-approve path requires an
-            // unlocked vault; see `feedAutoApproveActive`). Once the
+            // unlocked vault; see `feedPromptSkippable`). Once the
             // user unlocks, honor the existing auto-approve grant and
             // skip the sheet body — re-asking would defeat the whole
-            // "auto" part. First-grant must always show the picker.
+            // "auto" part. A first grant (the picker) and a missing feed
+            // grant (after a disconnect) must always show the sheet.
             .task(id: vault.state) {
+                let origin = approval.origin.key
                 guard !details.isFirstGrant,
                       vault.state == .unlocked,
-                      permissionStore.isAutoApproveFeeds(origin: approval.origin.key)
+                      permissionStore.hasFeedGrant(origin),
+                      isSigning ? permissionStore.isAutoApproveSigning(origin: origin)
+                                : permissionStore.isAutoApproveFeeds(origin: origin)
                 else { return }
                 approval.decide(.approved)
                 dismiss()
@@ -127,10 +131,20 @@ struct SwarmFeedAccessSheet: View {
 
     private var autoApproveToggle: some View {
         ApprovalAutoApproveCard(
-            label: "Skip approval for future feed writes from this site",
-            caption: "You can revoke this from the connected-sites list later.",
+            label: isSigning
+                ? "Skip approval when this site signs with its identity"
+                : "Skip approval for future feed writes from this site",
+            caption: "You can turn this off in Settings → Swarm → Connected sites.",
             isOn: $grantAutoApprove
         )
+    }
+
+    /// Signing and feeds are separate tiers with their own auto-approve
+    /// (SWIP §"Permission Tiers"): this sheet's toggle sets the one for
+    /// what the site asked to do.
+    private var isSigning: Bool {
+        if case .signing = details.scope { return true }
+        return false
     }
 
     private func approve() {
@@ -145,9 +159,11 @@ struct SwarmFeedAccessSheet: View {
             )
         }
         if grantAutoApprove {
-            permissionStore.setAutoApproveFeeds(
-                origin: approval.origin.key, enabled: true
-            )
+            if isSigning {
+                permissionStore.setAutoApproveSigning(origin: approval.origin.key, enabled: true)
+            } else {
+                permissionStore.setAutoApproveFeeds(origin: approval.origin.key, enabled: true)
+            }
         }
         approval.decide(.approved)
         dismiss()

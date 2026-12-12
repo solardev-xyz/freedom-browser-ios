@@ -75,9 +75,15 @@ struct SwarmMessagingSheet: View {
 
     private var grantExplainer: some View {
         VStack(alignment: .leading, spacing: 8) {
+            // SWIP messaging §"Shared PSS key": a provider using the node's
+            // key MUST say so when it asks for the grant.
             Label(
-                "Reveals a stable messaging key other sites can't see but this site can rely on.",
+                "Uses your Swarm node's messaging key. Every site you allow to message gets the same key, so those sites could link your visits.",
                 systemImage: "key"
+            )
+            Label(
+                "A site listening on a topic also receives messages your node decrypts on it for other sites.",
+                systemImage: "eye"
             )
             Label(
                 "Subscriptions use bandwidth while the page is open; sends use your stamps.",
@@ -94,7 +100,7 @@ struct SwarmMessagingSheet: View {
     private var autoApproveToggle: some View {
         ApprovalAutoApproveCard(
             label: "Skip approval for future messages from this site",
-            caption: "You can revoke this from the connected-sites list later.",
+            caption: "You can turn this off in Settings → Swarm → Connected sites.",
             isOn: $sendAutoApprove
         )
     }

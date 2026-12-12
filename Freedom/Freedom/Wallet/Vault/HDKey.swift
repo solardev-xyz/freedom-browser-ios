@@ -140,6 +140,24 @@ extension HDKey {
             )
             return try! Path(rawPath: "m/44'/73406'/\(i)'/0/0")
         }
+
+        /// SWIP §"Deriving app-scoped keys": the `n`th app-scoped publisher
+        /// key of an origin, derived from its permission key so restoring
+        /// the recovery phrase restores every site's identities, in any
+        /// conforming implementation (desktop `derivation.js`):
+        /// `m/44'/73406'/a'/b'/c'/n'`, where a, b, c are the first three
+        /// big-endian 32-bit words of
+        /// `SHA-256("swarm-provider/publisher-key/v1\n" + permissionKey)`,
+        /// each with its top bit cleared.
+        static func appScopedPublisherKey(permissionKey: String, n: Int) -> Path {
+            precondition(n >= 0 && n < 0x8000_0000, "identity number \(n) out of range [0, 2³¹)")
+            let digest = Array(SHA256.hash(data: Data(("swarm-provider/publisher-key/v1\n" + permissionKey).utf8)))
+            func word(_ i: Int) -> UInt32 {
+                (UInt32(digest[i]) << 24 | UInt32(digest[i + 1]) << 16
+                    | UInt32(digest[i + 2]) << 8 | UInt32(digest[i + 3])) & 0x7FFF_FFFF
+            }
+            return try! Path(rawPath: "m/44'/73406'/\(word(0))'/\(word(4))'/\(word(8))'/\(n)'")
+        }
     }
 }
 

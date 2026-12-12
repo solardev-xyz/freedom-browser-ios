@@ -22,7 +22,7 @@ final class SwarmBridgeManifestTests: XCTestCase {
     }
 
     private func serveManifest(_ capabilities: [SwarmManifestCapability: String]) {
-        let manifest = SwarmManifest(schema: SwarmManifest.schema, name: "Notes", description: "", capabilities: capabilities)
+        let manifest = SwarmManifest(schema: "swarm-manifest/1", name: "Notes", description: "", capabilities: capabilities)
         fixture.stubs.discoverManifest = { _ in .found(manifest: manifest, rawHash: "00") }
     }
 
@@ -45,6 +45,36 @@ final class SwarmBridgeManifestTests: XCTestCase {
         XCTAssertEqual(result["connected"] as? Bool, true)
         XCTAssertTrue(fixture.permissionStore.isConnected(origin.key))
         XCTAssertTrue(fixture.permissionStore.isAutoApprovePublish(origin: origin.key))
+    }
+
+    /// SWIP §"Standard Events": `connect` goes to the page whose
+    /// requestAccess established the connection, whichever consent UI did.
+    func testAManifestSheetConnectionSendsConnect() async throws {
+        serveManifest([.publish: "Save notes"])
+        fixture.setNextDecision(.approved, sideEffect: { [fixture] request in
+            guard case .swarmManifest(let details) = request.kind else { return }
+            _ = try? fixture!.manifestStore.decide(token: details.token, outcome: .allow)
+        })
+        await fixture.dispatch(method: "swarm_requestAccess", origin: origin)
+        XCTAssertEqual(fixture.recorder.events.map(\.name), ["connect"])
+        XCTAssertEqual((fixture.recorder.events.first?.data as? [String: String])?["origin"], origin.key)
+
+        // Already connected: no second event.
+        await fixture.dispatch(method: "swarm_requestAccess", origin: origin, id: 2)
+        XCTAssertEqual(fixture.recorder.events.count, 1)
+    }
+
+    /// SWIP: the manifest is checked at least once per loaded document,
+    /// so a reload of the same URL checks again.
+    func testAReloadChecksTheManifestAgain() async throws {
+        var discoveries = 0
+        fixture.stubs.discoverManifest = { _ in discoveries += 1; return .absent }
+        fixture.setNextDecision(.denied)
+        await fixture.dispatch(method: "swarm_requestAccess", origin: origin)
+        fixture.bridge.documentWillChange()
+        fixture.setNextDecision(.denied)
+        await fixture.dispatch(method: "swarm_requestAccess", origin: origin, id: 2)
+        XCTAssertEqual(discoveries, 2)
     }
 
     func testDenialIsUserRejectedAndStaysCachedForThePage() async throws {

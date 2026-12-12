@@ -138,6 +138,7 @@ final class SwarmRouter {
             static let chunkTypeMismatch = "chunk_type_mismatch"
             static let unsupportedOption = "unsupported_option"
             static let rateLimited = "rate_limited"
+            static let dataTooLarge = "data_too_large"
             // messaging-extension reasons (SWIP messaging §"Error Format")
             static let invalidKind = "invalid_kind"
             static let invalidAddress = "invalid_address"
@@ -151,6 +152,11 @@ final class SwarmRouter {
             /// deliberately distinct from `too_many_subscriptions`
             /// (same vocabulary as desktop).
             static let nodeSubscriptionLimit = "node_subscription_limit"
+            /// 4900: torn down (navigation, tab close, revoke) before it
+            /// was established.
+            static let subscriptionCancelled = "subscription_cancelled"
+            /// -32603: deriving a topic's GSOC signer failed.
+            static let gsocMiningFailed = "gsoc_mining_failed"
         }
     }
 
@@ -214,6 +220,10 @@ final class SwarmRouter {
     /// `(64-hex chunk address)` → bee `GET /chunks/{address}` raw
     /// bytes. Throws `ChunkReadError` sentinels analogous to `readFeed`.
     private let readChunkRaw: @MainActor (String) async throws -> Data
+    /// `GET /bytes/{reference}`: the node joins a blob's chunk tree,
+    /// verifying each chunk and recovering erasure-coded content. Throws
+    /// `ChunkReadError` sentinels like `readChunkRaw`.
+    private let readBytes: @MainActor (String) async throws -> Data
     /// Shared per-origin budget for the permission-free read methods.
     /// SWIP §"Permission-Free Reads" — rate limiting is a MUST.
     private let readBudget: SwarmReadBudget
@@ -225,6 +235,9 @@ final class SwarmRouter {
         feedOwner: @escaping @MainActor (String, String) -> String?,
         readFeed: @escaping @MainActor (String, String, UInt64?) async throws -> FeedRead,
         readChunkRaw: @escaping @MainActor (String) async throws -> Data,
+        readBytes: @escaping @MainActor (String) async throws -> Data = { _ in
+            throw ChunkReadError.unreachable
+        },
         readBudget: SwarmReadBudget
     ) {
         self.isConnected = isConnected
@@ -233,6 +246,7 @@ final class SwarmRouter {
         self.feedOwner = feedOwner
         self.readFeed = readFeed
         self.readChunkRaw = readChunkRaw
+        self.readBytes = readBytes
         self.readBudget = readBudget
     }
 
@@ -249,6 +263,9 @@ final class SwarmRouter {
         case "swarm_readChunk":
             try admitRead(origin: origin)
             return try await readChunk(params: params, origin: origin)
+        case "swarm_readData":
+            try admitRead(origin: origin)
+            return try await readData(params: params, origin: origin)
         case "swarm_readSingleOwnerChunk":
             try admitRead(origin: origin)
             return try await readSingleOwnerChunk(params: params, origin: origin)
@@ -461,6 +478,96 @@ final class SwarmRouter {
             "encoding": "base64",
             "span": SwarmChunkCodec.spanJSON(parsed.span),
         ]
+    }
+
+    /// SWIP §"swarm_readData": a whole blob by its root reference, joined
+    /// by the node. The root is read and verified as a CAC first, and the
+    /// blob's size taken from its span (redundancy byte cleared), so an
+    /// oversized blob is refused before anything more is downloaded:
+    /// `data_too_large` when it exceeds the origin's whole byte budget,
+    /// `rate_limited` when it doesn't fit what is left of the window. The
+    /// root counts against the budget either way. A blob held in its root
+    /// chunk is that chunk's payload; a larger one has its remaining size
+    /// reserved before the node joins it. (Desktop: `handleReadData`.)
+    func readData(params: [String: Any], origin: OriginIdentity) async throws -> [String: Any] {
+        // 32-byte references only: encrypted (64-byte) ones aren't
+        // decrypted for pages (SWIP: MAY refuse with invalid_reference).
+        guard let reference = params["reference"] as? String,
+              SwarmRef.isHex(reference, length: 64) else {
+            throw RouterError.invalidParams(
+                reason: ErrorPayload.Reason.invalidReference,
+                message: "reference must be a 64-character hex string."
+            )
+        }
+        try Self.requireEmptyOptions(params)
+
+        let referenceHex = reference.lowercased()
+        let connected = isConnected(origin.key)
+        let raw = try await fetchChunk(addressHex: referenceHex, notFoundMessage: "No data at \(referenceHex).")
+        let root: (span: UInt64, payload: Data)
+        do {
+            root = try SwarmChunkCodec.parseCAC(referenceHex: referenceHex, raw: raw)
+        } catch {
+            throw RouterError.invalidParams(
+                reason: ErrorPayload.Reason.chunkTypeMismatch,
+                message: "The root doesn't validate as a content-addressed chunk."
+            )
+        }
+        // The root came off the network: charged before any refusal.
+        let rootFits = readBudget.charge(origin: origin.key, isConnected: connected, bytes: raw.count)
+
+        let size = SwarmChunkCodec.dataSize(rawSpan: root.span)
+        let maxBytes = readBudget.maxBytes(isConnected: connected)
+        guard size <= UInt64(maxBytes) else {
+            throw RouterError.invalidParams(
+                reason: ErrorPayload.Reason.dataTooLarge,
+                message: "Data exceeds the maximum read size of \(maxBytes) bytes.",
+                details: .limit(maxBytes, actual: size <= Self.maxSafeInteger ? Int(size) : Int.max)
+            )
+        }
+        guard rootFits else { throw rateLimited(origin: origin, connected: connected) }
+
+        let data: Data
+        if size <= UInt64(SwarmSOC.maxChunkPayloadSize) {
+            guard UInt64(root.payload.count) >= size else {
+                throw RouterError.internalError(
+                    message: "Root chunk holds \(root.payload.count) bytes of a \(size)-byte blob."
+                )
+            }
+            data = root.payload.prefix(Int(size))
+        } else {
+            let remaining = Int(size) - raw.count
+            if remaining > 0,
+               !readBudget.reserve(origin: origin.key, isConnected: connected, bytes: remaining) {
+                throw rateLimited(origin: origin, connected: connected)
+            }
+            do {
+                data = try await readBytes(referenceHex)
+            } catch ChunkReadError.unreachable {
+                throw RouterError.nodeUnavailable(reason: ErrorPayload.Reason.nodeStopped)
+            } catch ChunkReadError.notFound {
+                throw RouterError.invalidParams(
+                    reason: ErrorPayload.Reason.chunkNotFound,
+                    message: "A chunk of \(referenceHex) is missing."
+                )
+            } catch {
+                throw RouterError.internalError(message: "\(error)")
+            }
+            guard UInt64(data.count) == size else {
+                throw RouterError.internalError(
+                    message: "Node returned \(data.count) bytes for a \(size)-byte blob."
+                )
+            }
+        }
+        return ["data": data.base64EncodedString(), "encoding": "base64"]
+    }
+
+    private func rateLimited(origin: OriginIdentity, connected: Bool) -> RouterError {
+        .invalidParams(
+            reason: ErrorPayload.Reason.rateLimited,
+            message: "Per-origin read budget exceeded — retry later.",
+            details: readBudget.refusalDetails(origin: origin.key, isConnected: connected)
+        )
     }
 
     /// SWIP §"swarm_readSingleOwnerChunk". Exactly one of `address` or
