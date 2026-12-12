@@ -47,7 +47,7 @@ final class SwarmBridgeMessagingTests: XCTestCase {
     func testCapabilitiesAdvertiseMessaging() async throws {
         await fixture.dispatch(method: "swarm_getCapabilities", origin: origin)
         let dict = try XCTUnwrap(fixture.recorder.results.last?.value as? [String: Any])
-        XCTAssertEqual(dict["features"] as? [String], ["messaging"])
+        XCTAssertEqual(dict["features"] as? [String], ["messaging", "encryption-key"])
         let limits = try XCTUnwrap(dict["limits"] as? [String: Any])
         XCTAssertEqual(limits["maxMessageBytes"] as? Int, 4000)
         XCTAssertEqual(limits["maxTargetDepth"] as? Int, 3)

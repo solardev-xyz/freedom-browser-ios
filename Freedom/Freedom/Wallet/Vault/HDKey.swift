@@ -151,12 +151,30 @@ extension HDKey {
         /// each with its top bit cleared.
         static func appScopedPublisherKey(permissionKey: String, n: Int) -> Path {
             precondition(n >= 0 && n < 0x8000_0000, "identity number \(n) out of range [0, 2³¹)")
-            let digest = Array(SHA256.hash(data: Data(("swarm-provider/publisher-key/v1\n" + permissionKey).utf8)))
+            let (a, b, c) = siteIndices(label: "swarm-provider/publisher-key/v1", permissionKey: permissionKey)
+            return try! Path(rawPath: "m/44'/73406'/\(a)'/\(b)'/\(c)'/\(n)'")
+        }
+
+        /// SWIP encryption-key extension §"Key Derivation": an origin's
+        /// encryption key, `m/44'/73407'/a'/b'/c'` from
+        /// `SHA-256("swarm-provider/encryption-key/v1\n" + permissionKey)`.
+        /// Coin type 73407 keeps it apart from publisher keys (73406) and
+        /// wallets: it is only ever used for ECDH.
+        static func siteEncryptionKey(permissionKey: String) -> Path {
+            let (a, b, c) = siteIndices(label: "swarm-provider/encryption-key/v1", permissionKey: permissionKey)
+            return try! Path(rawPath: "m/44'/73407'/\(a)'/\(b)'/\(c)'")
+        }
+
+        /// The first three big-endian 32-bit words of
+        /// `SHA-256(label + "\n" + permissionKey)`, each with its top bit
+        /// cleared (a hardened index each).
+        private static func siteIndices(label: String, permissionKey: String) -> (UInt32, UInt32, UInt32) {
+            let digest = Array(SHA256.hash(data: Data((label + "\n" + permissionKey).utf8)))
             func word(_ i: Int) -> UInt32 {
                 (UInt32(digest[i]) << 24 | UInt32(digest[i + 1]) << 16
                     | UInt32(digest[i + 2]) << 8 | UInt32(digest[i + 3])) & 0x7FFF_FFFF
             }
-            return try! Path(rawPath: "m/44'/73406'/\(word(0))'/\(word(4))'/\(word(8))'/\(n)'")
+            return (word(0), word(4), word(8))
         }
     }
 }

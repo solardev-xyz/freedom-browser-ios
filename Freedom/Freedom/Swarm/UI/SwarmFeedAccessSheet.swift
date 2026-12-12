@@ -82,6 +82,14 @@ struct SwarmFeedAccessSheet: View {
         case .signing:
             return "This site wants to sign Swarm chunks with its "
                 + "publisher key, which reveals its publisher address"
+        case .encryptionKey(nil):
+            return "This site wants its encryption key, a key Freedom keeps "
+                + "for this site only, so others can encrypt to it. It "
+                + "isn't your publisher key and can't sign."
+        case .encryptionKey(let count?):
+            return "This site wants to use its encryption key to agree on "
+                + "secret keys with \(count == 1 ? "one other key" : "\(count) other keys"), "
+                + "for encrypting to and from them. It can't sign with it."
         }
     }
 
@@ -89,6 +97,7 @@ struct SwarmFeedAccessSheet: View {
         switch details.scope {
         case .feed: return "Allow feed access"
         case .signing: return "Allow publisher signing"
+        case .encryptionKey: return "Allow encryption key"
         }
     }
 
@@ -143,8 +152,10 @@ struct SwarmFeedAccessSheet: View {
     /// (SWIP §"Permission Tiers"): this sheet's toggle sets the one for
     /// what the site asked to do.
     private var isSigning: Bool {
-        if case .signing = details.scope { return true }
-        return false
+        switch details.scope {
+        case .signing, .encryptionKey: return true
+        case .feed: return false
+        }
     }
 
     private func approve() {

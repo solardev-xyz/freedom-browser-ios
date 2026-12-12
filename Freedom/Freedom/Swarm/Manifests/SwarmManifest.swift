@@ -26,7 +26,7 @@ enum SwarmManifestCapability: String, CaseIterable, Codable, Sendable {
         switch self {
         case .publish: "Use your postage stamps and bandwidth."
         case .feeds: "Create and update app feeds without repeated approval."
-        case .signing: "Use an app-scoped publisher identity."
+        case .signing: "Use an app-scoped publisher identity and this site’s encryption key."
         case .messaging: "Use PSS and GSOC messaging."
         }
     }
