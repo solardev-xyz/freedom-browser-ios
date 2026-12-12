@@ -41,6 +41,9 @@ final class StubBridgeHost: SwarmBridgeHost {
 final class SwarmBridgeStubs {
     var stamps: [PostageBatch] = []
     var nodeReason: String?
+    /// What `SwarmServices.nodePhase` reports; flip it to exercise the
+    /// bridge's hold for a node that is coming up.
+    var nodePhase: SwarmNodePhase = .ready
     var routerNodeReason: String?
 
     var createFeedManifest: SwarmFeedService.CreateManifest?
@@ -280,7 +283,9 @@ final class SwarmBridgeTestFixture {
                     )
                 }
                 return try await stub(uid)
-            }
+            },
+            nodePhase: { [stubs] in stubs.nodePhase },
+            nodeHoldTimeout: 0.6
         )
 
         let router = SwarmRouter(
