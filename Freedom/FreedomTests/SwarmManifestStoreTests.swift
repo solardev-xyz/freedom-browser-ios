@@ -61,6 +61,32 @@ final class SwarmManifestStoreTests: XCTestCase {
         return (token, model)
     }
 
+    // MARK: - The page sheet's Swarm section
+
+    /// The page's own sheet shows a Swarm section only for a site that is
+    /// connected or holds a manifest record, and never without a key.
+    func testPageSheetShowsSwarmOnlyForSitesWithAccess() async throws {
+        let sites = SitePermissionStore(ephemeral: true)
+        keep.append(sites)
+        let context = SitePermissionContext(origin: "bzz://\(ref)", store: sites, swarmOrigin: origin.key)
+        XCTAssertNil(context.swarmOriginWithAccess(permissionStore: permissions, manifestStore: store))
+
+        permissions.grant(origin: origin.key)
+        XCTAssertEqual(context.swarmOriginWithAccess(permissionStore: permissions, manifestStore: store), origin.key)
+
+        let keyless = SitePermissionContext(origin: "bzz://\(ref)", store: sites)
+        XCTAssertNil(keyless.swarmOriginWithAccess(permissionStore: permissions, manifestStore: store))
+
+        // Not connected, but its manifest is on record: still shown, so
+        // the user can see and drop what it declared.
+        permissions.revoke(origin: origin.key)
+        discoveries = [manifest([.publish: "Save notes"])]
+        _ = try await consent()
+        XCTAssertFalse(permissions.isConnected(origin.key))
+        XCTAssertNotNil(store.record(for: origin.key))
+        XCTAssertEqual(context.swarmOriginWithAccess(permissionStore: permissions, manifestStore: store), origin.key)
+    }
+
     // MARK: - Discovery gating
 
     func testNonEagerCheckWithoutRecordIsLegacyAndNeverFetches() async {

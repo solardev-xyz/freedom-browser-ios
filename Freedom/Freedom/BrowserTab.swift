@@ -190,7 +190,10 @@ final class BrowserTab {
     /// the address bar lists and lets the user revoke.
     var permissionContext: SitePermissionContext? {
         guard let origin = (url ?? displayURL).flatMap(SitePermissionStore.origin(for:)) else { return nil }
-        return SitePermissionContext(origin: origin, store: sitePermissions)
+        // Private tabs get no window.swarm, so no Swarm section either.
+        let swarmOrigin = isPrivate ? nil : OriginIdentity.from(displayURL: displayURL)
+            .flatMap { $0.isEligibleForSwarm ? $0.key : nil }
+        return SitePermissionContext(origin: origin, store: sitePermissions, swarmOrigin: swarmOrigin)
     }
 
     func requestSitePermission(

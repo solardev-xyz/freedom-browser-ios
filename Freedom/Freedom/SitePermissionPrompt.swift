@@ -117,8 +117,24 @@ struct SitePermissionRows: View {
 struct SitePermissionContext {
     let origin: String
     let store: SitePermissionStore
+    /// The page's Swarm permission key (`OriginIdentity.key`), for its
+    /// Swarm section; `nil` where window.swarm isn't offered (private
+    /// tabs, pages without a stable key).
+    var swarmOrigin: String? = nil
 
     @MainActor var entries: [SitePermissionEntry] { store.entries(origin: origin) }
+
+    /// The page's Swarm key when it is connected or holds a manifest
+    /// record, i.e. when its sheet has a Swarm section to show.
+    @MainActor func swarmOriginWithAccess(
+        permissionStore: SwarmPermissionStore, manifestStore: SwarmManifestStore
+    ) -> String? {
+        guard let swarmOrigin,
+              SwarmSiteSection.hasContent(
+                origin: swarmOrigin, permissionStore: permissionStore, manifestStore: manifestStore
+              ) else { return nil }
+        return swarmOrigin
+    }
 }
 
 /// Address-bar indicator for a site with remembered or embargoed
@@ -142,8 +158,9 @@ struct SitePermissionIndicator: View {
     }
 }
 
-/// "Permissions for this site" from the page, with Remove per row and
-/// for the whole site.
+/// "Permissions for this site" from the page's indicator (pages without
+/// a site-settings icon or shield): the site's permissions and its Swarm
+/// access, laid out like the site-settings sheet.
 struct SitePermissionsSheet: View {
     let context: SitePermissionContext
     @Environment(\.dismiss) private var dismiss
@@ -151,23 +168,9 @@ struct SitePermissionsSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    SitePermissionRows(origin: context.origin, store: context.store)
-                } header: {
-                    Text(context.origin)
-                } footer: {
-                    Text("Removing a decision lets the site ask again. Decisions blocked after repeated dismissals last only for this session.")
-                }
-                if !context.entries.isEmpty {
-                    Section {
-                        Button("Remove all for this site", role: .destructive) {
-                            context.store.revokeAll(origin: context.origin)
-                            dismiss()
-                        }
-                    }
-                }
+                SiteAccessSections(permissions: context)
             }
-            .navigationTitle("Site Permissions")
+            .navigationTitle(URL(string: context.origin)?.host ?? context.origin)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
