@@ -39,7 +39,7 @@ final class SwarmCapabilitiesTests: XCTestCase {
         XCTAssertEqual(extensions?["publisherSigning"] as? Bool, true)
         // SWIP messaging §"Feature Detection" — advertised before
         // requestAccess, not gated on node state.
-        XCTAssertEqual(dict["features"] as? [String], ["messaging", "encryption-key"])
+        XCTAssertEqual(dict["features"] as? [String], ["messaging", "encryption-key", "storage"])
         XCTAssertEqual(limits?["maxMessageBytes"] as? Int, 4000)
         XCTAssertEqual(limits?["maxTargetDepth"] as? Int, 3)
         XCTAssertEqual(limits?["maxSubscriptions"] as? Int, 32)

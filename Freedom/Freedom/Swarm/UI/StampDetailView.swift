@@ -9,12 +9,18 @@ import SwiftUI
 struct StampDetailView: View {
     let batchID: String
     @Environment(StampService.self) private var stampService
+    @Environment(SwarmStorageClaimStore.self) private var storageClaims
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if let batch = stampService.batch(id: batchID) {
                     metadataCard(batch)
+                    if let warning = siteExpiryWarning(batch) {
+                        Label(warning, systemImage: "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                     extendLink(batch)
                 } else {
                     Text("Stamp no longer present.")
@@ -39,6 +45,9 @@ struct StampDetailView: View {
             }
             metadataRow("Batch ID", value: batch.batchID,
                         font: .system(.caption2, design: .monospaced))
+            // SWIP storage extension: a site may have paid for it.
+            metadataRow("Paid by", value: storageClaims.fundedBy(batchId: batch.batchID).map(Self.siteLabel)
+                        ?? "Your node wallet")
             metadataRow("Size", value: StampFormatting.bytes(batch.effectiveBytes))
             metadataRow("Used", value: "\(batch.usagePercent)%")
             metadataRow("Time remaining", value: StampFormatting.ttl(batch.ttlSeconds))
@@ -49,6 +58,30 @@ struct StampDetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    /// A site's batch that runs out within a week: the content on it goes
+    /// with it unless the site renews it (SWIP storage §"Expiry").
+    private func siteExpiryWarning(_ batch: PostageBatch) -> String? {
+        guard let site = storageClaims.fundedBy(batchId: batch.batchID),
+              batch.ttlSeconds > 0, batch.ttlSeconds < 7 * 86_400 else { return nil }
+        return "This storage runs out in \(StampFormatting.ttl(batch.ttlSeconds)) unless \(Self.siteLabel(site)) renews it. Check your subscription there."
+    }
+
+    /// A site as the storage screens name it: a web origin's host, a
+    /// content root shortened, names whole (desktop `siteLabel`).
+    static func siteLabel(_ origin: String) -> String {
+        if let url = URL(string: origin), let scheme = url.scheme, ["https", "http"].contains(scheme),
+           let host = url.host {
+            return host
+        }
+        if let range = origin.range(of: "://") {
+            let root = origin[range.upperBound...]
+            if root.count > 20 {
+                return "\(origin[..<range.upperBound])\(root.prefix(8))…\(root.suffix(8))"
+            }
+        }
+        return origin
     }
 
     private func extendLink(_ batch: PostageBatch) -> some View {

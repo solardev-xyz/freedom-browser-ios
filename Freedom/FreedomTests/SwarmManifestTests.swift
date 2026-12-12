@@ -82,15 +82,22 @@ final class SwarmManifestTests: XCTestCase {
         XCTAssertEqual(SwarmManifest.files.map(\.name), ["swarm-manifest.json", "freedom-manifest.json"])
     }
 
-    /// `storage` is a SWIP capability iOS doesn't implement: the manifest
-    /// is valid, the capability is neither asked for nor granted.
-    func testStorageIsValidButNotGranted() throws {
+    /// `storage` (SWIP storage extension) is declared like any other
+    /// capability, and must be well-formed.
+    func testStorageIsDeclaredAndValidated() throws {
         let both = try SwarmManifest.validate(json(manifest(swarm: ["publish": ["why": "a"], "storage": ["why": "b"]])))
-        XCTAssertEqual(both.declared, [.publish])
-        let only = try SwarmManifest.validate(json(manifest(swarm: ["storage": ["why": "b"]])))
-        XCTAssertEqual(only.declared, [])
+        XCTAssertEqual(both.declared, [.publish, .storage])
+        XCTAssertEqual(both.capabilities[.storage], "b")
         XCTAssertThrowsError(try SwarmManifest.validate(json(manifest(swarm: ["storage": ["why": ""]]))))
         XCTAssertThrowsError(try SwarmManifest.validate(json(manifest(swarm: ["storage": ["why": "b", "extra": 1]]))))
+    }
+
+    /// Desktop `PROJECTIONS.storage`: connection, the storage grant and
+    /// storage auto-approve.
+    func testStorageProjections() {
+        XCTAssertEqual(SwarmManifestCapability.storage.projections, [.connection, .storageGrant, .autoApproveStorage])
+        XCTAssertEqual(SwarmManifestProjection.autoApproveStorage.rawValue, "autoApprove.storage")
+        XCTAssertEqual(SwarmManifestProjection.storageGrant.rawValue, "storageGrant")
     }
 
     func testFeedsAndSigningGrantTheirOwnAutoApprove() {

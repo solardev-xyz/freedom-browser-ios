@@ -33,6 +33,15 @@ final class SwarmPermission {
     /// separate from feeds since the SWIP split them: signing a SOC is a
     /// different act from writing a feed the app named.
     var autoApproveSigning: Bool = false
+    /// The storage grant (SWIP storage extension §"Permission Model"):
+    /// what `swarm_getStorageOwner`, `swarm_addBatch`,
+    /// `swarm_getStorageStatus` and `swarm_signIn` need on top of the
+    /// connection. On this row so a disconnect revokes it; the batches
+    /// the origin added live in `SwarmStorageClaimStore` and outlast it.
+    var storageGrantedAt: Date? = nil
+    /// Storage auto-approve: re-adds of the origin's own batches and
+    /// sign-ins skip the prompt. Never a batch's first add.
+    var autoApproveStorage: Bool = false
 
     init(origin: String, connectedAt: Date = .now) {
         self.origin = origin
@@ -44,5 +53,7 @@ final class SwarmPermission {
         self.messagingGrantedAt = nil
         self.feedGrantedAt = nil
         self.autoApproveSigning = false
+        self.storageGrantedAt = nil
+        self.autoApproveStorage = false
     }
 }

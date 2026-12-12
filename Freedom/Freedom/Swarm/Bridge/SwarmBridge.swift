@@ -277,6 +277,18 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         case "swarm_sendGsoc":
             await handleSendGsoc(id: id, origin: origin, params: params)
             return
+        case "swarm_getStorageOwner":
+            await handleGetStorageOwner(id: id, origin: origin)
+            return
+        case "swarm_addBatch":
+            await handleAddBatch(id: id, origin: origin, params: params)
+            return
+        case "swarm_getStorageStatus":
+            await handleGetStorageStatus(id: id, origin: origin)
+            return
+        case "swarm_signIn":
+            await handleSignIn(id: id, origin: origin, params: params)
+            return
         default:
             break
         }
@@ -2137,6 +2149,212 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
             reply(id: id, result: ["sharedSecrets": secrets])
         } catch {
             replyError(id: id, code: Code.internalError, message: "Couldn't derive the shared secrets: \(error)")
+        }
+    }
+
+    // MARK: - Storage (SWIP storage extension)
+
+    /// The storage grant, asked for on the first storage-tier call (the
+    /// grant sheet needs an unlocked vault, so an approval leaves it
+    /// unlocked), and, for calls that read the owner key, an unlocked
+    /// vault. Replies 4001 and returns `nil` on a rejection; otherwise
+    /// whether the grant was held before this call: only then may
+    /// storage auto-approve answer a prompt.
+    private func ensureStorageAccess(id: Int, origin: OriginIdentity, needsVault: Bool) async -> Bool? {
+        let store = services.permissionStore
+        let hadGrant = store.hasStorageGrant(origin.key)
+        if !hadGrant {
+            let decision = await parkAndAwait(origin: origin, kind: .swarmStorage(.init(operation: .grant)))
+            guard case .approved = decision else {
+                replyError(id: id, code: SwarmRouter.ErrorPayload.Code.userRejected, message: "User rejected the request.")
+                return nil
+            }
+            store.grantStorage(origin: origin.key)
+        } else if needsVault, services.vault.state != .unlocked {
+            let decision = await parkAndAwait(origin: origin, kind: .swarmStorage(.init(operation: .unlock)))
+            guard case .approved = decision, services.vault.state == .unlocked else {
+                replyError(id: id, code: SwarmRouter.ErrorPayload.Code.userRejected, message: "User rejected the request.")
+                return nil
+            }
+        }
+        return hadGrant
+    }
+
+    private func replyStorage(id: Int, _ error: Error) {
+        if let failure = error as? SwarmStorage.Failure {
+            replyError(id: id, code: failure.code, message: failure.message, reason: failure.reason, details: failure.details)
+        } else {
+            replyError(id: id, code: SwarmRouter.ErrorPayload.Code.internalError, message: "\(error)")
+        }
+    }
+
+    /// `swarm_getStorageOwner`: the address a site should buy batches
+    /// for. With `bee-wallet` every site that asks sees the same one,
+    /// which the grant sheet says.
+    private func handleGetStorageOwner(id: Int, origin: OriginIdentity) async {
+        guard assertEligibleAndFree(id: id, origin: origin),
+              requireConnectedOrigin(id: id, origin: origin),
+              await ensureStorageAccess(id: id, origin: origin, needsVault: true) != nil else { return }
+        do {
+            let owner = try await services.storage.owner()
+            services.permissionStore.touchLastUsed(origin: origin.key)
+            reply(id: id, result: ["owner": owner, "identityMode": SwarmStorage.ownerModes[0]])
+        } catch {
+            replyStorage(id: id, error)
+        }
+    }
+
+    /// `swarm_getStorageStatus`: the batches this origin added, as the
+    /// node has them now. Never prompts after the grant; needs no vault.
+    private func handleGetStorageStatus(id: Int, origin: OriginIdentity) async {
+        guard assertEligibleAndFree(id: id, origin: origin),
+              requireConnectedOrigin(id: id, origin: origin),
+              await ensureStorageAccess(id: id, origin: origin, needsVault: false) != nil else { return }
+        let added = services.storageClaims.batches(of: origin.key).map { (batchId: $0.batchId, relay: $0.claim.relay) }
+        guard !added.isEmpty else { return reply(id: id, result: ["batches": [Any]()]) }
+        do {
+            let batches = try await services.storage.status(added: added)
+            reply(id: id, result: ["batches": batches.map(\.json)])
+        } catch {
+            replyStorage(id: id, error)
+        }
+    }
+
+    /// `swarm_addBatch`, in the SWIP's order: parameters, the storage
+    /// grant (before any owner check, so a site without it learns
+    /// nothing about whose a batch is), the chain and node checks, the
+    /// prompt (always for a batch's first add, whatever auto-approve
+    /// says: batch owners are public, and a site could otherwise add a
+    /// batch another site paid for), then claim, limit and Ant's connect
+    /// one at a time per origin.
+    private func handleAddBatch(id: Int, origin: OriginIdentity, params: [String: Any]) async {
+        guard assertEligibleAndFree(id: id, origin: origin),
+              requireConnectedOrigin(id: id, origin: origin) else { return }
+        let batchId: String
+        let relay: String?
+        do {
+            try SwarmStorage.requireOnly(["batchId", "relay"], in: params)
+            guard let normalized = SwarmStorage.normalizeBatchId(params["batchId"]) else {
+                throw SwarmStorage.Failure.invalid("invalid_batch_id", "batchId must be 64 hex characters")
+            }
+            batchId = normalized
+            relay = try SwarmStorage.validateRelay(params["relay"])
+        } catch {
+            return replyStorage(id: id, error)
+        }
+        guard let hadGrant = await ensureStorageAccess(id: id, origin: origin, needsVault: true) else { return }
+
+        let claims = services.storageClaims
+        let described: SwarmStorageService.AddDescription
+        do {
+            described = try await services.storage.describeAdd(
+                batchId: batchId, relay: relay, origin: origin.key, claimant: claims.claimant(of: batchId)
+            )
+        } catch {
+            return replyStorage(id: id, error)
+        }
+        // A re-add without a relay keeps the batch's earlier one.
+        let previousRelay = claims.claims[batchId]?.relay
+        let effectiveRelay = relay ?? (described.addedBefore ? previousRelay : nil)
+        let max = SwarmStorage.maxBatchesPerOrigin
+        if !described.addedBefore, claims.count(of: origin.key) >= max {
+            return replyError(id: id, code: SwarmRouter.ErrorPayload.Code.invalidParams,
+                              message: "This site has added \(max) batches, the most it may.",
+                              reason: SwarmRouter.ErrorPayload.Reason.limitExceeded,
+                              details: .limit(max, actual: claims.count(of: origin.key)))
+        }
+
+        let store = services.permissionStore
+        let autoApproved = hadGrant && described.addedBefore && store.isAutoApproveStorage(origin: origin.key)
+        if !autoApproved {
+            let shown = SwarmStorageService.AddDescription(
+                batchId: described.batchId, owner: described.owner, depth: described.depth,
+                bucketDepth: described.bucketDepth, capacityBytes: described.capacityBytes,
+                expiresAt: described.expiresAt, relay: effectiveRelay, verified: described.verified,
+                addedBefore: described.addedBefore
+            )
+            let decision = await parkAndAwait(origin: origin, kind: .swarmStorage(.init(operation: .add(shown))))
+            guard case .approved = decision else {
+                return replyError(id: id, code: SwarmRouter.ErrorPayload.Code.userRejected, message: "User rejected the request.")
+            }
+        }
+
+        let storage = services.storage
+        let failure: SwarmStorage.Failure? = await services.storageAddQueue.run(origin: origin.key) {
+            // Again, in order: another add may have run meanwhile.
+            let claimant = claims.claimant(of: batchId)
+            if let claimant, claimant != origin.key {
+                return .invalid("batch_in_use", SwarmStorage.batchInUseMessage)
+            }
+            let isReAdd = claimant == origin.key
+            if !isReAdd, claims.count(of: origin.key) >= max {
+                return .invalid(SwarmRouter.ErrorPayload.Reason.limitExceeded,
+                                "This site has added \(max) batches, the most it may.",
+                                details: .limit(max, actual: claims.count(of: origin.key)))
+            }
+            // Recorded before the connect, so no other origin can take
+            // the batch while Ant adopts it.
+            guard claims.record(batchId: batchId, origin: origin.key, relay: effectiveRelay) else {
+                return .invalid("batch_in_use", SwarmStorage.batchInUseMessage)
+            }
+            guard let refused = await storage.connectBatch(batchId: batchId, relay: effectiveRelay) else { return nil }
+            // A refusal undoes the claim; no answer keeps it, so this
+            // origin can retry and no other can take the batch.
+            if !refused.uncertain {
+                if isReAdd {
+                    claims.record(batchId: batchId, origin: origin.key, relay: previousRelay)
+                } else {
+                    claims.remove(batchId: batchId, origin: origin.key)
+                }
+            }
+            return refused
+        }
+        if let failure { return replyStorage(id: id, failure) }
+
+        store.touchLastUsed(origin: origin.key)
+        let status = (try? await storage.status(added: [(batchId: batchId, relay: effectiveRelay)]))?.first
+            ?? SwarmStorage.BatchStatus(
+                batchId: batchId, owner: described.owner, depth: described.depth, capacityBytes: 0, usedBytes: 0,
+                fullness: 0, expiresAt: described.expiresAt, relay: effectiveRelay, usable: false, reason: "not-on-node"
+            )
+        reply(id: id, result: ["added": true, "batch": status.json])
+    }
+
+    /// `swarm_signIn`: an EIP-4361 sign-in, written here from the origin,
+    /// signed with the storage-owner key. Prompts per call unless storage
+    /// auto-approve is on; a locked vault shows the sheet, which goes on
+    /// by itself after the unlock when auto-approve already answers.
+    private func handleSignIn(id: Int, origin: OriginIdentity, params: [String: Any]) async {
+        guard assertEligibleAndFree(id: id, origin: origin),
+              requireConnectedOrigin(id: id, origin: origin) else { return }
+        let request: SwarmStorage.SignInRequest
+        do {
+            request = try SwarmStorage.signInRequest(params)
+        } catch {
+            return replyStorage(id: id, error)
+        }
+        guard let site = SwarmStorage.signInOrigin(origin) else {
+            return replyError(id: id, code: SwarmRouter.ErrorPayload.Code.invalidParams,
+                              message: "Only https pages can sign in",
+                              reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
+        }
+        guard let hadGrant = await ensureStorageAccess(id: id, origin: origin, needsVault: false) else { return }
+        let autoApproved = hadGrant && services.permissionStore.isAutoApproveStorage(origin: origin.key)
+        if !(autoApproved && services.vault.state == .unlocked) {
+            let decision = await parkAndAwait(
+                origin: origin,
+                kind: .swarmStorage(.init(operation: .signIn(domain: site.domain), approvesOnUnlock: autoApproved))
+            )
+            guard case .approved = decision, services.vault.state == .unlocked else {
+                return replyError(id: id, code: SwarmRouter.ErrorPayload.Code.userRejected, message: "User rejected the request.")
+            }
+        }
+        do {
+            let result = try await services.storage.signIn(origin: origin, request: request)
+            services.permissionStore.touchLastUsed(origin: origin.key)
+            reply(id: id, result: result)
+        } catch {
+            replyStorage(id: id, error)
         }
     }
 

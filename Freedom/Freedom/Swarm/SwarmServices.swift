@@ -67,4 +67,19 @@ struct SwarmServices {
     /// How long a page's call waits for a node that is coming up before it
     /// fails with `node-not-ready` (desktop waits 30 s as well).
     var nodeHoldTimeout: TimeInterval = 30
+    /// SWIP storage extension. The defaults answer as a stopped node with
+    /// no claims on disk, for tests that don't exercise storage.
+    var storage = SwarmStorageService(
+        nodeAddress: { throw BeeAPIClient.Error.notRunning },
+        health: { throw BeeAPIClient.Error.notRunning },
+        stamps: { throw BeeAPIClient.Error.notRunning },
+        connect: { _, _ in .unreachable },
+        postageCall: { _ in throw BeeAPIClient.Error.notRunning },
+        ownerKey: { nil }
+    )
+    var storageClaims = SwarmStorageClaimStore(
+        fileURL: FileManager.default.temporaryDirectory
+            .appendingPathComponent("swarm-storage-claims-\(UUID().uuidString).json")
+    )
+    var storageAddQueue = SwarmStorageAddQueue()
 }

@@ -478,10 +478,12 @@ final class SwarmManifestStore {
         case .identity: feedStore.feedIdentity(origin: origin) != nil
         case .feedGrant: permissionStore.hasFeedGrant(origin)
         case .messagingGrant: permissionStore.hasMessagingGrant(origin)
+        case .storageGrant: permissionStore.hasStorageGrant(origin)
         case .autoApprovePublish: permissionStore.isAutoApprovePublish(origin: origin)
         case .autoApproveFeeds: permissionStore.isAutoApproveFeeds(origin: origin)
         case .autoApproveSigning: permissionStore.isAutoApproveSigning(origin: origin)
         case .autoApproveMessaging: permissionStore.isAutoApproveMessaging(origin: origin)
+        case .autoApproveStorage: permissionStore.isAutoApproveStorage(origin: origin)
         }
     }
 
@@ -511,6 +513,12 @@ final class SwarmManifestStore {
             } else {
                 permissionStore.revokeMessaging(origin: origin, source: .manifest)
             }
+        case .storageGrant:
+            if enabled {
+                permissionStore.grantStorage(origin: origin, source: .manifest)
+            } else {
+                permissionStore.revokeStorage(origin: origin, source: .manifest)
+            }
         case .autoApprovePublish:
             permissionStore.setAutoApprovePublish(origin: origin, enabled: enabled, source: .manifest)
         case .autoApproveFeeds:
@@ -519,6 +527,8 @@ final class SwarmManifestStore {
             permissionStore.setAutoApproveSigning(origin: origin, enabled: enabled, source: .manifest)
         case .autoApproveMessaging:
             permissionStore.setAutoApproveMessaging(origin: origin, enabled: enabled, source: .manifest)
+        case .autoApproveStorage:
+            permissionStore.setAutoApproveStorage(origin: origin, enabled: enabled, source: .manifest)
         }
     }
 

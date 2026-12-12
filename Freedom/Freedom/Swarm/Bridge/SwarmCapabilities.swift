@@ -71,7 +71,10 @@ struct SwarmCapabilities: Equatable {
             // SWIP messaging extension §"Feature Detection" — MUST be
             // present before `swarm_requestAccess` (static capability
             // fact, not user data), so it isn't gated on node state.
-            "features": ["messaging", "encryption-key"],
+            "features": ["messaging", "encryption-key", "storage"],
+            // SWIP storage extension §"Feature Detection": the identity
+            // modes a batch owner can have here.
+            "storageOwnerModes": SwarmStorage.ownerModes,
             // Non-standard desktop-parity fields: which signing
             // identity modes this provider offers, and which optional
             // surfaces exist. Lets dapps feature-detect the signing /
@@ -94,6 +97,8 @@ struct SwarmCapabilities: Equatable {
                 "maxSubscriptions": limits.maxSubscriptions,
                 // SWIP encryption-key extension §"Limits".
                 "maxSharedSecretKeys": SwarmEncryptionKey.maxSharedSecretKeys,
+                // SWIP storage extension §"Limits".
+                "maxStorageBatchesPerOrigin": SwarmStorage.maxBatchesPerOrigin,
             ],
         ]
     }

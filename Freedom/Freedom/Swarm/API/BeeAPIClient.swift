@@ -391,6 +391,43 @@ struct BeeAPIClient {
         )
     }
 
+    /// `POST /v0/storage/connect` (freedom-hq/ant#354): the node adopts a
+    /// batch a site paid for, optionally bound to the site's relay. Ant's
+    /// spend guard refuses this route from web pages; this native call
+    /// sends no `Origin`. Returns the answer as it came, with the status
+    /// and Ant's message, which `SwarmStorage.failure(for:)` maps:
+    /// `sendData` would fold every 404 into one case, and a 404 "batch not
+    /// found" means something else than a 404 from an Ant without the route.
+    func connectStorageBatch(
+        batchId: String, relay: String?, timeout: TimeInterval = SwarmStorage.connectTimeout
+    ) async -> SwarmStorage.ConnectAnswer {
+        var request = URLRequest(url: Self.baseURL.appendingPathComponent("/v0/storage/connect"),
+                                 timeoutInterval: timeout)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var body: [String: Any] = ["batchId": batchId]
+        if let relay { body["relay"] = relay }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { return .noAnswer("No HTTP answer") }
+            if (200..<300).contains(http.statusCode) { return .adopted }
+            let message: String
+            if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let text = object["message"] as? String {
+                message = text
+            } else {
+                message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return .status(http.statusCode, message)
+        } catch let error as URLError where error.code == .cannotConnectToHost {
+            return .unreachable
+        } catch {
+            // Timed out or dropped mid-request: Ant may have adopted it.
+            return .noAnswer("The node did not answer")
+        }
+    }
+
     /// Returns response data plus headers (lowercased keys for case-
     /// insensitive lookup). Header access is needed by `getFeedPayload`
     /// which carries indices in `Swarm-Feed-Index` / `…-Next`; JSON
