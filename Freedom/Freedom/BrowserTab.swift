@@ -118,6 +118,15 @@ final class BrowserTab {
     /// cleared by dismissGate() or continuePastGate().
     var pendingGate: Gate?
 
+    /// The URL whose origin the provider bridges act for: the page WebKit
+    /// reports, or nil while an ENS name or onchain app is resolving.
+    fileprivate var bridgePageURL: URL? {
+        switch ensStatus {
+        case .resolving, .fetchingOnchain: return nil
+        case .idle, .failed: return url
+        }
+    }
+
     /// URL the UI presents. During the in-flight resolve phase the
     /// pseudo `ens://<name>` form carried on `.resolving` keeps the
     /// address bar locked on the user-typed name; once resolution
@@ -334,6 +343,9 @@ final class BrowserTab {
     @ObservationIgnored var onEthereumURI: ((URL) -> Void)?
     @ObservationIgnored private var activeResolveTask: Task<Void, Never>?
     @ObservationIgnored private let contentController: WKUserContentController
+    /// Which page messages the provider bridges act on, and which document
+    /// a reply may still reach (top frame, current page, current document).
+    @ObservationIgnored let bridgeGate = BridgePageGate()
     @ObservationIgnored fileprivate var walletBridge: EthereumBridge?
     @ObservationIgnored fileprivate var swarmBridge: SwarmBridge?
     @ObservationIgnored fileprivate var radicleBridge: RadicleBridge?
@@ -500,6 +512,10 @@ final class BrowserTab {
         // Identity and wallet are persistent by design, so a private tab
         // gets none of the page-facing providers: no window.ethereum /
         // window.swarm / window.radicle, nothing announces (desktop parity).
+        // The bridges act for the committed page only: not while an ENS name
+        // or onchain app is still resolving (the address bar then names a
+        // site whose document doesn't exist yet) — see `BridgePageGate`.
+        bridgeGate.pageURL = { [weak self] in self?.bridgePageURL }
         if !isPrivate {
         let router = RPCRouter(
             registry: wallet.chainRegistry,
@@ -2107,6 +2123,8 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         MainActor.assumeIsolated {
+            // A new document: replies to the previous one's requests are dropped.
+            owner?.bridgeGate.documentCommitted()
             // SWIP messaging: subscriptions are page-scoped — they end
             // when the main frame commits a new document (desktop's
             // `did-navigate`), not when a navigation merely starts: one

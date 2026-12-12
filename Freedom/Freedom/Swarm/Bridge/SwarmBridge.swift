@@ -47,6 +47,10 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
     /// teardown would never run.
     private weak var contentController: WKUserContentController?
     private let replies: any SwarmBridgeReplies
+    /// Admits only the tab's own top-level page (see `BridgePageGate`).
+    /// Set by the production init; the test init drives `dispatch`
+    /// directly.
+    private var gate: BridgePageGate?
     /// Methods that never touch the origin's grants — no manifest check
     /// (desktop `PUBLIC_METHODS`).
     private static let publicMethods: Set<String> = [
@@ -126,9 +130,10 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         services: SwarmServices
     ) {
         let replies = BridgeReplyChannel(
-            jsGlobal: "__freedomSwarm", webView: tab.webView
+            jsGlobal: "__freedomSwarm", webView: tab.webView, gate: tab.bridgeGate
         )
         self.init(host: tab, router: router, services: services, replies: replies)
+        self.gate = tab.bridgeGate
         self.contentController = contentController
         contentController.add(self, name: Self.messageHandlerName)
         installUserScript()
@@ -151,7 +156,8 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
     private static let userScript = WKUserScript(
         source: preloadSource,
         injectionTime: .atDocumentStart,
-        forMainFrameOnly: false
+        // Top frame only (SWIP §"Iframe and Nested Context Behavior").
+        forMainFrameOnly: true
     )
 
     func installUserScript() {
@@ -167,8 +173,9 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         guard message.name == Self.messageHandlerName,
               let body = message.body as? [String: Any],
               (body["type"] as? String) == "request",
-              let id = body["id"] as? Int,
-              let method = body["method"] as? String else { return }
+              let pageID = body["id"] as? Int,
+              let method = body["method"] as? String,
+              let id = gate?.admit(message, pageID: pageID, bridge: "swarm") else { return }
         let params = body["params"] as? [String: Any] ?? [:]
         let origin = OriginIdentity.from(displayURL: host?.displayURL)
 
