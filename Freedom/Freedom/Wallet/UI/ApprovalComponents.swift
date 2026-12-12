@@ -14,6 +14,13 @@ struct ApprovalOriginStrip: View {
             Text(origin.schemeDisplayLabel)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if origin.isUnencryptedRemote {
+                Label("Not encrypted. Someone on your network could change this page and use what you allow it.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .padding(.top, 2)
+            }
         }
         .padding()
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -9,7 +9,8 @@ final class SwarmBridgeTests: XCTestCase {
     private var fixture: SwarmBridgeTestFixture!
 
     private let connectedOrigin = OriginIdentity.from(string: "https://app.uniswap.org")!
-    private let httpOrigin = OriginIdentity.from(string: "http://evil.example.com")!
+    /// No stable permission key (data:, about:, internal pages): refused.
+    private let opaqueOrigin = OriginIdentity.from(string: "data:text/html,hi")!
 
     private let testOwner = String(repeating: "ab", count: 20)
     private let testTopic = String(repeating: "aa", count: 32)
@@ -82,8 +83,24 @@ final class SwarmBridgeTests: XCTestCase {
     // MARK: - swarm_requestAccess
 
     func testRequestAccessIneligibleOriginReturns4100() async throws {
-        await fixture.dispatch(method: "swarm_requestAccess", origin: httpOrigin)
+        await fixture.dispatch(method: "swarm_requestAccess", origin: opaqueOrigin)
         try assertSingleError(code: 4100)
+    }
+
+    /// SWIP §"Origin Normalization" keys ipfs, ipns and rad roots, and
+    /// desktop gates no scheme: these pages connect like any other.
+    func testRequestAccessServesDwebAndPlainHttpOrigins() async throws {
+        for raw in ["ipfs://QmABC/docs", "ipns://docs.example/guide", "rad://z3gqcJUoA1n9HaHKufZs5FCSGazv5/tree",
+                    "http://plain.example.com/page"] {
+            let origin = try XCTUnwrap(OriginIdentity.from(string: raw))
+            fixture.recorder.reset()
+            fixture.setNextDecision(.approved)
+            await fixture.dispatch(method: "swarm_requestAccess", origin: origin)
+            XCTAssertEqual(fixture.recorder.errors.count, 0, raw)
+            let result = try XCTUnwrap(fixture.recorder.results.first?.value as? [String: Any], raw)
+            XCTAssertEqual(result["origin"] as? String, origin.key, raw)
+            XCTAssertTrue(fixture.permissionStore.isConnected(origin.key), raw)
+        }
     }
 
     func testRequestAccessConcurrentPendingReturnsResourceUnavailable() async throws {
@@ -519,7 +536,7 @@ final class SwarmBridgeTests: XCTestCase {
         await fixture.dispatch(
             method: "swarm_getUploadStatus",
             params: ["tagUid": 42],
-            origin: httpOrigin
+            origin: opaqueOrigin
         )
         try assertSingleError(code: 4100)
     }
