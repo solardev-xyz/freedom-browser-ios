@@ -11,6 +11,13 @@ final class RecordingBridgeReplies: SwarmBridgeReplies {
     func reply(id: Int, result: Any) { results.append((id, result)) }
     func reply(id: Int, errorObject: [String: Any]) { errors.append((id, errorObject)) }
     func emit(event: String, data: Any) { events.append((event, data)) }
+
+    /// Clears what was recorded, for a test that dispatches several cases.
+    func reset() {
+        results.removeAll()
+        errors.removeAll()
+        events.removeAll()
+    }
 }
 
 @MainActor
@@ -37,7 +44,7 @@ final class SwarmBridgeStubs {
     var routerNodeReason: String?
 
     var createFeedManifest: SwarmFeedService.CreateManifest?
-    var readFeedFromService: SwarmFeedService.ReadFeed?
+    var nextWriteIndex: SwarmFeedService.NextWriteIndex?
     var uploadSOC: SwarmFeedService.UploadSOC?
     var uploadBytes: SwarmFeedService.UploadBytes?
     var getChunk: SwarmFeedService.GetChunk?
@@ -211,14 +218,12 @@ final class SwarmBridgeTestFixture {
                     }
                     return try await stub(o, t, b)
                 },
-                readFeed: { [stubs] o, t, i in
-                    guard let stub = stubs.readFeedFromService else {
-                        XCTFail("readFeed unexpectedly called")
-                        return BeeAPIClient.FeedReadResult(
-                            payload: Data(), index: 0, nextIndex: nil
-                        )
+                nextWriteIndex: { [stubs] o, t in
+                    guard let stub = stubs.nextWriteIndex else {
+                        XCTFail("nextWriteIndex unexpectedly called")
+                        return 0
                     }
-                    return try await stub(o, t, i)
+                    return try await stub(o, t)
                 },
                 uploadSOC: { [stubs] o, id, s, body, b in
                     guard let stub = stubs.uploadSOC else {

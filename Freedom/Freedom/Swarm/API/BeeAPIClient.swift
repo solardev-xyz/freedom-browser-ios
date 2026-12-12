@@ -80,6 +80,23 @@ struct BeeAPIClient {
         return FeedReadResult(payload: data, index: parsedIndex, nextIndex: nextIndex)
     }
 
+    /// `GET /feeds/{owner}/{topic}` for its index headers only: the
+    /// latest index and the next one. `Swarm-Only-Root-Chunk` keeps the
+    /// node from joining content the caller never reads; the body (for a
+    /// reference entry, the content it points to, not the entry) is
+    /// dropped. Feed entries are read by address (`SwarmFeedReader`).
+    func getFeedHead(owner: String, topic: String) async throws -> (index: UInt64, nextIndex: UInt64?) {
+        let (_, headers) = try await sendData(
+            path: "/feeds/\(owner)/\(topic)", method: "GET",
+            headers: ["Swarm-Only-Root-Chunk": "true"], timeout: 60
+        )
+        guard let indexHex = headers["swarm-feed-index"],
+              let index = UInt64(indexHex, radix: 16) else {
+            throw Error.malformedResponse
+        }
+        return (index, headers["swarm-feed-index-next"].flatMap { UInt64($0, radix: 16) })
+    }
+
     struct FeedReadResult: Equatable {
         let payload: Data
         let index: UInt64
@@ -131,9 +148,18 @@ struct BeeAPIClient {
         }
 
         /// SWIP §"swarm_getUploadStatus" `done` — `true` once every
-        /// chunk has been dispatched. The `split > 0` guard catches
-        /// the brief post-creation window where both fields are zero.
+        /// chunk is acknowledged by the network or was already there
+        /// (`synced + seen >= split`); a sent chunk isn't acknowledged
+        /// yet, so `progress` can reach 100 first. The `split > 0` guard
+        /// catches the brief post-creation window where all are zero.
         var isDone: Bool {
+            split > 0 && synced + seen >= split
+        }
+
+        /// Every chunk has been dispatched (`sent >= split`): what the
+        /// publish sheet follows, like desktop's `pollProgress`. Weaker
+        /// than `isDone`; syncing can lag far behind on a light node.
+        var allSent: Bool {
             split > 0 && sent >= split
         }
     }

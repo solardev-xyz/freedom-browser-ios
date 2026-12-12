@@ -146,7 +146,7 @@ final class SwarmBridgeTests: XCTestCase {
             params: ["data": "hi", "contentType": "text/plain"],
             origin: connectedOrigin
         )
-        try assertSingleError(code: 4100, reason: Reason.notConnected)
+        try assertSingleError(code: 4100, reason: Reason.notConnectedGrant)
     }
 
     func testPublishDataMissingDataReturnsInvalidParams() async throws {
@@ -215,6 +215,112 @@ final class SwarmBridgeTests: XCTestCase {
             origin: connectedOrigin
         )
         try assertSingleError(code: 4001)
+    }
+
+    /// SWIP §"Encoding Conventions": `data` may be a Uint8Array or
+    /// ArrayBuffer. The preload sends it base64 with a marker; the bytes
+    /// reach the node unchanged (not as the base64 text).
+    func testPublishDataAcceptsBinaryData() async throws {
+        connect()
+        armUsableStamps()
+        fixture.setNextDecision(.approved)
+        var capturedBody: Data?
+        fixture.stubs.publishUpload = { _, body, _, _, _ in
+            capturedBody = body
+            let reply = try JSONSerialization.data(withJSONObject: ["reference": self.testManifestRef])
+            return (reply, [:])
+        }
+        let bytes = Data([0x00, 0xff, 0x10, 0x80])
+        await fixture.dispatch(
+            method: "swarm_publishData",
+            params: [
+                "data": bytes.base64EncodedString(), "contentType": "application/octet-stream",
+                SwarmBridge.binaryDataMarker: "base64",
+            ],
+            origin: connectedOrigin
+        )
+        XCTAssertEqual(fixture.recorder.errors.count, 0)
+        XCTAssertEqual(capturedBody, bytes)
+    }
+
+    func testPublishDataTextIsSentAsUTF8() async throws {
+        connect()
+        armUsableStamps()
+        fixture.setNextDecision(.approved)
+        var capturedBody: Data?
+        fixture.stubs.publishUpload = { _, body, _, _, _ in
+            capturedBody = body
+            let reply = try JSONSerialization.data(withJSONObject: ["reference": self.testManifestRef])
+            return (reply, [:])
+        }
+        await fixture.dispatch(
+            method: "swarm_publishData",
+            params: ["data": "AQID", "contentType": "text/plain"],
+            origin: connectedOrigin
+        )
+        XCTAssertEqual(capturedBody, Data("AQID".utf8), "a string is text, not base64")
+    }
+
+    func testPublishDataMissingContentTypeSaysSo() async throws {
+        connect()
+        await fixture.dispatch(method: "swarm_publishData", params: ["data": "hi"], origin: connectedOrigin)
+        try assertSingleError(code: -32602, reason: "missing_content_type")
+    }
+
+    /// SWIP: every -32602 carries a reason, `invalid_params` by default.
+    func testAShapeErrorCarriesInvalidParams() async throws {
+        connect()
+        await fixture.dispatch(method: "swarm_publishData", params: ["contentType": "text/plain"], origin: connectedOrigin)
+        try assertSingleError(code: -32602, reason: "invalid_params")
+    }
+
+    func testPayloadTooLargeCarriesLimitAndActual() async throws {
+        connect()
+        let limit = SwarmCapabilities.Limits.defaults.maxDataBytes
+        await fixture.dispatch(
+            method: "swarm_publishData",
+            params: ["data": String(repeating: "x", count: limit + 1), "contentType": "text/plain"],
+            origin: connectedOrigin
+        )
+        try assertSingleError(code: -32602, reason: Reason.payloadTooLarge)
+        let data = try XCTUnwrap(fixture.recorder.errors.first?.dict["data"] as? [String: Any])
+        XCTAssertEqual(data["limit"] as? Int, limit)
+        XCTAssertEqual(data["actual"] as? Int, limit + 1)
+    }
+
+    func testPublishFilesReasonsFollowTheSpec() async throws {
+        connect()
+        let file: (String) -> [String: Any] = { ["path": $0, "bytes": Data("x".utf8).base64EncodedString()] }
+        let cases: [([String: Any], String, [String: AnyHashable])] = [
+            (["files": []], "empty_files", [:]),
+            (["files": [file("a.txt"), file("a.txt")]], "duplicate_path", ["path": "a.txt"]),
+            (["files": [file("../x")]], "invalid_path", [:]),
+            (["files": [file("a.txt")], "indexDocument": "b.html"], "invalid_index_document", [:]),
+            (["files": (0...SwarmCapabilities.Limits.defaults.maxFileCount).map { file("f\($0)") }], "too_many_files",
+             ["limit": SwarmCapabilities.Limits.defaults.maxFileCount,
+              "actual": SwarmCapabilities.Limits.defaults.maxFileCount + 1]),
+        ]
+        for (index, (params, reason, extra)) in cases.enumerated() {
+            fixture.recorder.reset()
+            await fixture.dispatch(method: "swarm_publishFiles", params: params, origin: connectedOrigin, id: index + 1)
+            try assertSingleError(code: -32602, reason: reason)
+            let data = try XCTUnwrap(fixture.recorder.errors.first?.dict["data"] as? [String: Any])
+            for (key, value) in extra {
+                XCTAssertEqual(data[key] as? AnyHashable, value, "\(reason).\(key)")
+            }
+        }
+    }
+
+    func testUploadStatusForAnUnconnectedOriginIsNotConnected() async throws {
+        fixture.tagOwnership.record(tag: 7, origin: connectedOrigin.key)
+        await fixture.dispatch(method: "swarm_getUploadStatus", params: ["tagUid": 7], origin: connectedOrigin)
+        try assertSingleError(code: 4100, reason: Reason.notConnectedGrant)
+    }
+
+    func testUploadStatusForAnotherOriginsTagIsAMismatch() async throws {
+        connect()
+        await fixture.dispatch(method: "swarm_getUploadStatus", params: ["tagUid": 7], origin: connectedOrigin)
+        try assertSingleError(code: 4100, reason: "tag_ownership_mismatch")
     }
 
     func testPublishDataApprovedUploadsAndReplies() async throws {
@@ -418,6 +524,7 @@ final class SwarmBridgeTests: XCTestCase {
     }
 
     func testGetUploadStatusInvalidTagUidNonIntReturnsInvalidParams() async throws {
+        connect()
         await fixture.dispatch(
             method: "swarm_getUploadStatus",
             params: ["tagUid": "not-an-int"],
@@ -427,6 +534,7 @@ final class SwarmBridgeTests: XCTestCase {
     }
 
     func testGetUploadStatusNegativeTagUidReturnsInvalidParams() async throws {
+        connect()
         await fixture.dispatch(
             method: "swarm_getUploadStatus",
             params: ["tagUid": -5],
@@ -436,6 +544,7 @@ final class SwarmBridgeTests: XCTestCase {
     }
 
     func testGetUploadStatusUnownedTagReturns4100() async throws {
+        connect()
         await fixture.dispatch(
             method: "swarm_getUploadStatus",
             params: ["tagUid": 42],
@@ -445,6 +554,7 @@ final class SwarmBridgeTests: XCTestCase {
     }
 
     func testGetUploadStatusBee404ForgetsTagAndReturns4100() async throws {
+        connect()
         fixture.tagOwnership.record(tag: 42, origin: connectedOrigin.key)
         fixture.stubs.getTag = { _ in throw BeeAPIClient.Error.notFound }
         await fixture.dispatch(
@@ -459,6 +569,7 @@ final class SwarmBridgeTests: XCTestCase {
     }
 
     func testGetUploadStatusBeeUnreachableReturns4900() async throws {
+        connect()
         fixture.tagOwnership.record(tag: 42, origin: connectedOrigin.key)
         fixture.stubs.getTag = { _ in throw BeeAPIClient.Error.notRunning }
         await fixture.dispatch(
@@ -470,6 +581,7 @@ final class SwarmBridgeTests: XCTestCase {
     }
 
     func testGetUploadStatusHappyPathReturnsAllFields() async throws {
+        connect()
         fixture.tagOwnership.record(tag: 42, origin: connectedOrigin.key)
         fixture.stubs.getTag = { _ in
             BeeAPIClient.TagResponse(
@@ -494,7 +606,23 @@ final class SwarmBridgeTests: XCTestCase {
         XCTAssertEqual(fixture.tagOwnership.owner(of: 42), connectedOrigin.key)
     }
 
+    /// SWIP: `progress` counts chunks sent, `done` waits until every chunk
+    /// is synced or was already there, so progress can reach 100 first.
+    func testGetUploadStatusAllSentIsNotYetDone() async throws {
+        connect()
+        fixture.tagOwnership.record(tag: 42, origin: connectedOrigin.key)
+        fixture.stubs.getTag = { _ in
+            BeeAPIClient.TagResponse(uid: 42, split: 10, seen: 2, stored: 10, sent: 10, synced: 5)
+        }
+        await fixture.dispatch(method: "swarm_getUploadStatus", params: ["tagUid": 42], origin: connectedOrigin)
+        let result = try XCTUnwrap(fixture.recorder.results.first?.value as? [String: Any])
+        XCTAssertEqual(result["progress"] as? Int, 100)
+        XCTAssertEqual(result["done"] as? Bool, false)
+        XCTAssertEqual(fixture.tagOwnership.owner(of: 42), connectedOrigin.key, "not done: still tracked")
+    }
+
     func testGetUploadStatusDoneTagDropsOwnership() async throws {
+        connect()
         fixture.tagOwnership.record(tag: 42, origin: connectedOrigin.key)
         fixture.stubs.getTag = { _ in
             BeeAPIClient.TagResponse(
@@ -519,7 +647,7 @@ final class SwarmBridgeTests: XCTestCase {
             params: ["name": "posts"],
             origin: connectedOrigin
         )
-        try assertSingleError(code: 4100, reason: Reason.notConnected)
+        try assertSingleError(code: 4100, reason: Reason.notConnectedGrant)
     }
 
     func testCreateFeedEmptyNameReturnsInvalidFeedName() async throws {
@@ -656,7 +784,7 @@ final class SwarmBridgeTests: XCTestCase {
             params: ["feedId": "posts", "reference": testContentRef],
             origin: connectedOrigin
         )
-        try assertSingleError(code: 4100, reason: Reason.notConnected)
+        try assertSingleError(code: 4100, reason: Reason.notConnectedGrant)
     }
 
     func testUpdateFeedInvalidFeedIdReturnsInvalidFeedName() async throws {
@@ -693,8 +821,8 @@ final class SwarmBridgeTests: XCTestCase {
         grantConnectedFeedIdentity(name: "posts")
         fixture.permissionStore.setAutoApproveFeeds(origin: connectedOrigin.key, enabled: true)
         armUsableStamps()
-        fixture.stubs.readFeedFromService = { _, _, _ in
-            throw BeeAPIClient.Error.notFound  // empty feed → next index = 0
+        fixture.stubs.nextWriteIndex = { _, _ in
+            0  // empty feed → next index = 0
         }
         var capturedOwner: String?
         fixture.stubs.uploadSOC = { o, _, _, _, _ in
@@ -733,7 +861,7 @@ final class SwarmBridgeTests: XCTestCase {
         grantConnectedFeedIdentity(name: "posts")
         fixture.permissionStore.setAutoApproveFeeds(origin: connectedOrigin.key, enabled: true)
         armUsableStamps()
-        fixture.stubs.readFeedFromService = { _, _, _ in
+        fixture.stubs.nextWriteIndex = { _, _ in
             throw BeeAPIClient.Error.notRunning
         }
         await fixture.dispatch(
@@ -752,7 +880,7 @@ final class SwarmBridgeTests: XCTestCase {
             params: ["name": "posts", "data": b64("hi")],
             origin: connectedOrigin
         )
-        try assertSingleError(code: 4100, reason: Reason.notConnected)
+        try assertSingleError(code: 4100, reason: Reason.notConnectedGrant)
     }
 
     func testWriteFeedEntryInvalidNameReturnsInvalidFeedName() async throws {
@@ -828,8 +956,8 @@ final class SwarmBridgeTests: XCTestCase {
         grantConnectedFeedIdentity(name: "log")
         fixture.permissionStore.setAutoApproveFeeds(origin: connectedOrigin.key, enabled: true)
         armUsableStamps()
-        fixture.stubs.readFeedFromService = { _, _, _ in
-            BeeAPIClient.FeedReadResult(payload: Data(), index: 3, nextIndex: 4)
+        fixture.stubs.nextWriteIndex = { _, _ in
+            4
         }
         fixture.stubs.uploadSOC = { _, _, _, _, _ in
             (reference: self.testManifestRef, tagUid: 99)
@@ -936,7 +1064,7 @@ final class SwarmBridgeTests: XCTestCase {
             params: ["data": b64("hello")],
             origin: connectedOrigin
         )
-        try assertSingleError(code: 4100, reason: Reason.notConnected)
+        try assertSingleError(code: 4100, reason: Reason.notConnectedGrant)
     }
 
     func testPublishChunkRejectsOversizedPayload() async throws {
@@ -1054,7 +1182,7 @@ final class SwarmBridgeTests: XCTestCase {
             params: ["identifier": testIdentifier, "data": b64("hello")],
             origin: connectedOrigin
         )
-        try assertSingleError(code: 4100, reason: Reason.notConnected)
+        try assertSingleError(code: 4100, reason: Reason.notConnectedGrant)
     }
 
     func testWriteSOCRejectsBadIdentifier() async throws {
@@ -1116,7 +1244,7 @@ final class SwarmBridgeTests: XCTestCase {
 
     func testGetSigningIdentityRequiresConnection() async throws {
         await fixture.dispatch(method: "swarm_getSigningIdentity", origin: connectedOrigin)
-        try assertSingleError(code: 4100, reason: Reason.notConnected)
+        try assertSingleError(code: 4100, reason: Reason.notConnectedGrant)
     }
 
     func testGetSigningIdentityFirstGrantApprovedReturnsOwner() async throws {

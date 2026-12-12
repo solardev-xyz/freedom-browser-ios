@@ -153,7 +153,8 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
             return replyError(
                 id: id,
                 code: SwarmRouter.ErrorPayload.Code.unauthorized,
-                message: "No origin identity — cannot route request."
+                message: "No origin identity — cannot route request.",
+                reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin
             )
         }
 
@@ -256,12 +257,15 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         case .legacy, .ready:
             return nil
         case .unresolved:
+            // SWIP §"4900 reasons": a 4900 without `data.reason` means a
+            // manifest the origin depends on could not be read.
             return .init(code: Code.nodeUnavailable,
                          message: "Could not refresh this app’s permission manifest.",
-                         dataReason: SwarmRouter.ErrorPayload.Reason.nodeStopped)
+                         dataReason: nil)
         case .consent(let token, let model):
             guard origin.isEligibleForWallet else {
-                return .init(code: Code.unauthorized, message: "Origin not permitted.", dataReason: nil)
+                return .init(code: Code.unauthorized, message: "Origin not permitted.",
+                             dataReason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
             }
             guard host?.pendingSwarmApproval == nil else {
                 return .init(code: Code.resourceUnavailable,
@@ -295,7 +299,8 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         let Code = SwarmRouter.ErrorPayload.Code.self
         guard origin.isEligibleForWallet else {
             replyError(id: id, code: Code.unauthorized,
-                       message: "Origin not permitted.")
+                       message: "Origin not permitted.",
+                       reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
             return false
         }
         guard host?.pendingSwarmApproval == nil else {
@@ -328,7 +333,7 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
                 id: id,
                 code: SwarmRouter.ErrorPayload.Code.unauthorized,
                 message: "Connect first — \(origin.displayString) isn't authorized.",
-                reason: SwarmRouter.ErrorPayload.Reason.notConnected
+                reason: SwarmRouter.ErrorPayload.Reason.notConnectedGrant
             )
             return false
         }
@@ -435,9 +440,9 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         let parsed: ParsedPublishData
         do {
             parsed = try Self.parsePublishDataParams(params)
-        } catch let SwarmRouter.RouterError.invalidParams(reason, message) {
+        } catch let SwarmRouter.RouterError.invalidParams(reason, message, details) {
             return replyError(id: id, code: Code.invalidParams,
-                              message: message, reason: reason)
+                              message: message, reason: reason, details: details)
         } catch {
             return replyError(id: id, code: Code.internalError,
                               message: "\(error)")
@@ -513,36 +518,61 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
     /// surface), `contentType` (required), `name` (optional). We
     /// enforce `maxDataBytes` from the same `Limits.defaults` the
     /// `swarm_getCapabilities` reply advertises.
+    /// Set by the preload next to a `swarm_publishData` `data` it
+    /// base64-encoded from a Uint8Array or ArrayBuffer.
+    static let binaryDataMarker = "__freedomDataEncoding"
+
     private static func parsePublishDataParams(
         _ params: [String: Any]
     ) throws -> ParsedPublishData {
         guard let str = params["data"] as? String else {
             throw SwarmRouter.RouterError.invalidParams(
                 reason: nil,
-                message: "data must be a string."
+                message: "data must be a string, Uint8Array or ArrayBuffer."
             )
         }
 
         guard let contentType = params["contentType"] as? String,
               !contentType.isEmpty else {
             throw SwarmRouter.RouterError.invalidParams(
-                reason: nil,
+                reason: SwarmRouter.ErrorPayload.Reason.missingContentType,
                 message: "contentType is required."
             )
         }
 
-        // Fail-fast on size before allocating `Data` — `String.utf8.count`
-        // is a lazy view, no 10 MB transient buffer for an oversized
-        // payload that's about to be rejected anyway.
+        // SWIP §"Encoding Conventions": binary `data` (a Uint8Array or
+        // ArrayBuffer) crosses the bridge base64-encoded, marked by the
+        // preload; a string is the page's text, sent as UTF-8.
         let maxBytes = SwarmCapabilities.Limits.defaults.maxDataBytes
-        let utf8Count = str.utf8.count
-        if utf8Count > maxBytes {
+        let payload: Data
+        if (params[Self.binaryDataMarker] as? String) == "base64" {
+            guard let bytes = Data(base64Encoded: str) else {
+                throw SwarmRouter.RouterError.invalidParams(
+                    reason: nil, message: "data could not be decoded."
+                )
+            }
+            payload = bytes
+        } else {
+            // Fail-fast on size before allocating `Data` — `String.utf8.count`
+            // is a lazy view, no 10 MB transient buffer for an oversized
+            // payload that's about to be rejected anyway.
+            let utf8Count = str.utf8.count
+            if utf8Count > maxBytes {
+                throw SwarmRouter.RouterError.invalidParams(
+                    reason: SwarmRouter.ErrorPayload.Reason.payloadTooLarge,
+                    message: "Payload exceeds \(maxBytes) bytes.",
+                    details: .limit(maxBytes, actual: utf8Count)
+                )
+            }
+            payload = Data(str.utf8)
+        }
+        if payload.count > maxBytes {
             throw SwarmRouter.RouterError.invalidParams(
                 reason: SwarmRouter.ErrorPayload.Reason.payloadTooLarge,
-                message: "Payload exceeds \(maxBytes) bytes."
+                message: "Payload exceeds \(maxBytes) bytes.",
+                details: .limit(maxBytes, actual: payload.count)
             )
         }
-        let payload = Data(str.utf8)
 
         let nameRaw = params["name"] as? String
         let name = (nameRaw?.isEmpty ?? true) ? nil : nameRaw
@@ -574,9 +604,9 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         let parsed: ParsedPublishFiles
         do {
             parsed = try Self.parsePublishFilesParams(params)
-        } catch let SwarmRouter.RouterError.invalidParams(reason, message) {
+        } catch let SwarmRouter.RouterError.invalidParams(reason, message, details) {
             return replyError(id: id, code: Code.invalidParams,
-                              message: message, reason: reason)
+                              message: message, reason: reason, details: details)
         } catch {
             return replyError(id: id, code: Code.internalError,
                               message: "\(error)")
@@ -678,18 +708,24 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
     private static func parsePublishFilesParams(
         _ params: [String: Any]
     ) throws -> ParsedPublishFiles {
-        guard let filesRaw = params["files"] as? [[String: Any]],
-              !filesRaw.isEmpty else {
+        guard let filesRaw = params["files"] as? [[String: Any]] else {
             throw SwarmRouter.RouterError.invalidParams(
                 reason: nil,
-                message: "files must be a non-empty array."
+                message: "files must be an array of file objects."
+            )
+        }
+        guard !filesRaw.isEmpty else {
+            throw SwarmRouter.RouterError.invalidParams(
+                reason: SwarmRouter.ErrorPayload.Reason.emptyFiles,
+                message: "files must not be empty."
             )
         }
         let limits = SwarmCapabilities.Limits.defaults
         if filesRaw.count > limits.maxFileCount {
             throw SwarmRouter.RouterError.invalidParams(
-                reason: SwarmRouter.ErrorPayload.Reason.payloadTooLarge,
-                message: "file count exceeds \(limits.maxFileCount)."
+                reason: SwarmRouter.ErrorPayload.Reason.tooManyFiles,
+                message: "file count exceeds \(limits.maxFileCount).",
+                details: .limit(limits.maxFileCount, actual: filesRaw.count)
             )
         }
         var seenPaths = Set<String>()
@@ -698,15 +734,16 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         for (i, fileRaw) in filesRaw.enumerated() {
             guard let path = fileRaw["path"] as? String else {
                 throw SwarmRouter.RouterError.invalidParams(
-                    reason: nil,
+                    reason: SwarmRouter.ErrorPayload.Reason.invalidPath,
                     message: "files[\(i)].path must be a string."
                 )
             }
             try validateVirtualPath(path, index: i)
             guard seenPaths.insert(path).inserted else {
                 throw SwarmRouter.RouterError.invalidParams(
-                    reason: nil,
-                    message: "Duplicate path: \(path)"
+                    reason: SwarmRouter.ErrorPayload.Reason.duplicatePath,
+                    message: "Duplicate path: \(path)",
+                    details: .path(path)
                 )
             }
             guard let base64 = fileRaw["bytes"] as? String,
@@ -722,7 +759,8 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         if totalBytes > limits.maxFilesBytes {
             throw SwarmRouter.RouterError.invalidParams(
                 reason: SwarmRouter.ErrorPayload.Reason.payloadTooLarge,
-                message: "Total size exceeds \(limits.maxFilesBytes) bytes."
+                message: "Total size exceeds \(limits.maxFilesBytes) bytes.",
+                details: .limit(limits.maxFilesBytes, actual: totalBytes)
             )
         }
         let indexDocument = (params["indexDocument"] as? String).flatMap {
@@ -730,7 +768,7 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         }
         if let indexDocument, !seenPaths.contains(indexDocument) {
             throw SwarmRouter.RouterError.invalidParams(
-                reason: nil,
+                reason: SwarmRouter.ErrorPayload.Reason.invalidIndexDocument,
                 message: "indexDocument must match an existing file path."
             )
         }
@@ -747,7 +785,7 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
     private static func validateVirtualPath(_ path: String, index: Int) throws {
         if path.isEmpty {
             throw SwarmRouter.RouterError.invalidParams(
-                reason: nil, message: "files[\(index)].path is empty."
+                reason: SwarmRouter.ErrorPayload.Reason.invalidPath, message: "files[\(index)].path is empty."
             )
         }
         // The cap is a *byte* limit on the USTAR header field; multi-
@@ -757,38 +795,38 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         let maxPathBytes = SwarmCapabilities.Limits.defaults.maxPathBytes
         if path.utf8.count > maxPathBytes {
             throw SwarmRouter.RouterError.invalidParams(
-                reason: nil,
+                reason: SwarmRouter.ErrorPayload.Reason.invalidPath,
                 message: "files[\(index)].path exceeds \(maxPathBytes)-byte limit."
             )
         }
         if path.contains("\\") {
             throw SwarmRouter.RouterError.invalidParams(
-                reason: nil,
+                reason: SwarmRouter.ErrorPayload.Reason.invalidPath,
                 message: "files[\(index)].path: backslashes not allowed."
             )
         }
         if path.hasPrefix("/") {
             throw SwarmRouter.RouterError.invalidParams(
-                reason: nil,
+                reason: SwarmRouter.ErrorPayload.Reason.invalidPath,
                 message: "files[\(index)].path: leading slash not allowed."
             )
         }
         for scalar in path.unicodeScalars where scalar.value < 32 {
             throw SwarmRouter.RouterError.invalidParams(
-                reason: nil,
+                reason: SwarmRouter.ErrorPayload.Reason.invalidPath,
                 message: "files[\(index)].path: control chars not allowed."
             )
         }
         for segment in path.split(separator: "/", omittingEmptySubsequences: false) {
             if segment.isEmpty {
                 throw SwarmRouter.RouterError.invalidParams(
-                    reason: nil,
+                    reason: SwarmRouter.ErrorPayload.Reason.invalidPath,
                     message: "files[\(index)].path: empty segment."
                 )
             }
             if segment == "." || segment == ".." {
                 throw SwarmRouter.RouterError.invalidParams(
-                    reason: nil,
+                    reason: SwarmRouter.ErrorPayload.Reason.invalidPath,
                     message: "files[\(index)].path: '.' / '..' not allowed."
                 )
             }
@@ -810,8 +848,12 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
 
         guard origin.isEligibleForWallet else {
             return replyError(id: id, code: Code.unauthorized,
-                              message: "Origin not permitted.")
+                              message: "Origin not permitted.",
+                              reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
         }
+        // SWIP: `4100` with `not_connected` for an origin that isn't
+        // connected (a tag outlives a revoke; its status shouldn't).
+        guard requireConnectedOrigin(id: id, origin: origin) else { return }
 
         guard let tagUid = BeeAPIClient.intFromAnyJSON(params["tagUid"]),
               tagUid > 0 else {
@@ -821,7 +863,8 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
 
         guard services.tagOwnership.owner(of: tagUid) == origin.key else {
             return replyError(id: id, code: Code.unauthorized,
-                              message: Self.tagNotOwnedMessage)
+                              message: Self.tagNotOwnedMessage,
+                              reason: SwarmRouter.ErrorPayload.Reason.tagOwnershipMismatch)
         }
 
         let tag: BeeAPIClient.TagResponse
@@ -833,7 +876,8 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
             // alone (saves the round-trip).
             services.tagOwnership.forget(tag: tagUid)
             return replyError(id: id, code: Code.unauthorized,
-                              message: Self.tagNotOwnedMessage)
+                              message: Self.tagNotOwnedMessage,
+                              reason: SwarmRouter.ErrorPayload.Reason.tagOwnershipMismatch)
         } catch BeeAPIClient.Error.notRunning {
             return replyError(
                 id: id, code: Code.nodeUnavailable,
@@ -1026,7 +1070,8 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         guard let reference = params["reference"] as? String,
               SwarmRef.isHex(reference, length: 64) else {
             return replyError(id: id, code: Code.invalidParams,
-                              message: "reference must be a 64-character hex string.")
+                              message: "reference must be a 64-character hex string.",
+                              reason: Reason.invalidReference)
         }
 
         // Feed must exist locally — bee accepts any (owner, topic) but
@@ -1149,9 +1194,9 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         let payload: Data
         do {
             payload = try Self.parseWriteFeedEntryData(params)
-        } catch let SwarmRouter.RouterError.invalidParams(reason, message) {
+        } catch let SwarmRouter.RouterError.invalidParams(reason, message, details) {
             return replyError(id: id, code: Code.invalidParams,
-                              message: message, reason: reason)
+                              message: message, reason: reason, details: details)
         } catch {
             return replyError(id: id, code: Code.internalError,
                               message: "\(error)")
@@ -1280,7 +1325,8 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         if bytes.count > maxBytes {
             throw SwarmRouter.RouterError.invalidParams(
                 reason: SwarmRouter.ErrorPayload.Reason.payloadTooLarge,
-                message: "Payload exceeds \(maxBytes) bytes."
+                message: "Payload exceeds \(maxBytes) bytes.",
+                details: .limit(maxBytes, actual: bytes.count)
             )
         }
         return bytes
@@ -1301,7 +1347,8 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         if bytes.count > SwarmSOC.maxChunkPayloadSize {
             throw SwarmRouter.RouterError.invalidParams(
                 reason: SwarmRouter.ErrorPayload.Reason.payloadTooLarge,
-                message: "Payload exceeds \(SwarmSOC.maxChunkPayloadSize) bytes."
+                message: "Payload exceeds \(SwarmSOC.maxChunkPayloadSize) bytes.",
+                details: .limit(SwarmSOC.maxChunkPayloadSize, actual: bytes.count)
             )
         }
         return bytes
@@ -1356,9 +1403,9 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
             try SwarmRouter.requireEmptyOptions(params)
             payload = try Self.parseChunkData(params)
             span = try Self.parseSpanParam(params["span"])
-        } catch let SwarmRouter.RouterError.invalidParams(reason, message) {
+        } catch let SwarmRouter.RouterError.invalidParams(reason, message, details) {
             return replyError(id: id, code: Code.invalidParams,
-                              message: message, reason: reason)
+                              message: message, reason: reason, details: details)
         } catch {
             return replyError(id: id, code: Code.internalError,
                               message: "\(error)")
@@ -1451,9 +1498,9 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
             identifierBytes = bytes
             payload = try Self.parseChunkData(params)
             span = try Self.parseSpanParam(params["span"])
-        } catch let SwarmRouter.RouterError.invalidParams(reason, message) {
+        } catch let SwarmRouter.RouterError.invalidParams(reason, message, details) {
             return replyError(id: id, code: Code.invalidParams,
-                              message: message, reason: reason)
+                              message: message, reason: reason, details: details)
         } catch {
             return replyError(id: id, code: Code.internalError,
                               message: "\(error)")
@@ -1548,7 +1595,8 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
 
         guard origin.isEligibleForWallet else {
             return replyError(id: id, code: Code.unauthorized,
-                              message: "Origin not permitted.")
+                              message: "Origin not permitted.",
+                              reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
         }
         guard requireConnectedOrigin(id: id, origin: origin) else { return }
 
@@ -1699,7 +1747,8 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         if bytes.count > maxBytes {
             throw SwarmRouter.RouterError.invalidParams(
                 reason: SwarmRouter.ErrorPayload.Reason.payloadTooLarge,
-                message: "Payload exceeds \(maxBytes) bytes."
+                message: "Payload exceeds \(maxBytes) bytes.",
+                details: .limit(maxBytes, actual: bytes.count)
             )
         }
         return bytes
@@ -1714,7 +1763,8 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
 
         guard origin.isEligibleForWallet else {
             return replyError(id: id, code: Code.unauthorized,
-                              message: "Origin not permitted.")
+                              message: "Origin not permitted.",
+                              reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
         }
         guard requireConnectedOrigin(id: id, origin: origin),
               await requireMessagingGrant(id: id, origin: origin, operation: .identity)
@@ -1752,15 +1802,16 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
 
         guard origin.isEligibleForWallet else {
             return replyError(id: id, code: Code.unauthorized,
-                              message: "Origin not permitted.")
+                              message: "Origin not permitted.",
+                              reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
         }
         guard requireConnectedOrigin(id: id, origin: origin) else { return }
 
         do {
             try SwarmRouter.requireEmptyOptions(params)
-        } catch let SwarmRouter.RouterError.invalidParams(reason, message) {
+        } catch let SwarmRouter.RouterError.invalidParams(reason, message, details) {
             return replyError(id: id, code: Code.invalidParams,
-                              message: message, reason: reason)
+                              message: message, reason: reason, details: details)
         } catch {
             return replyError(id: id, code: Code.internalError, message: "\(error)")
         }
@@ -1883,7 +1934,8 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
 
         guard origin.isEligibleForWallet else {
             return replyError(id: id, code: Code.unauthorized,
-                              message: "Origin not permitted.")
+                              message: "Origin not permitted.",
+                              reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
         }
         guard requireConnectedOrigin(id: id, origin: origin) else { return }
 
@@ -1917,15 +1969,16 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
 
         guard origin.isEligibleForWallet else {
             return replyError(id: id, code: Code.unauthorized,
-                              message: "Origin not permitted.")
+                              message: "Origin not permitted.",
+                              reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
         }
         guard requireConnectedOrigin(id: id, origin: origin) else { return }
 
         do {
             try SwarmRouter.requireEmptyOptions(params)
-        } catch let SwarmRouter.RouterError.invalidParams(reason, message) {
+        } catch let SwarmRouter.RouterError.invalidParams(reason, message, details) {
             return replyError(id: id, code: Code.invalidParams,
-                              message: message, reason: reason)
+                              message: message, reason: reason, details: details)
         } catch {
             return replyError(id: id, code: Code.internalError, message: "\(error)")
         }
@@ -1962,9 +2015,9 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
         let payload: Data
         do {
             payload = try Self.parseMessagingPayload(params, emptyReason: nil)
-        } catch let SwarmRouter.RouterError.invalidParams(reason, message) {
+        } catch let SwarmRouter.RouterError.invalidParams(reason, message, details) {
             return replyError(id: id, code: Code.invalidParams,
-                              message: message, reason: reason)
+                              message: message, reason: reason, details: details)
         } catch {
             return replyError(id: id, code: Code.internalError, message: "\(error)")
         }
@@ -2012,15 +2065,16 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
 
         guard origin.isEligibleForWallet else {
             return replyError(id: id, code: Code.unauthorized,
-                              message: "Origin not permitted.")
+                              message: "Origin not permitted.",
+                              reason: SwarmRouter.ErrorPayload.Reason.unsupportedOrigin)
         }
         guard requireConnectedOrigin(id: id, origin: origin) else { return }
 
         do {
             try SwarmRouter.requireEmptyOptions(params)
-        } catch let SwarmRouter.RouterError.invalidParams(reason, message) {
+        } catch let SwarmRouter.RouterError.invalidParams(reason, message, details) {
             return replyError(id: id, code: Code.invalidParams,
-                              message: message, reason: reason)
+                              message: message, reason: reason, details: details)
         } catch {
             return replyError(id: id, code: Code.internalError, message: "\(error)")
         }
@@ -2045,9 +2099,9 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
             payload = try Self.parseMessagingPayload(
                 params, emptyReason: SwarmRouter.ErrorPayload.Reason.invalidPayload
             )
-        } catch let SwarmRouter.RouterError.invalidParams(reason, message) {
+        } catch let SwarmRouter.RouterError.invalidParams(reason, message, details) {
             return replyError(id: id, code: Code.invalidParams,
-                              message: message, reason: reason)
+                              message: message, reason: reason, details: details)
         } catch {
             return replyError(id: id, code: Code.internalError, message: "\(error)")
         }
@@ -2120,20 +2174,17 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
     }
 
     private func reply(id: Int, error: SwarmRouter.ErrorPayload) {
-        var dict: [String: Any] = ["code": error.code, "message": error.message]
-        if let reason = error.dataReason {
-            dict["data"] = ["reason": reason]
-        }
-        replies.reply(id: id, errorObject: dict)
+        replies.reply(id: id, errorObject: error.wireObject)
     }
 
     /// One-line shortcut for `reply(id:error:)` from inside a handler.
     /// Construction-only sugar; the handler still controls when to call.
     private func replyError(
-        id: Int, code: Int, message: String, reason: String? = nil
+        id: Int, code: Int, message: String, reason: String? = nil,
+        details: SwarmRouter.ErrorDetails = .none
     ) {
         reply(id: id, error: SwarmRouter.ErrorPayload(
-            code: code, message: message, dataReason: reason
+            code: code, message: message, dataReason: reason, details: details
         ))
     }
 

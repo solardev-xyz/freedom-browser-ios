@@ -45,14 +45,16 @@
     // must `TextEncoder().encode(...)` first.
     if (typeof input === 'string') return input;
     var bytes;
-    if (input instanceof Uint8Array) {
-      bytes = input;
-    } else if (input instanceof ArrayBuffer) {
+    if (input instanceof ArrayBuffer) {
       bytes = new Uint8Array(input);
+    } else if (ArrayBuffer.isView(input)) {
+      // The view's own bytes, whatever its element type: `new
+      // Uint8Array(int16Array)` would convert element values instead.
+      bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
     } else if (input && typeof input.length === 'number') {
       bytes = new Uint8Array(input);
     } else {
-      throw new Error('files[].bytes must be a Uint8Array, ArrayBuffer, or base64 string');
+      throw new Error('Binary data must be a Uint8Array, ArrayBuffer, or base64 string');
     }
     var CHUNK = 0x8000;  // 32 KB — well under the per-call apply ceiling
     var parts = [];
@@ -90,6 +92,16 @@
   // strings (postMessage can't serialize BigInt).
   function normalizeParams(method, params) {
     params = params || {};
+    // swarm_publishData: a string is the page's text (sent as UTF-8 by
+    // native); binary data crosses as base64, marked so native decodes it
+    // (SWIP §"Encoding Conventions": string | Uint8Array | ArrayBuffer).
+    if (method === 'swarm_publishData'
+        && params.data !== undefined && params.data !== null
+        && typeof params.data !== 'string') {
+      var marked = Object.assign({}, params, { data: __toBase64(params.data) });
+      marked.__freedomDataEncoding = 'base64';
+      return marked;
+    }
     if (method === 'swarm_publishFiles' && Array.isArray(params.files)) {
       return Object.assign({}, params, {
         files: params.files.map(function (f) {
@@ -139,9 +151,26 @@
     return result;
   }
 
+  // SWIP §"Error Format": rejections are Error instances carrying the
+  // JSON-RPC fields.
+  function rpcError(code, message, data) {
+    var err = new Error(message);
+    err.code = code;
+    if (data) err.data = data;
+    return err;
+  }
+
   function makeRequest(method, params) {
+    if (typeof method !== 'string' || method.length === 0) {
+      return Promise.reject(rpcError(-32602, 'method is required', { reason: 'invalid_params' }));
+    }
+    var normalized;
+    try {
+      normalized = normalizeParams(method, params);
+    } catch (e) {
+      return Promise.reject(rpcError(-32602, e.message, { reason: 'invalid_params' }));
+    }
     const id = ++requestId;
-    var normalized = normalizeParams(method, params);
     return new Promise(function (resolve, reject) {
       pendingRequests.set(id, { resolve: resolve, reject: reject, method: method });
       postToNative({ type: 'request', id: id, method: method, params: normalized });
@@ -151,7 +180,8 @@
       setTimeout(function () {
         if (pendingRequests.has(id)) {
           pendingRequests.delete(id);
-          reject(new Error('Request timed out'));
+          // SWIP §"Timeouts": a timeout rejects with -32603.
+          reject(rpcError(-32603, 'Request timed out'));
         }
       }, 300000);
     });
@@ -215,6 +245,7 @@
       if (eventListeners[event]) eventListeners[event].push(handler);
       return this;
     },
+    addListener: function (event, handler) { return this.on(event, handler); },
     removeListener: function (event, handler) {
       if (eventListeners[event]) {
         const i = eventListeners[event].indexOf(handler);
@@ -223,7 +254,11 @@
       return this;
     },
     removeAllListeners: function (event) {
-      if (event && eventListeners[event]) eventListeners[event] = [];
+      if (event === undefined) {
+        Object.keys(eventListeners).forEach(function (key) { eventListeners[key] = []; });
+      } else if (eventListeners[event]) {
+        eventListeners[event] = [];
+      }
       return this;
     },
   };
@@ -237,10 +272,7 @@
       if (!pending) return;
       pendingRequests.delete(id);
       if (error) {
-        const err = new Error(error.message || 'Unknown error');
-        err.code = error.code;
-        if (error.data) err.data = error.data;
-        pending.reject(err);
+        pending.reject(rpcError(error.code, error.message || 'Unknown error', error.data));
       } else {
         pending.resolve(postProcessResult(pending.method, result));
       }

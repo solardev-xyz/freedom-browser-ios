@@ -15,18 +15,67 @@ import web3
 final class SwarmRouter {
     enum RouterError: Swift.Error, Equatable {
         case unsupportedMethod(method: String)
-        case invalidParams(reason: String?, message: String)
+        case invalidParams(reason: String?, message: String, details: ErrorDetails = .none)
         case nodeUnavailable(reason: String)
         case internalError(message: String)
     }
 
+    /// SWIP §"Structured Error Reasons" extra `data` fields: `limit` /
+    /// `actual`, `option`, `path`, and the read budget's `windowMs` /
+    /// `maxRequests` / `maxBytes` / `retryAfterMs`.
+    struct ErrorDetails: Equatable {
+        enum Value: Equatable {
+            case int(Int)
+            case string(String)
+
+            var json: Any {
+                switch self {
+                case .int(let value): value
+                case .string(let value): value
+                }
+            }
+        }
+
+        var values: [String: Value] = [:]
+
+        static let none = ErrorDetails()
+
+        static func limit(_ limit: Int, actual: Int) -> ErrorDetails {
+            ErrorDetails(values: ["limit": .int(limit), "actual": .int(actual)])
+        }
+
+        static func option(_ key: String) -> ErrorDetails {
+            ErrorDetails(values: ["option": .string(key)])
+        }
+
+        static func path(_ path: String) -> ErrorDetails {
+            ErrorDetails(values: ["path": .string(path)])
+        }
+    }
+
     /// Wire-format error envelope. `dataReason` populates JSON-RPC's
     /// `error.data.reason` for `4900` and `-32602` errors so dapps can
-    /// branch on the structured reason without parsing `message`.
+    /// branch on the structured reason without parsing `message`;
+    /// `details` adds the reason's extra `data` fields.
     struct ErrorPayload: Equatable {
         let code: Int
         let message: String
         let dataReason: String?
+        var details: ErrorDetails = .none
+
+        /// The JSON-RPC `error` object. Every `-32602` carries a reason
+        /// (SWIP: SHOULD), `invalid_params` when nothing more specific
+        /// applies.
+        var wireObject: [String: Any] {
+            var object: [String: Any] = ["code": code, "message": message]
+            let reason = dataReason ?? (code == Code.invalidParams ? Reason.invalidParams : nil)
+            if reason != nil || !details.values.isEmpty {
+                var data = details.values.mapValues(\.json)
+                if let reason { data["reason"] = reason }
+                object["data"] = data
+            }
+            return object
+        }
 
         /// EIP-1193-aligned codes. Same numbers as `RPCRouter.ErrorPayload.Code`
         /// where they overlap, so a dapp wiring a single error handler can
@@ -57,7 +106,22 @@ final class SwarmRouter {
             static let nodeStopped = "node-stopped"
             static let nodeNotReady = "node-not-ready"
             static let noUsableStamps = "no-usable-stamps"
+            /// `4100` reason (SWIP §"4100 reasons"). Underscored, unlike
+            /// the capability reason `not-connected` above.
+            static let notConnectedGrant = "not_connected"
+            static let tagOwnershipMismatch = "tag_ownership_mismatch"
+            /// `4100` for a page whose origin can't hold Swarm grants (no
+            /// origin, or a scheme iOS doesn't grant). Desktop uses the
+            /// same name for its sign-in refusal.
+            static let unsupportedOrigin = "unsupported_origin"
             // -32602 reasons — full list per SWIP §"Structured Error Reasons"
+            static let invalidParams = "invalid_params"
+            static let missingContentType = "missing_content_type"
+            static let emptyFiles = "empty_files"
+            static let tooManyFiles = "too_many_files"
+            static let invalidPath = "invalid_path"
+            static let duplicatePath = "duplicate_path"
+            static let invalidIndexDocument = "invalid_index_document"
             static let feedEmpty = "feed_empty"
             static let entryNotFound = "entry_not_found"
             static let feedNotFound = "feed_not_found"
@@ -198,12 +262,12 @@ final class SwarmRouter {
     /// exceeded its window — an analytics-friendly reason code, not a
     /// condition the dapp should retry without backoff.
     private func admitRead(origin: OriginIdentity) throws {
-        guard readBudget.admit(
-            origin: origin.key, isConnected: isConnected(origin.key)
-        ) else {
+        let connected = isConnected(origin.key)
+        guard readBudget.admit(origin: origin.key, isConnected: connected) else {
             throw RouterError.invalidParams(
                 reason: ErrorPayload.Reason.rateLimited,
-                message: "Per-origin read budget exceeded — retry later."
+                message: "Per-origin read budget exceeded — retry later.",
+                details: readBudget.refusalDetails(origin: origin.key, isConnected: connected)
             )
         }
     }
@@ -337,21 +401,29 @@ final class SwarmRouter {
 
         readBudget.recordBytes(origin: origin.key, bytes: result.payload.count)
 
-        // SWIP §"swarm_readFeedEntry" Result — `nextIndex` is only
-        // populated when reading the latest entry. `NSNull` (rather
-        // than dropping the key) so JSCore surfaces a real `null` to
-        // the dapp instead of `undefined`.
-        var dict: [String: Any] = [
+        // A page reads indexes as JS numbers: past 2^53 − 1 one would round
+        // to another entry's index (and `Int(_:)` would trap past Int.max).
+        guard result.index <= Self.maxSafeInteger else {
+            throw RouterError.internalError(
+                message: "Feed index \(result.index) is past the largest index a page can read."
+            )
+        }
+        // SWIP §"swarm_readFeedEntry" `nextIndex`: for a latest read the
+        // next index as the node reports it; for an explicit read
+        // `index + 1`, whether or not that slot is taken. `null` past
+        // Number.MAX_SAFE_INTEGER — `NSNull` so the page gets a real
+        // `null`, not `undefined`.
+        let next = resolvedIndex == nil ? result.nextIndex : result.index + 1
+        return [
             "data": result.payload.base64EncodedString(),
             "encoding": "base64",
             "index": Int(result.index),
-            "nextIndex": NSNull(),
+            "nextIndex": next.flatMap { $0 <= Self.maxSafeInteger ? Int($0) as Any : nil } ?? NSNull(),
         ]
-        if resolvedIndex == nil, let next = result.nextIndex {
-            dict["nextIndex"] = Int(next)
-        }
-        return dict
     }
+
+    /// `Number.MAX_SAFE_INTEGER`, the largest index a page can hold exactly.
+    static let maxSafeInteger: UInt64 = (1 << 53) - 1
 
     // MARK: - Chunk tier reads
 
@@ -500,7 +572,8 @@ final class SwarmRouter {
             if let key = dict.keys.sorted().first {
                 throw RouterError.invalidParams(
                     reason: ErrorPayload.Reason.unsupportedOption,
-                    message: "Unsupported option: \(key)"
+                    message: "Unsupported option: \(key)",
+                    details: .option(key)
                 )
             }
         default:
@@ -522,8 +595,12 @@ final class SwarmRouter {
     /// SWIP §"swarm_createFeed" name rules — 1-64 chars, no `/`, no
     /// control. Internal so `SwarmBridge.handleCreateFeed` shares the
     /// same check `readFeedEntry` does without duplicating it.
+    /// SWIP §"swarm_createFeed": 1–64 UTF-16 code units (JavaScript
+    /// `string.length`, as desktop counts), no `/`, no control characters.
+    /// `count` would count grapheme clusters: a family emoji is one there
+    /// but 11 code units in the page.
     static func isValidFeedName(_ name: String) -> Bool {
-        guard !name.isEmpty, name.count <= 64, !name.contains("/") else { return false }
+        guard !name.isEmpty, name.utf16.count <= 64, !name.contains("/") else { return false }
         return name.unicodeScalars.allSatisfy { $0.value >= 32 }
     }
 
@@ -540,9 +617,9 @@ final class SwarmRouter {
             return ErrorPayload(code: ErrorPayload.Code.unsupportedMethod,
                                 message: "Method not supported: \(method)",
                                 dataReason: nil)
-        case .invalidParams(let reason, let message):
+        case .invalidParams(let reason, let message, let details):
             return ErrorPayload(code: ErrorPayload.Code.invalidParams,
-                                message: message, dataReason: reason)
+                                message: message, dataReason: reason, details: details)
         case .nodeUnavailable(let reason):
             return ErrorPayload(code: ErrorPayload.Code.nodeUnavailable,
                                 message: "Node unavailable: \(reason)",
