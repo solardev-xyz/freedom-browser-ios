@@ -24,6 +24,8 @@ final class EthereumBridge: NSObject, WKScriptMessageHandler {
     // never fire and tab-close would leak the bridge + webView + config.
     private weak var contentController: WKUserContentController?
     private let replies: BridgeReplyChannel
+    /// Admits only the tab's own top-level page (see `BridgePageGate`).
+    private let gate: BridgePageGate
     private var notificationTokens: [NSObjectProtocol] = []
 
     private var vault: Vault { services.vault }
@@ -42,8 +44,9 @@ final class EthereumBridge: NSObject, WKScriptMessageHandler {
         self.services = services
         self.contentController = contentController
         self.replies = BridgeReplyChannel(
-            jsGlobal: "__freedomEthereum", webView: tab.webView
+            jsGlobal: "__freedomEthereum", webView: tab.webView, gate: tab.bridgeGate
         )
+        self.gate = tab.bridgeGate
         super.init()
         contentController.add(self, name: Self.messageHandlerName)
         installUserScript()
@@ -95,7 +98,9 @@ final class EthereumBridge: NSObject, WKScriptMessageHandler {
         let script = WKUserScript(
             source: preamble + Self.preloadSource,
             injectionTime: .atDocumentStart,
-            forMainFrameOnly: false
+            // Top frame only: an iframe must not act under the page's
+            // wallet connection (`BridgePageGate`).
+            forMainFrameOnly: true
         )
         controller.addUserScript(script)
     }
@@ -109,8 +114,9 @@ final class EthereumBridge: NSObject, WKScriptMessageHandler {
         guard message.name == Self.messageHandlerName,
               let body = message.body as? [String: Any],
               (body["type"] as? String) == "request",
-              let id = body["id"] as? Int,
-              let method = body["method"] as? String else { return }
+              let pageID = body["id"] as? Int,
+              let method = body["method"] as? String,
+              let id = gate.admit(message, pageID: pageID, bridge: "ethereum") else { return }
         let params = body["params"] as? [Any] ?? []
         let origin = OriginIdentity.from(displayURL: tab?.displayURL)
 
