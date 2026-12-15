@@ -2,9 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Default web browser role (Settings → Default Apps → Browser). Apple grants
-	     this managed entitlement per App ID on request; the simulator ignores it,
-	     a device build needs the capability on the App ID. See docs/architecture.md. -->
+	<!-- Default web browser role (Settings → Default Apps → Browser) and WebAuthn
+	     (passkeys) in WKWebView. A managed entitlement, granted for
+	     com.browser.Freedom on 2026-12-15: a device build needs the "Default Web
+	     Browser" capability on the App ID. See docs/architecture.md. -->
 	<key>com.apple.developer.web-browser</key>
 	<true/>
 </dict>
