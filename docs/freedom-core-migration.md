@@ -252,6 +252,7 @@ Each needs its design amendment merged first, then the code. Every pull request 
 | **C6** | 0012 | a remote-signer session for OpenLV: never stored, never auto-approved; refuse a send whose `chainId` isn't the selected network | the refusal, **yes** |
 | **C7** | 0011, 0012 | one shared function for a page's permission key, with vectors, including `tez://` | **yes:** desktop can drop its copy |
 | **C8** | new design for **APR-6** | nonce, order of saving and sending, broadcast, resend, finality | **yes:** replaces about 4,100 lines there |
+| **C9** | 0002 | allow `:` in the type names of typed data; Hyperliquid signs `HyperliquidTransaction:Withdraw`. Needed before M2 | **yes:** such signatures work again |
 
 **freedom-mobile-ffi:** F1 one SQLite version; F2 link `fc-engine` and add the three C functions; F3 the Apple key store and the iCloud backup; F4 the importer; F5 start Ant and Radicle with keys from the engine.
 
@@ -330,6 +331,7 @@ C8, then EIP-1193 dispatch, grants, auto-approve, sends.
 | Agreed contract errors | **core** (C3) | trust decision; desktop gains too |
 | Named error when sources disagree on a block | **core** (C3) | a security signal |
 | Permission key for `tez://`, shared | **core** (C7) | it feeds key derivation |
+| Typed data with `:` in a type name | **core** (C9) | the core refuses it (`core:crates/fc-evm/src/eip712.rs:116-125`, tested), so Hyperliquid withdrawals can't be signed; ethers and today's iOS app sign them |
 | Hidden wallets, order | **core** (C4) | a freed index would be handed out again (`core:crates/fc-wallet-state/src/vault_meta.rs:1322-1344`) |
 | Blockscout as a second log source | **drop** | it has refused apps since 2026-11-06; desktop and the core removed it ([D6](#11-decisions)) |
 | iCloud backup of the wallet | **core** (C4), stored through freedom-mobile-ffi | the phrase must not pass through Swift |
