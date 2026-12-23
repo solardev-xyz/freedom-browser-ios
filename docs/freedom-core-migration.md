@@ -1,6 +1,6 @@
 # Moving the iOS app onto freedom-core
 
-**Status:** proposal, 2026-12-22, updated 2026-12-23. No migration code exists. Nothing starts until the [decisions](#11-decisions) are made. **D1 is decided:** iCloud Keychain stays as the wallet's backup.
+**Status:** proposal, 2026-12-22, updated 2026-12-23. No migration code exists. Nothing starts until the [decisions](#11-decisions) are made. **Decided 2026-12-23:** iCloud Keychain stays as the wallet's backup (D1); the order in [section 9](#9-milestones) (D2); all work goes to an integration branch.
 
 **Summary.** The app should embed freedom-core's own engine, the code desktop runs as `freedom-cored`, inside the app process behind one entry point in freedom-mobile-ffi. I tested this against the code: the engine builds for iOS, runs in-process on a simulator, produces the right addresses, and stops and restarts cleanly. It needs one refactor first, because today the engine exists only as a program and not as a library. Chain data and names should move first, because they hold no keys and everything else depends on them. The vault, all signing, `window.swarm` and the node identities then move together in one release, because a key can't live in two places. Page requests, approvals and sends follow. The biggest risk is not the crypto, which already matches desktop exactly. It is the backup: today's wallet is backed up only by iCloud Keychain, and users were never shown their recovery phrase. iCloud Keychain stays, which needs a written exception to two of the core's key-storage rules.
 
@@ -259,10 +259,23 @@ Each needs its design amendment merged first, then the code. Every pull request 
 
 ## 9. Milestones
 
-**I changed your order.** Two facts force it:
+**The order is decided (D2).** It differs from the brief, which put the vault first. Two facts force it:
 
 - The core's page requests read the chain for estimates and fees (`core:crates/freedom-cored/src/chain.rs:90-114`), so chain data can't come last.
 - When the vault moves, Swift has no keys left. Everything that signs has to move in the same release, including `window.swarm`, the node identities and OpenLV. "Vault first, signing later" would need a key export in between, which the rules forbid.
+
+### Branches
+
+As on desktop, where `integration/rust-core` plays this role:
+
+- **`integration/freedom-core`** in this repo takes every pull request of the move. `main` stays the public TestFlight version.
+- **Bug fixes** go to `main` first. `main` is then merged into the integration branch, after every fix and at least weekly, so the two don't drift apart.
+- **A fix in code the integration branch has already replaced** is made twice: in Swift on `main`, and in the core if the core has the same bug.
+- **freedom-mobile-ffi** needs an integration branch too, because `main` may still need small library updates. The app pins an exact release and checksum (`Packages/SwarmKit/Package.swift:37-40`), so a release for one branch never reaches the other.
+- **freedom-core** changes go to its own `main`, under its own rules.
+- **CI** already runs on pull requests to any branch. The integration branch needs adding to the `push` trigger (`.github/workflows/ci.yml:26-30`).
+- **On a phone** both versions share one app ID, so only one can be installed. For everyday testing, integration builds get an ID of their own, without the default-browser entitlement, which Apple granted for the real ID only. The wallet import can only be tested under the real ID.
+- **At the end** the integration branch merges into `main` and ships as one new version. M1 holds no keys, so it could ship earlier if that turns out to be useful.
 
 ### M0. Foundations
 
@@ -336,7 +349,7 @@ In the order they block work.
 | # | Question | Recommendation |
 |---|---|---|
 | **D1** | Does iCloud Keychain stay as the wallet's backup? | **Decided 2026-12-23: yes, for now.** See [section 7](#the-icloud-backup-stays-d1-decided-2026-12-23) and [section 13](#13-later-secure-enclave-and-passkeys) |
-| **D2** | Accept the changed order: chain data and names first, then all keys in one release? | Yes |
+| **D2** | Accept the changed order: chain data and names first, then all keys in one release? | **Decided 2026-12-23: yes.** |
 | **D3** | Move nonce and broadcast (APR-6) into the core before iOS page sends? | Yes. Otherwise I'd port desktop's JavaScript to Swift and throw it away later |
 | **D4** | May Swarm and Radicle start before the first unlock, from keys sealed on the device? | Yes. Otherwise `bzz://` and `rad://` pages wait for Face ID after every app start. Bee already works this way on desktop; for Radicle it changes a decision recorded there (`0008:905-916`) |
 | **D5** | May the core take over the Myotis name lookup, changing desktop too? | Yes. Otherwise Swift keeps a second resolver |
