@@ -1,8 +1,8 @@
 # Moving the iOS app onto freedom-core
 
-**Status:** proposal, 2026-12-22. No migration code exists. Nothing starts until the [decisions](#11-decisions) are made.
+**Status:** proposal, 2026-12-22, updated 2026-12-23. No migration code exists. Nothing starts until the [decisions](#11-decisions) are made. **D1 is decided:** iCloud Keychain stays as the wallet's backup.
 
-**Summary.** The app should embed freedom-core's own engine, the code desktop runs as `freedom-cored`, inside the app process behind one entry point in freedom-mobile-ffi. I tested this against the code: the engine builds for iOS, runs in-process on a simulator, produces the right addresses, and stops and restarts cleanly. It needs one refactor first, because today the engine exists only as a program and not as a library. Chain data and names should move first, because they hold no keys and everything else depends on them. The vault, all signing, `window.swarm` and the node identities then move together in one release, because a key can't live in two places. Page requests, approvals and sends follow. The biggest risk is not the crypto, which already matches desktop exactly. It is that today's wallet is backed up only by iCloud Keychain, users were never shown their recovery phrase, and freedom-core has no equivalent.
+**Summary.** The app should embed freedom-core's own engine, the code desktop runs as `freedom-cored`, inside the app process behind one entry point in freedom-mobile-ffi. I tested this against the code: the engine builds for iOS, runs in-process on a simulator, produces the right addresses, and stops and restarts cleanly. It needs one refactor first, because today the engine exists only as a program and not as a library. Chain data and names should move first, because they hold no keys and everything else depends on them. The vault, all signing, `window.swarm` and the node identities then move together in one release, because a key can't live in two places. Page requests, approvals and sends follow. The biggest risk is not the crypto, which already matches desktop exactly. It is the backup: today's wallet is backed up only by iCloud Keychain, and users were never shown their recovery phrase. iCloud Keychain stays, which needs a written exception to two of the core's key-storage rules.
 
 **Paths in this document**
 
@@ -197,13 +197,25 @@ Desktop is the reference. "Core" below means the app changes.
 | Wallet names, active wallet | UserDefaults (`app:Wallet/WalletDefaults.swift:8-12`) | |
 | Site permissions, feeds, storage claims, history | SwiftData and JSON files | feed identities must map exactly, or a feed changes owner |
 
-### The iCloud problem
+### The iCloud backup stays (D1, decided 2026-12-23)
 
 - iCloud Keychain is the only backup most users have. Setup never shows the phrase (`app:Wallet/UI/VaultCreateView.swift:4-7`).
+- The core's vault is a file plus a key that stays on one device. It doesn't come back after deleting the app or moving to a new phone. So the core needs a backup beside it.
 - Deleting a synced item deletes it on **all** the user's devices. Apple's own header says so (`SecItem.h`, on `kSecAttrSynchronizable`). An iPad still on the old build would lose its wallet.
-- The core's vault is a file plus a key that stays on one device. It doesn't come back after deleting the app or moving to a new phone.
 
-So "import, verify, delete the old copy" is right for wallets that never synced. For synced ones it would remove the user's only backup.
+**How it works**
+
+- The core's vault is what the app uses. The iCloud copy is read only to restore, never to sign.
+- Encryption as today: the phrase under a random 32-byte key (AES-GCM), both in iCloud Keychain. Rust reads and writes them; Swift never sees the phrase.
+- Copies made by the old app stay exactly as they are and count as the backup. Nothing is rewritten, so old builds on other devices keep working.
+- New wallets get a copy under a name of their own. Today every wallet uses the same item names and a write replaces what is there (`app:Wallet/Vault/KeychainItem.swift:43-59`). A wallet made on a new phone before the old copy has arrived could replace it (inferred, not tested).
+- A restore asks for Face ID or the passcode first, as today. That check is made by the app, because iCloud Keychain doesn't sync items that carry their own (`app:Wallet/Vault/KeychainItem.swift:17-21`).
+- Without a device passcode there is no iCloud copy, as today.
+- Wiping a wallet also deletes its iCloud copy, with today's warning about other devices.
+
+**What the core must allow.** Two rules in its AGENTS.md (rule 4) forbid this: key-store items hold wrapping keys only, and a secret is never stored next to the thing it protects. The exception covers this one backup, on Apple's mobile platforms only (C4). Its cost: whoever gets into a user's iCloud Keychain gets the wallet. That is already so today.
+
+**Known gap:** the app shows "iCloud Keychain backup" whenever the phone has a passcode (`app:Wallet/Vault/VaultCrypto.swift:107-121`). It never checks that iCloud Keychain is on. Hence the optional reminder to write down the phrase.
 
 ### Proposal
 
@@ -217,12 +229,12 @@ So "import, verify, delete the old copy" is right for wallets that never synced.
 5. **On any mismatch or unreadable item:** stop, change nothing, keep the old copy, tell the user. "Not found" and "can't read" are different answers; today's code mixes them (`app:Wallet/Vault/VaultCrypto.swift:59-63`).
 6. **Afterwards:**
    - *device-only wallets:* the old copy is deleted after the check;
-   - *synced wallets:* the old copy stays, unused. The app asks the user to write down the phrase. A "Remove iCloud copy" button, which warns about other devices, deletes it.
-7. **No second import.** A marker in the new folder prevents it. On a new phone, onboarding offers "Restore from iCloud" if an old copy arrives.
+   - *synced wallets:* the old copy stays, as the backup.
+7. **No second import.** A marker in the new folder prevents it. On a new phone, onboarding offers "Restore from iCloud" when a copy is there, and checks again before it creates a new wallet.
 8. **Other data:** `accounts.import` for wallets, plus a one-time `grants.import` (new) for connections, Swarm permissions, feed identities and storage claims. Auto-approve rules are not imported.
 9. **Trap:** a missing `BeePassword` Keychain item makes the app wipe the Swarm folder (`app:FreedomApp.swift:703-712`). That check must go in the same change as the item.
 
-The old Swift vault code is deleted in this release. The importer remains, because synced copies can turn up later. It only reads old data; nothing can run on it.
+The old Swift vault code is deleted in this release. The reader for the old copies remains, because they are the backup.
 
 ---
 
@@ -235,13 +247,13 @@ Each needs its design amendment merged first, then the code. Every pull request 
 | **C1** | new `0018: the engine on mobile`; amends 0001 | `fc-engine` crate; injected transport, key store and log; stop and recreate; `host.lifecycle`; macOS and Android CI jobs | no |
 | **C2** | 0004 | the core runs the whole Myotis name lookup. Today the host does part of it (`0004:119`, `desktop:ens/myotis-resolver.js:50-102`). Removes "no mobile driver" (`0004:36`) | **yes:** desktop deletes that file |
 | **C3** | 0005, 0003 | agreed contract errors count as verified; a named error when sources disagree on a block; removes "no mobile driver" (`0005:46`); second log source if [D6](#11-decisions) says so | **yes** |
-| **C4** | 0013 | Apple key store in Rust; password made by the core; deleting a vault with Face ID (`vault.delete` needs a password today, `core:crates/freedom-cored/src/vault.rs:2779`); `grants.import`; hidden wallets and order | small additions |
+| **C4** | 0013 | Apple key store in Rust; password made by the core; the iCloud backup, with its exception to rule 4 in AGENTS.md; deleting a vault with Face ID (`vault.delete` needs a password today, `core:crates/freedom-cored/src/vault.rs:2779`); `grants.import`; hidden wallets and order | small additions |
 | **C5** | 0008, and rule 3 in AGENTS.md | in-process hand-over of the Bee and Radicle keys, Rust to Rust, never over the protocol | no |
 | **C6** | 0012 | a remote-signer session for OpenLV: never stored, never auto-approved; refuse a send whose `chainId` isn't the selected network | the refusal, **yes** |
 | **C7** | 0011, 0012 | one shared function for a page's permission key, with vectors, including `tez://` | **yes:** desktop can drop its copy |
 | **C8** | new design for **APR-6** | nonce, order of saving and sending, broadcast, resend, finality | **yes:** replaces about 4,100 lines there |
 
-**freedom-mobile-ffi:** F1 one SQLite version; F2 link `fc-engine` and add the three C functions; F3 the Apple key store; F4 the importer; F5 start Ant and Radicle with keys from the engine.
+**freedom-mobile-ffi:** F1 one SQLite version; F2 link `fc-engine` and add the three C functions; F3 the Apple key store and the iCloud backup; F4 the importer; F5 start Ant and Radicle with keys from the engine.
 
 ---
 
@@ -272,10 +284,10 @@ C2, C3 and the Swift adapters. No keys involved, and the largest deletion.
 
 C4, C5, C6, C7, F3, F4, F5. One release, built as several pull requests on an integration branch.
 
-- **Moves:** vault, derivation, accounts, all signing, `window.swarm`, Bee and Radicle keys, OpenLV signing, and the import.
+- **Moves:** vault, its iCloud backup, derivation, accounts, all signing, `window.swarm`, Bee and Radicle keys, OpenLV signing, and the import.
 - **Rule for the app:** every signature uses an approval token (`approval.issue`), even where the core would accept the host's word (`0012:174`).
 - **Stays for now:** the app's nonce and send order, unchanged, with the core signing and broadcasting.
-- **Proof:** `keys.json`, `identity-formats.json`, `signing.json`, `stores.json` and `swarm-grammar.json` pass in-process; an import test for each kind of old vault; two-device iCloud tests; the Bee overlay address and storage batches survive.
+- **Proof:** `keys.json`, `identity-formats.json`, `signing.json`, `stores.json` and `swarm-grammar.json` pass in-process; an import test for each kind of old vault; two-device iCloud tests, including restore on a new phone and a second wallet that must not replace the first one's copy; the Bee overlay address and storage batches survive.
 - **Deleted:** the vault, HD keys, signers and Swarm bridge logic. web3.swift goes too, if nothing else needs it.
 
 ### M3. Page requests, approvals and sends
@@ -307,7 +319,7 @@ C8, then EIP-1193 dispatch, grants, auto-approve, sends.
 | Permission key for `tez://`, shared | **core** (C7) | it feeds key derivation |
 | Hidden wallets, order | **core** (C4) | a freed index would be handed out again (`core:crates/fc-wallet-state/src/vault_meta.rs:1322-1344`) |
 | Blockscout as a second log source | [D6](#11-decisions) | |
-| iCloud backup of the wallet | [D1](#11-decisions) | |
+| iCloud backup of the wallet | **core** (C4), stored through freedom-mobile-ffi | the phrase must not pass through Swift |
 | `rad://` pages, error pages, trust icons | **iOS only** | display and node access |
 | Deleting one history row | **drop** | desktop only clears all (`0013:427`) |
 
@@ -323,7 +335,7 @@ In the order they block work.
 
 | # | Question | Recommendation |
 |---|---|---|
-| **D1** | What replaces iCloud Keychain as the wallet's backup? | The recovery phrase, shown at setup and requested once from existing users. Existing iCloud copies stay until the user removes them. A password-protected backup file can come later; the core's vault format already fits |
+| **D1** | Does iCloud Keychain stay as the wallet's backup? | **Decided 2026-12-23: yes, for now.** See [section 7](#the-icloud-backup-stays-d1-decided-2026-12-23) and [section 13](#13-later-secure-enclave-and-passkeys) |
 | **D2** | Accept the changed order: chain data and names first, then all keys in one release? | Yes |
 | **D3** | Move nonce and broadcast (APR-6) into the core before iOS page sends? | Yes. Otherwise I'd port desktop's JavaScript to Swift and throw it away later |
 | **D4** | May Swarm and Radicle start before the first unlock, from keys sealed on the device? | Yes. Otherwise `bzz://` and `rad://` pages wait for Face ID after every app start. Bee already works this way on desktop; for Radicle it changes a decision recorded there (`0008:905-916`) |
@@ -332,7 +344,7 @@ In the order they block work.
 | **D7** | One account per site, chosen at connect, instead of all sites following the active wallet? | Yes, as on desktop |
 | **D8** | Allow the wallet on `ipfs://`, `ipns://` and `rad://` pages? | Yes, as on desktop. Plain `http://` stays refused on iOS until both apps decide together, because anyone on the network can change such a page |
 
-**Defaults I'll use unless you object:** auto-approve rules aren't imported; no prompt for changing chain; the 5-minute background lock stays; hidden wallets and order move into the core; phones without a passcode keep working without a prompt, as today, with a warning.
+**Defaults I'll use unless you object:** auto-approve rules aren't imported; no prompt for changing chain; the 5-minute background lock stays; hidden wallets and order move into the core; phones without a passcode keep working without a prompt, as today, with a warning; new and existing users get an optional reminder to write down the recovery phrase.
 
 ---
 
@@ -341,10 +353,30 @@ In the order they block work.
 | Question | Decides |
 |---|---|
 | Do Keychain items survive deleting the app, and what does a restore to a new phone bring back? Apple calls the first undocumented ([1](https://developer.apple.com/forums/thread/36442), [2](https://developer.apple.com/forums/thread/72271)) | the import (M2) |
-| Does deleting on one device remove the wallet from a second one on the old build? | D1 |
+| Does deleting on one device remove the wallet from a second one on the old build? Can a new wallet replace an older iCloud copy? | the backup (M2) |
 | Does iOS end the app for the engine's file lock during suspension? | C1 |
 | How long do 900,000 PBKDF2 rounds take on the oldest supported iPhone? | the unlock screen |
 | Does the Secure Enclave path work from Rust with one Face ID prompt? | F3 |
 | Do the Bee overlay address and storage batches survive the change to an in-memory identity? | F5 |
 
 All with test phrases only.
+
+---
+
+## 13. Later: Secure Enclave and passkeys
+
+Not part of this migration. Recorded so that nothing here blocks it.
+
+**The Secure Enclave is already in this design** for daily use: it wraps the key that opens the vault ([section 5](#5-what-ios-supplies)). It can't replace the backup, because its keys never leave the one phone. It also can't sign for an Ethereum account, a Bee node or Radicle: it has P-256 and post-quantum keys (CryptoKit in the iOS 27.2 SDK), and those need secp256k1 and Ed25519.
+
+**Instant Wallet** ([source](https://github.com/clawdbotatg/instant-wallet), read at `726bf5d`) avoids that limit by changing the account:
+
+- The account is a Safe contract. Its first owner is a passkey, a P-256 key (`web/lib/safe/core.ts`, `web/lib/passkey.ts`). There is no recovery phrase.
+- The passkey is not tied to the Secure Enclave. It syncs through iCloud Keychain, as its own privacy page says (`web/app/privacy/page.tsx`).
+- Behind it is a recovery contract: by default the BuidlGuidl DAO can replace the keys after 7 days unless the user cancels (`web/lib/safe/config.ts`, `docs/WALLETBEAT.md`).
+- A server pays the gas and takes a fee from the wallet (`web/app/api/safe/relay/route.ts`). The passkey is tied to the domain instantwallet.io (`docs/PLAN.md`).
+
+**Two things we could take from it**
+
+1. **Lock the iCloud backup with a passkey.** A passkey can return the same 32 secret bytes on every device it syncs to (the PRF extension, iOS 18 and later). Used as the backup's key, the phrase no longer lies next to its key, and iOS itself enforces Face ID. That would remove the exception to the core's rules. It needs a domain we control for good. It doesn't help against someone who has the user's whole iCloud Keychain.
+2. **A passkey as an owner of a Safe,** as an extra account type. The core's Safes accept local, Ledger and phone owners, not passkeys. This needs a design for both apps. The recovery phrase stays either way, because Bee, Radicle and publisher keys come from it.
