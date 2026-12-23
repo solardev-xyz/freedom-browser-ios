@@ -316,10 +316,11 @@ final class CoreSessionTests: XCTestCase {
     /// may wait behind it for the credit.
     func testALargeReplyNobodyWantsIsntSent() async throws {
         let engine = ScriptedEngine()
-        let done = Gate()
+        let (begun, done) = (Gate(), Gate())
         let session = try await engine.session([
             "shell.large": { _ in String(repeating: "y", count: CoreFrame.maxPayload) },
             "shell.late": { _ in
+                begun.open()
                 await done.wait()
                 return String(repeating: "y", count: CoreFrame.maxPayload)
             },
@@ -327,6 +328,7 @@ final class CoreSessionTests: XCTestCase {
         engine.ask(1, "shell.large")
         _ = try await engine.fragments()
         engine.ask(2, "shell.late")
+        await begun.wait() // or it is refused at once
         engine.message(#"{"type":"cancel","id":2}"#)
         try await assertAnswers(session, engine) // so it has the cancel
         done.open()
