@@ -2,7 +2,7 @@
 
 **Status:** agreed on 2026-12-23, with all eight [decisions](#11-decisions). Revised the same day after Codex's review ([what changed](#14-changes-after-the-review)). Work has started with [M0](#m0-foundations). All of it goes to an [integration branch](#branches).
 
-**Summary.** The app should embed freedom-core's own engine, the code desktop runs as `freedom-cored`, inside the app process behind one entry point in freedom-mobile-ffi. I tested this against the code: the engine builds for iOS, runs in-process on a simulator, produces the right addresses, and stops and restarts cleanly. It needs one refactor first, because today the engine exists only as a program and not as a library. Chain data and names should move first, because they hold no keys and everything else depends on them. The vault, all signing, `window.swarm`, the node identities, page requests, approvals and sends then switch over together, because a key can't live in two places and the core signs for a page only on an answer to its own prompt. The biggest risk is not the crypto, which already matches desktop exactly. It is the backup: today's wallet is backed up only by iCloud Keychain, and users were never shown their recovery phrase. iCloud Keychain stays, which needs a written exception to two of the core's key-storage rules.
+**Summary.** The app should embed freedom-core's own engine, the code desktop runs as `freedom-cored`, inside the app process behind one entry point in freedom-mobile-ffi. I tested this against the code: the engine builds for iOS, runs in-process on a simulator, produces the right addresses, and stops and restarts cleanly. It needs one refactor first, because today the engine exists only as a program and not as a library. Chain data and names should move first, because they hold no keys and everything else depends on them. The vault, all signing, `window.swarm`, the node identities, page requests, approvals and sends then switch over together, because a key can't live in two places, and the core signs for a page only on its own prompt or its own "Always allow" rule. The biggest risk is not the crypto, which already matches desktop exactly. It is the backup: today's wallet is backed up only by iCloud Keychain, and users were never shown their recovery phrase. iCloud Keychain stays, which needs a written exception to two of the core's key-storage rules.
 
 **Paths in this document**
 
@@ -139,9 +139,9 @@ Desktop is the reference. "Core" below means the app changes.
 | **Derivation** | seven paths | the same | no difference |
 | **Name order** | Myotis, Colibri, quorum, direct | Myotis, quorum, direct (`0004:165`, `0004:296`) | **Core.** It doesn't accept Colibri's contract calls as proof (`0014:145-154`) |
 | **Name quorum (M of K)** | 2 of 3, random order, only errors start a second wave | 2 of 3, one vote per provider, a lone answer also starts one (`0004:178`, `0004:248-257`) | **Core.** Two addresses of one provider no longer count twice |
-| **Quorum not possible** | lookup fails | one source answers, labelled unverified (`0004:244-246`) | **Core.** The app's "unverified" warning page then shows |
+| **Quorum not possible** | lookup fails | one source answers, labelled unverified (`0004:244-246`) | **Core.** The app then shows its "unverified" warning page, if that setting is on (`app:BrowserTab.swift:763`), and the honest label either way |
 | **Myotis time limit for names** | 5 s, then the next source | up to 120 s (`0004:130-132`) | **App.** The host may answer "timeout" at 5 s without a core change (`0004:128`). It is one budget for the whole lookup, not 5 s per step (C2) |
-| **Agreed contract errors** | M equal errors are a verified answer (`app:Wallet/RPC/QuorumChainTier.swift:6-13`) | each error is a failed source (`0005:382`) | **App**, made stricter. Pages need the error data. Two errors count as equal only when code **and** returned data match; today's app compares code and text only. Connection failures never count. Already an open question in the core (`0005:1267`) |
+| **Agreed contract errors** | M equal errors are a verified answer (`app:Wallet/RPC/QuorumChainTier.swift:6-13`) | each error is a failed source (`0005:382`) | **App**, made stricter. Pages need the error data. Two errors count as equal only when code **and** returned data match. Connection failures never count. Already an open question in the core (`0005:1267`) |
 | **The user's choice of sources** (e.g. only their own RPC server; `app:SettingsStore.swift:466-496`) | respected | set by the host's policy | **App.** The choice is carried over exactly. An own server is never replaced by public ones, and its answers stay marked "your server", not "unverified" (`core:crates/fc-naming/src/session/ens/quorum.rs:594-608`). With every source switched off, the app asks |
 | **Reverse names** | checked by one source | quorum, forward check, normalization (`0004:329-377`) | **Core** |
 | **Approval** | answer in Swift, side choices written by the sheet | one-time token bound to site, document, account and content (`0012:265-300`) | **Core** |
@@ -231,7 +231,9 @@ Switching the active wallet no longer touches connected sites. It comes with [th
 - **Local and synced items are read separately.** Today's code takes whichever it finds first (`app:Wallet/Vault/KeychainItem.swift:28-38`). If several wallets turn up, the user picks one by its address.
 - A restore asks for Face ID or the passcode first, as today. That check is made by the app, because iCloud Keychain doesn't sync items that carry their own (`app:Wallet/Vault/KeychainItem.swift:17-21`).
 - **Without a device passcode** the copy stays on this phone, as today's wallet does there. It covers a damaged folder, not a lost phone.
-- **Wiping a wallet** deletes its own copy. The old app's copy is deleted too, but only if it holds the same wallet, and with today's warning about other devices. If it holds a different one, it stays, and the app says so. An interrupted deletion continues at the next start, before any restore is offered.
+- **Two devices that update separately** each make a copy of the same wallet. A restore shows it once, by address.
+- **Wiping a wallet** deletes the copy this device made. An interrupted deletion continues at the next start, before any restore is offered.
+- **The old app's copy** is deleted only as a separate question, which names the address it holds and says that devices on the old version lose their wallet. It can't be made part of the wipe: the three items are deleted by name, and another device may have put a different wallet there a moment before (`app:Wallet/Vault/KeychainItem.swift:60-75`). If it stays, it can still be restored, and the app says so.
 
 **What the core must allow.** Two rules in its AGENTS.md (rule 4) forbid this: key-store items hold wrapping keys only, and a secret is never stored next to the thing it protects. The exception covers this one backup, on Apple's mobile platforms only (C4). Its cost: whoever gets into a user's iCloud Keychain gets the wallet. That is already so today.
 
@@ -246,30 +248,31 @@ It has to survive being interrupted anywhere: iOS can end the app at any moment.
 | Step | What happens | If interrupted here |
 |---|---|---|
 | 1. Look | read every old copy, change nothing. "None", "can't read", "incomplete" and "several" are different results (today's code mixes the first two, `app:Wallet/Vault/VaultCrypto.swift:59-63`) | starts again |
-| 2. Record | write the import record | continues at 3 |
-| 3. Vault | Rust imports the phrase. The core makes the password (new; desktop's host makes it today, `desktop:quick-unlock.js:346`) and stores it for Face ID in the same step | if Face ID opens the vault and it gives the recorded address, it continues. If not, it is a leftover of this import and never used: it is deleted and made again. A vault that no record explains is never overwritten |
-| 4. Copy | write the new backup copy, read it back, decrypt it, compare the address | writes it again under the same ID |
+| 2. Record | write the import record, with the address | continues at 3 |
+| 3. Copy | write the wallet's own backup copy, read it back, decrypt it, compare the address. From here on, every step reads this copy, so it no longer matters what another device does to the old one | a complete copy is kept and never written again. An incomplete one is thrown away, and a new one gets a new ID |
+| 4. Vault | Rust imports the phrase. The core makes the password (new; desktop's host makes it today, `desktop:quick-unlock.js:346`) and stores it for opening in the same step | if the vault opens and gives the recorded address, it continues. A cancelled or failed prompt only means: ask again later. The vault is made again only when its key is gone for good **and** the copy still gives the recorded address. A vault that no record explains is never touched |
 | 5. Other data | wallets, permissions, Swarm data, payments ([below](#the-other-stores)), each read back and compared | repeats the ones not marked complete |
-| 6. Verify | restart the engine, open with Face ID, compare all addresses with the old phrase, read a second time | verifies again |
+| 6. Verify | restart the engine, open the vault, compare all addresses with the phrase in the copy, read a second time | verifies again |
 | 7. Done | recorded, once every file and folder is safely on disk (the core says when it isn't: `durable: false`) | |
 | 8. Clean up | delete old copies that are no longer needed | tries again at each start |
 
+- **"Open"** means Face ID or the passcode, or no prompt at all on a phone without a passcode ([below](#opening-the-new-vault)). That holds in every step.
 - **When:** at the first unlock in the new build. One Face ID prompt, or two if iOS doesn't let the check in step 6 reuse the first one.
 - **Who:** a small importer in Rust, in freedom-mobile-ffi. **The phrase never reaches Swift:** the core returns it today when it creates a wallet (`core:crates/freedom-cored/src/vault.rs:3860-3877`), so on phones it needs a form of create, restore and recovery that answers with addresses only (C4). Swift still handles words the user types in, and shows the phrase when the user asks for it.
 - **On a mismatch or an unreadable item:** stop, keep everything old, tell the user, offer to try again.
+- **Until it is done,** the old data is read-only. Connecting a site, publishing and buying storage wait for it.
 - **Step 8** deletes the old copy of a device-only wallet, because its new copy is on the same phone. The old synced copy stays.
 - **There is no way back to the old vault:** its code is gone in this version. Until the record says "done", the app offers only to continue the import.
 
 #### Independent checks
 
-Comparing a phrase with itself proves little, so step 6 also looks at addresses the old app wrote down.
+Comparing a phrase with itself proves little, so step 6 also looks at addresses the old app wrote down. It stops only on a proven conflict: the new vault gives another address than the old phrase.
 
 | Old record | Meaning |
 |---|---|
-| Permissions given to the active wallet | must match one of the phrase's wallets. If none does: stop |
-| The Bee node's address | a match confirms the phrase. A difference proves nothing, because the node may never have been the wallet's ([below](#the-nodes-identities-come-first)) |
-| Nothing recorded (a fresh restore) | fine, but said so in the log |
-| Permissions or payments of an earlier wallet | unrelated: not imported as permissions; payments are kept as history |
+| Permissions given to the active wallet, the Bee node's address | a match confirms the phrase, and the app logs it. A difference proves nothing: a permission doesn't say which wallet setup it comes from (`app:Wallet/Permissions/DappPermission.swift:8-12`), and the node may never have been the wallet's. Such a permission isn't imported; the site asks again |
+| Payments of an earlier wallet | kept as history |
+| Nothing recorded (a fresh restore) | fine, and logged |
 
 #### Opening the new vault
 
@@ -285,7 +288,7 @@ The nodes start before the first unlock, and exist without a wallet. So their ke
 - **Kept exactly:** Bee's key and nonce, Radicle's key and folder, whether or not they belong to the wallet.
 - **Sealed again** in Rust for this phone only, without a prompt. The old file and item are deleted only after the node reports the same Bee address, overlay and storage batches, or the same Radicle ID.
 - **A node whose key isn't the wallet's** (an anonymous node, or a switch that was interrupted) keeps running as it is. Changing it is offered to the user, because its storage and funds belong to the old key.
-- **Wiping or replacing a wallet** stops the nodes first, cancels starts that are waiting, and deletes their sealed keys before anything restarts.
+- **Wiping or replacing a wallet** stops the nodes first, cancels starts that are waiting, and deletes the sealed keys that belong to that wallet. A node with a key of its own keeps it: it may be the only one.
 - **Trap:** a missing `BeePassword` Keychain item makes the app wipe the Swarm folder (`app:FreedomApp.swift:703-712`). That check goes in the same change as the item.
 
 #### The other stores
@@ -296,17 +299,17 @@ Each is read on its own, not by walking through the permissions: feeds and stora
 |---|---|
 | Wallets | every index ever used, hidden ones too, with order, names and the active one. Each address is derived and compared. The core allows 1,000 wallets and names of 32 characters; longer names are shortened |
 | Site permissions | bound by address. One for an address that isn't a wallet of this phrase isn't imported; that site asks again. Disconnected sites stay disconnected |
-| Feeds | site, name, topic, owner, manifest, times, and **which of the two key schemes** made them: an old feed's number is not a new one's, and mixing them changes the owner (`app:Swarm/Feeds/SwarmFeedIdentity.swift:69-86`, `core:crates/fc-swarm-provider/src/stores/feeds.rs:4-34`). Each owner is derived again and compared |
+| Feeds | site, name, topic, owner, manifest, times, and **which of the three kinds of key** signs them: the old per-site number, the new one, or the Bee wallet. Mixing them up changes the owner (`app:Swarm/Feeds/SwarmFeedIdentity.swift:69-86`, `core:crates/fc-swarm-provider/src/stores/feeds.rs:4-34`). Each owner is derived again and compared |
 | Storage claims | every batch, also those of disconnected sites. An unreadable file stops the import; it is never an empty one (`app:Swarm/Storage/SwarmStorageClaimStore.swift:98-108`) |
 | Payments | all rows with their state. Pending ones are checked again on chain |
 | Published sites | history and manifests, also those detached from their site |
 | Radicle permissions | imported. Writes ask again, because the core has one permission per kind of write |
 | "Always allow" rules | not imported ([defaults](#11-decisions)) |
 
-- **The old data stays readable** until the import is done, however many times the app starts without an unlock. It shares one database with tabs and bookmarks (`app:FreedomApp.swift:54-59`), so the old tables are removed one release later.
-- **After reinstalling from the phrase alone,** wallets and new-style feeds come back. Old-style feeds and storage claims don't: only the phone knows which number belongs to which site. Same as today.
+- **The old data stays readable** until the import is done, however many times the app starts without an unlock. It shares one database with tabs and bookmarks (`app:FreedomApp.swift:54-59`), so the old tables, and the code that reads them, stay until this phone's import is done. A user may skip the version that brought it, or not open the wallet for months.
+- **After reinstalling from the phrase alone,** the main wallet comes back, and every key can be derived again. The lists don't come back, because only the phone has them: further wallets, connected sites, feeds with their names and manifests, storage claims, history. Same as today.
 
-The old Swift vault code is deleted in this release. Only the Rust reader for old copies remains, because old devices may still write them.
+The old Swift vault code is deleted in this release. The Rust reader for old copies remains, because old devices may still write them.
 
 ---
 
@@ -336,7 +339,7 @@ Each needs its design amendment merged first, then the code. Every pull request 
 
 - The core's page requests read the chain for estimates and fees (`core:crates/freedom-cored/src/chain.rs:90-114`), so chain data can't come last.
 - When the vault moves, Swift has no keys left. Everything that signs has to move with it, including `window.swarm`, the node identities and OpenLV. "Vault first, signing later" would need a key export in between, which the rules forbid.
-- The core signs for a page only on an answer to its own prompt (`core:crates/fc-protocol/src/methods.rs:331-334`, `core:crates/fc-approval/src/kind.rs:83-97`). So the old approval screens can't be kept on top of the new vault, and **M2 and M3 switch over together**. They stay separate as steps of the work.
+- The core signs for a page only on an answer to its own prompt, or under an "Always allow" rule it keeps itself (`core:crates/fc-protocol/src/methods.rs:331-334`, `core:crates/fc-approval/src/kind.rs:83-97`). So the old approval screens can't be kept on top of the new vault, and **M2 and M3 switch over together**. They stay separate as steps of the work.
 
 ### Branches
 
@@ -365,18 +368,18 @@ C1, F1, F2. Nothing changes for users, except that Ant, freedom-ipfs and Radicle
 
 C2, C3 and the Swift adapters. No keys involved, and the largest deletion.
 
-- **Users get:** honest trust labels, names that need two providers, code and storage reads proven by Myotis.
+- **Users get:** honest trust labels, names checked by two providers wherever two can answer, code and storage reads proven by Myotis.
 - **Proof:** `chain-replay.json` (345 scenarios) and `naming-replay.json` (202) replayed through the real Swift adapters, as desktop does. Added cases: only an own server configured, a single provider, no provider, private tabs, and calls that end after their time limit.
 - **Sending** isn't part of it. Swift keeps its own way to send until the switch.
 - **Ant's log scan** follows the core's order: the quorum, then one server. Ant's own direct route is removed.
-- **Deleted:** the naming and chain files in section 3, with tests converted.
+- **Deleted:** the naming and chain files in section 3, with tests converted. What sending still needs stays until the switch: broadcast and its path through the router (`app:Wallet/RPC/WalletRPC.swift:198-199`, `app:Wallet/RPC/ChainDataRouter.swift:319`).
 
 ### M2. The wallet's keys
 
 C4, C5, C6, C7, C9, F3, F4, F5.
 
 - **Moves:** vault, its backup, derivation, accounts, the wallet's own signing, `window.swarm`, Bee and Radicle keys, OpenLV signing, and the [import](#7-existing-installs).
-- **Between M2 and M3,** builds of the integration branch refuse signatures and sends that a page asks for. Nobody but us gets those builds.
+- **Between M2 and M3,** builds of the integration branch refuse signatures and sends that a page asks for through `window.ethereum`. `window.swarm` works, because its rules are the core's already in M2. Nobody but us gets those builds.
 - **Swarm** switches with its permissions and its data in one step (`grant_moved: swarm` and `store_moved: swarm_stores`).
 - **Proof:**
   - `keys.json`, `identity-formats.json`, `signing.json`, `stores.json` and `swarm-grammar.json` pass in-process; `swarm.json` and `streams.json` pass through the Swift bridge;
