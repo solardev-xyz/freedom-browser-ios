@@ -10,6 +10,8 @@ import XCTest
 private final class Moving: ENSResolving {
     var asked: [String] = []
     var codecs: [ENSContentCodec] = []
+    /// Which answers are verified.
+    var verified = [1]
     var whileAsked: (() async -> Void)?
     /// From now on it is the same answer.
     var isResting = false
@@ -24,18 +26,44 @@ private final class Moving: ENSResolving {
         if !isResting { count += 1 }
         let count = count
         await whileAsked?()
-        let codec = codecs.isEmpty ? .bzz : codecs.removeFirst()
+        // As the engine writes it.
+        let name = name.lowercased().precomposedStringWithCompatibilityMapping
+        // A DNS name's site is an IPNS key.
+        let key = name.hasSuffix(".example") ? "k51key\(count)" : nil
+        let codec = key != nil ? .ipns : codecs.isEmpty ? .bzz : codecs.removeFirst()
         var page = URLComponents()
-        (page.scheme, page.host) = (codec.scheme, name.lowercased())
+        (page.scheme, page.host) = (codec.scheme, key ?? name)
         return ENSResolvedContent(
-            name: name.lowercased(), uri: page.url!, contentRef: Self.content(count),
+            name: name, uri: page.url!, contentRef: key ?? Self.content(count),
             codec: codec,
             trust: ENSTrust(
-                level: count == 1 ? .verified : .unverified, method: .quorum, block: nil,
+                level: verified.contains(count) ? .verified : .unverified, method: .quorum, block: nil,
                 agreed: [], dissented: [], queried: [], k: 3, m: 2
             )
         )
     }
+}
+
+/// Holds a lookup up until it is told otherwise, once.
+@MainActor
+private final class Pause {
+    private(set) var isOn = false
+    private var isOver = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !isOver else { return }
+        isOn = true
+        await withCheckedContinuation { waiting.append($0) }
+    }
+
+    func end() {
+        isOver = true
+        waiting.forEach { $0.resume() }
+        waiting = []
+    }
+
+    nonisolated deinit {}
 }
 
 /// A page, what it loads and its shield rest on one answer.
@@ -98,21 +126,14 @@ final class PageNameTests: XCTestCase {
     func testAPageAskedForEarlyWaits() async throws {
         let view = WKWebView()
         page.show(in: view)
-        let isAsked = expectation(description: "asked")
-        var goOn: CheckedContinuation<Void, Never>?
-        resolver.whileAsked = {
-            await withCheckedContinuation {
-                goOn = $0
-                isAsked.fulfill()
-            }
-        }
+        let pause = Pause()
+        resolver.whileAsked = { await pause.wait() }
         let visit = page.lookUp("site.eth")
         page.goesBack(to: visit, in: view)
-        await fulfillment(of: [isAsked], timeout: 5)
         let early = Task { try await served("site.eth", asPage: true, in: view) }
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertNil(visit.outcome)
-        goOn?.resume()
+        pause.end()
         let seen = try await early.value
         XCTAssertEqual([seen.contentRef, visit.content?.contentRef], [Moving.content(1), Moving.content(1)])
         XCTAssertEqual(resolver.asked, ["site.eth"])
@@ -292,7 +313,8 @@ final class NamedPageTabTests: XCTestCase {
         override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
         override func startLoading() {
             let content = request.url!.pathComponents.dropFirst(2).first ?? ""
-            if request.url!.lastPathComponent == "slow" { return }
+            let page = request.url!.lastPathComponent
+            if page == "slow" || page == "slow-again" && content != Moving.content(1) { return }
             let response = HTTPURLResponse(
                 url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/html"]
             )!
@@ -474,6 +496,59 @@ final class NamedPageTabTests: XCTestCase {
         XCTAssertNil(tab.currentTrust)
     }
 
+    /// The page is there again, but the user has asked for another one.
+    func testWhatIsAskedForLastGoesFirst() async throws {
+        await openTwo()
+        settings.blockUnverifiedEns = true
+        for wants in [false, true] {
+            let pause = Pause()
+            resolver.whileAsked = { await pause.wait() }
+            tab.goBack()
+            await until("back") { pause.isOn && $0.webView.url?.host() == "site.eth" && !$0.webView.isLoading }
+            resolver.whileAsked = nil
+            open("third.eth")
+            await until("a gate") { $0.pendingGate != nil }
+            let gate = tab.pendingGate
+            pause.end()
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertEqual(tab.pendingGate, gate)
+            guard wants else {
+                // Now it is that page's turn.
+                tab.dismissGate()
+                XCTAssertNotNil(tab.pendingGate)
+                XCTAssertNotEqual(tab.pendingGate, gate)
+                XCTAssertEqual(tab.webView.url?.host(), "site.eth")
+                tab.dismissGate()
+                await until("other") { $0.webView.url?.host() == "other.eth" && !$0.webView.isLoading }
+                continue
+            }
+            tab.continuePastGate()
+            await until("third") { $0.webView.url?.host() == "third.eth" && !$0.webView.isLoading }
+            XCTAssertNil(tab.pendingGate)
+            XCTAssertEqual(tab.currentTrust?.level, .unverified)
+        }
+    }
+
+    /// Whoever refuses a page that came back is taken to the one they left
+    /// for it, and home if they refuse that too.
+    func testAPageThatIsRefused() async throws {
+        open("first.eth")
+        await shows("bzz://first.eth/", 1)
+        open("site.eth")
+        await shows("bzz://site.eth/", 2)
+        open("other.eth")
+        await shows("bzz://other.eth/", 3)
+        settings.blockUnverifiedEns = true
+        tab.goBack()
+        await until("a gate") { $0.pendingGate != nil }
+        XCTAssertEqual(tab.webView.url?.host(), "site.eth")
+        tab.dismissGate()
+        await until("the same again") { $0.pendingGate != nil && $0.webView.url?.host() == "other.eth" }
+        XCTAssertTrue(tab.hasNavigated)
+        tab.dismissGate()
+        XCTAssertFalse(tab.hasNavigated)
+    }
+
     /// The gate a new visit gets, over the page.
     func testAPageThatComesBackUnverified() async throws {
         await openTwo()
@@ -549,14 +624,138 @@ final class NamedPageTabTests: XCTestCase {
     func testAPageThatNeverComes() async throws {
         open("site.eth")
         await shows("bzz://site.eth/", 1)
-        open("site.eth", "/slow")
-        await until("on its way") { $0.webView.url?.path() == "/slow" && $0.currentTrust?.level == .unverified }
+        // It may be that another one is asked for before it is stopped.
+        for asksMore in [false, true] {
+            open("site.eth", "/slow")
+            await until("on its way") { $0.webView.url?.path() == "/slow" && $0.isLoading }
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertNil(tab.currentTrust, "the old page is still there, under the new address")
+            let pause = Pause()
+            if asksMore {
+                resolver.whileAsked = { await pause.wait() }
+                open("other.eth")
+                await until("asked") { _ in pause.isOn }
+            }
+            tab.stop()
+            await until("stopped") { $0.webView.url?.path() == "/" && $0.currentTrust != nil }
+            pause.end()
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(tab.currentTrust?.level, .verified, "about the page that is still there")
+            XCTAssertEqual(tab.displayURL?.absoluteString, "bzz://site.eth/")
+            let part = try await part()
+            XCTAssertEqual(part, Moving.content(1))
+        }
+    }
+
+    /// Until the new page is there, the address is about both.
+    func testAPageThatTakesItsOwnPlace() async throws {
+        resolver.verified = [2]
+        open("site.eth", "/slow-again")
+        await shows("bzz://site.eth/slow-again", 1)
+        XCTAssertEqual(tab.currentTrust?.level, .unverified)
+        tab.reload()
+        await until("on its way") { _ in self.resolver.asked.count == 2 && self.tab.ensStatus == .idle }
         try await Task.sleep(for: .milliseconds(200))
+        let old = await text()
+        XCTAssertEqual(old, Moving.content(1))
+        XCTAssertNil(tab.currentTrust)
         tab.stop()
-        await until("stopped") { $0.webView.url?.path() == "/" && $0.currentTrust != nil }
-        XCTAssertEqual(tab.currentTrust?.level, .verified, "about the page that is still there")
+        await until("stopped") { $0.currentTrust != nil }
+        XCTAssertEqual(tab.currentTrust?.level, .unverified)
+    }
+
+    /// WebKit doesn't load a page for a place in the one it has.
+    func testAPlaceInThePage() async throws {
+        resolver.verified = [2]
+        open("site.eth")
+        await shows("bzz://site.eth/", 1)
+        XCTAssertEqual(tab.currentTrust?.level, .unverified)
+        for blocks in [false, true] {
+            settings.blockUnverifiedEns = blocks
+            let content = blocks ? 3 : 2
+            open("site.eth", "/#\(content)")
+            if blocks {
+                await until("a gate") { $0.pendingGate != nil }
+                tab.continuePastGate()
+            }
+            await shows("bzz://site.eth/#\(content)", content)
+            XCTAssertEqual(tab.currentTrust?.level, blocks ? .unverified : .verified)
+            let part = try await part()
+            XCTAssertEqual(part, Moving.content(content))
+        }
+        // The same site: the page stays, and is as sure as the new answer.
+        settings.blockUnverifiedEns = false
+        resolver.isResting = true
+        resolver.verified = [3]
+        await script("window.isKept = true")
+        open("site.eth", "/#place")
+        await shows("bzz://site.eth/#place", 3)
+        await until("sure") { $0.currentTrust?.level == .verified }
+        let isKept = try? await tab.webView.evaluateJavaScript("window.isKept === true") as? Bool
+        XCTAssertEqual(isKept, true)
+        // A page's own link to one changes nothing.
+        await script("location.hash = 'more'")
+        await shows("bzz://site.eth/#more", 3)
+        XCTAssertEqual(tab.currentTrust?.level, .verified)
+        XCTAssertEqual(resolver.asked.count, 4)
+    }
+
+    /// Typed in another way than it is written.
+    func testANameThatIsWrittenAnotherWay() async throws {
+        tab.navigate(to: try XCTUnwrap(BrowserURL.parse("\u{FF33}ite.eth/")))
+        await shows("bzz://site.eth/", 1)
         let part = try await part()
         XCTAssertEqual(part, Moving.content(1))
+        XCTAssertEqual(tab.currentTrust?.level, .verified)
+        XCTAssertEqual(resolver.asked.count, 1)
+    }
+
+    /// The address has the key, and not the name that led there.
+    func testAKeyThatChanges() async throws {
+        final class Keys: NSObject, WKURLSchemeHandler {
+            func webView(_: WKWebView, start task: WKURLSchemeTask) {
+                let url = task.request.url!
+                task.didReceive(URLResponse(url: url, mimeType: "text/html", expectedContentLength: 2, textEncodingName: nil))
+                task.didReceive(Data("ok".utf8))
+                task.didFinish()
+            }
+            func webView(_: WKWebView, stop _: WKURLSchemeTask) {}
+        }
+        tab.stop()
+        let configuration = WKWebViewConfiguration()
+        configuration.setURLSchemeHandler(Keys(), forURLScheme: "ipns")
+        configuration.setURLSchemeHandler(BzzSchemeHandler(ensResolver: resolver), forURLScheme: "bzz")
+        tab = makeTab(configuration, false)
+        func isThere(_ address: String, line: UInt = #line) async {
+            await until(address, line: line) { $0.webView.url?.absoluteString == address && !$0.webView.isLoading }
+        }
+        open("docs.example", "/page")
+        await isThere("ipns://k51key1/page")
+        XCTAssertEqual(tab.currentTrust?.level, .verified)
+        open("site.eth")
+        await shows("bzz://site.eth/", 2)
+        // It has another one by now. The page is what its address says, and
+        // that is all.
+        tab.goBack()
+        await isThere("ipns://k51key1/page")
+        await until("asked") { _ in self.resolver.asked.count == 3 }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(tab.currentTrust)
+        XCTAssertNil(tab.pendingGate)
+        await script("location.href = '/next'")
+        await isThere("ipns://k51key1/next")
+        XCTAssertNil(tab.currentTrust)
+        // The name leads to its new place.
+        tab.reload()
+        await isThere("ipns://k51key4/next")
+        XCTAssertEqual(tab.currentTrust?.level, .unverified)
+        XCTAssertEqual(resolver.asked, ["docs.example", "site.eth", "docs.example", "docs.example"])
+        // The key itself has no name.
+        tab.navigate(to: .ipns(URL(string: "ipns://k51key4/next")!))
+        await until("asked for by its key") { $0.currentTrust == nil && !$0.webView.isLoading }
+        tab.reload()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(resolver.asked.count, 4)
     }
 
     /// The same page under other addresses.

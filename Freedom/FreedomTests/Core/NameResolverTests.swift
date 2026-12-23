@@ -203,6 +203,16 @@ final class NameResolverTests: XCTestCase {
         }
     }
 
+    /// The way it was typed isn't always the way it is written.
+    func testANameIsReturnedAsItIsWritten() async throws {
+        network.scenario = "ccip-fast-gateway"
+        use(["https://a.example"])
+        let typed = try XCTUnwrap(BrowserURL.parse("\u{FF36}italik.eth/")?.name)
+        XCTAssertNotEqual(typed, "vitalik.eth")
+        let content = try await resolver.resolveContent(typed)
+        XCTAssertEqual([content.name, content.uri.nameHost], ["vitalik.eth", "vitalik.eth"])
+    }
+
     // MARK: - Gateways
 
     func testANameThatNeedsAGateway() async throws {
@@ -231,10 +241,15 @@ final class NameResolverTests: XCTestCase {
         // Another failure keeps its own reason.
         network.scenario = "none"
         resolver.invalidate()
-        do {
-            _ = try await resolver.resolveContent("vitalik.eth")
-            XCTFail("found")
-        } catch ENSResolutionError.failed {}
+        for name in ["vitalik.eth", "ab--cd.eth", "alice.tez"] {
+            do {
+                _ = try await resolver.resolveContent(name)
+                XCTFail("found")
+            } catch {
+                let shown = ENSErrorFormatting.describe(error)
+                XCTAssertFalse(shown.contains("CCIP-Read"), shown)
+            }
+        }
 
         stack.settings.enableCcipRead = true
         network.scenario = "ccip-fast-gateway"

@@ -78,7 +78,11 @@ final class CoreShell {
                 return try await self.prove(ask, for: endpoints)
             },
             // Only a head start for a page's content. The app has none.
-            "shell.prefetch": { _ in CoreSession.Nothing() },
+            "shell.prefetch": { request in
+                let ask: PrefetchAsk = try request.params()
+                guard endpoints.isCurrent(ask.generations, in: \.ens) else { throw CoreRefusal.staleGeneration }
+                return CoreSession.Nothing()
+            },
         ]
     }
 
@@ -110,6 +114,10 @@ nonisolated private struct TezosAsk: Decodable {
 nonisolated private struct GatewayAsk: Decodable {
     let url, method: String
     let body: String?
+    let generations: NamingGenerations?
+}
+
+nonisolated private struct PrefetchAsk: Decodable {
     let generations: NamingGenerations?
 }
 

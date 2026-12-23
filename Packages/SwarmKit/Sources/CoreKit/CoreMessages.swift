@@ -220,8 +220,14 @@ struct CoreMembers {
         mutating func string() throws -> Range<Int> {
             try pass("\"")
             let start = at - 1
+            // Where it ends, unless that quote turns out to be escaped.
+            var end = at
             while true {
-                guard let quote = find(UInt8(ascii: "\""), before: bytes.count) else { throw CoreMalformed() }
+                if end <= at {
+                    guard let quote = find(UInt8(ascii: "\""), before: bytes.count) else { throw CoreMalformed() }
+                    end = quote
+                }
+                let quote = end
                 guard let escape = find(UInt8(ascii: "\\"), before: quote) else {
                     try checkPlain(at..<quote)
                     at = quote + 1

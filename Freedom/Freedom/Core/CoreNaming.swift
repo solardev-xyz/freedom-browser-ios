@@ -215,6 +215,8 @@ final class CoreNaming {
             }
             // A change made meanwhile may have been too late for it.
             try await told.telling.settle(by: end) { due(for: told) }
+            try Task.checkCancellation()
+            guard ContinuousClock.now < end else { throw CoreTimeout() }
             guard run.endpoints.generations.isNewer(than: basis?.generations(for: system)) else {
                 let endpoints = run.endpoints
                 return Answer(result: try result.get()) { server in

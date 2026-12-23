@@ -13,13 +13,15 @@ final class PageName {
     /// name share it.
     @MainActor
     final class Visit {
+        /// As it was asked for, which isn't always how it is written: the
+        /// answer has that.
         let name: String
         /// What the lookup said. Nil while it runs.
         private(set) var outcome: Result<NameResolution, Error>?
-        /// What the shield says about the page. Nil until it is sure that the
-        /// page is what the name leads to, and may be shown.
+        /// What the shield says about the page. Nil until it is there, is
+        /// what the name leads to, and may be shown.
         var verdict: ENSTrust?
-        /// The user wants the page, although its answer isn't verified.
+        /// The page may be shown, even if its answer isn't verified.
         var isWanted = false
         /// The page came back as something else, and was asked for again.
         var isLoadedAgain = false
@@ -61,24 +63,32 @@ final class PageName {
             guard let url else { return false }
             // Until it is known where it leads.
             guard outcome != nil else { return url.nameHost == name }
-            guard let page = content?.uri else { return false }
-            return url.scheme?.lowercased() == page.scheme?.lowercased() && url.nameHost == page.nameHost
+            return content?.covers(url) ?? false
         }
 
-        /// A DNS name's IPNS key takes its place in the address, which then
-        /// says itself what the page is made of.
-        fileprivate var isKey: Bool { content.map { $0.uri.nameHost != name } ?? false }
+        /// Whether it is about `name`, however that was typed.
+        func isAbout(_ name: String?) -> Bool {
+            guard let content else { return name == self.name }
+            return name == content.name || name == content.uri.nameHost
+        }
     }
 
     private struct Page {
         var visit: Visit?
         /// What it is made of, where that is known.
         var made: ENSResolvedContent?
+        /// Where the tab sends WebKit without a name.
+        var address: URL?
         var navigation: WKNavigation?
+        /// Its place in the history, and the one Back or Forward left for it.
+        var item, left: WKBackForwardListItem?
 
-        init(_ visit: Visit? = nil) {
-            self.visit = visit
-            if let visit, visit.isKey { made = visit.content }
+        /// The page's own answer, where its address is an IPNS key. That says
+        /// itself what the page is made of, but not which name led there.
+        var key: ENSResolvedContent? { made.flatMap { $0.isKey ? $0 : nil } }
+
+        func leads(to url: URL) -> Bool {
+            address?.isBeside(url) == true || visit?.covers(url) == true || key?.covers(url) == true
         }
     }
 
@@ -98,12 +108,24 @@ final class PageName {
     // MARK: - From page to page
 
     /// The tab loads what `visit` leads to.
-    func bring(_ visit: Visit) { coming = Page(visit) }
+    func bring(_ visit: Visit) {
+        coming = Page(visit: visit, made: visit.content.flatMap { $0.isKey ? $0 : nil })
+    }
+
+    /// The tab loads `url`, which no name led to.
+    func bring(_ url: URL) { coming = Page(address: url) }
+
+    /// The tab wants what `visit` leads to, at a place in the page that is
+    /// shown. Whether that is still the same one is for the tab to see.
+    func keeps(for visit: Visit) {
+        coming = nil
+        shown.visit = visit
+    }
 
     /// WebKit is about to load `url`: the tab wants it, or a page does.
     func goes(to url: URL) {
-        guard coming?.visit?.covers(url) != true else { return }
-        coming = Page(shown.visit?.covers(url) == true ? shown.visit : nil)
+        guard coming?.leads(to: url) != true else { return }
+        coming = shown.leads(to: url) ? Page(visit: shown.visit, made: shown.key, address: shown.address) : Page()
     }
 
     /// WebKit is about to load a page that stands for itself.
@@ -112,38 +134,65 @@ final class PageName {
     /// WebKit goes back or forward to its current item, a page `visit` is
     /// about.
     func goesBack(to visit: Visit, in webView: WKWebView) {
-        coming = Page(visit)
-        coming?.made = webView.backForwardList.currentItem.flatMap(history.object(forKey:))?.made
+        let item = webView.backForwardList.currentItem
+        coming = Page(visit: visit, made: item.flatMap(history.object(forKey:))?.made)
+        // Whoever refuses this one too doesn't want the one before again.
+        if shown.item !== refused { coming?.left = shown.item }
+        refused = nil
     }
 
     func starts(_ navigation: WKNavigation?) { coming?.navigation = navigation }
 
     /// `navigation` came to nothing. False if it isn't the latest.
-    func stays(after navigation: WKNavigation?) -> Bool {
+    func stays(after navigation: WKNavigation?, in webView: WKWebView) -> Bool {
         guard let coming, coming.navigation === navigation else { return false }
         self.coming = nil
+        moves(in: webView)
         return true
+    }
+
+    /// The tab wants no other page. One that has begun to load says itself
+    /// when it is over.
+    func stops() {
+        if coming?.navigation == nil { coming = nil }
     }
 
     /// The page is there.
     func arrives(in webView: WKWebView) {
         shown = coming ?? Page()
         coming = nil
-        guard let item = webView.backForwardList.currentItem else { return }
+        shown.item = webView.backForwardList.currentItem
+        guard let item = shown.item else { return }
         history.setObject(Record(shown), forKey: item)
     }
 
     /// The page that is shown has another address now.
     func moves(in webView: WKWebView) {
-        guard coming == nil, let item = webView.backForwardList.currentItem,
-              history.object(forKey: item) == nil, shown.visit?.covers(item.url) == true else { return }
+        guard coming == nil, let item = webView.backForwardList.currentItem else { return }
+        shown.item = item
+        guard history.object(forKey: item) == nil, shown.leads(to: item.url) else { return }
         history.setObject(Record(shown), forKey: item)
     }
 
+    /// The user doesn't want the page that came back. Returns the one they
+    /// left for it.
+    func refuses(in webView: WKWebView) -> WKBackForwardListItem? {
+        let list = webView.backForwardList
+        guard let left = shown.left, (list.backList + list.forwardList).contains(left) else { return nil }
+        refused = shown.item
+        return left
+    }
+
+    private var refused: WKBackForwardListItem?
+
     // MARK: - What the tab wants to know
 
-    /// What the shield says: about the page on its way, if there is one.
-    var verdict: ENSTrust? { (coming ?? shown).visit?.verdict }
+    /// What the shield says about the page that is shown. Nothing while
+    /// another one is on its way, whose address the tab already has.
+    var verdict: ENSTrust? {
+        guard coming == nil || coming?.visit === shown.visit else { return nil }
+        return shown.visit?.verdict
+    }
 
     /// The visit the page that is shown belongs to.
     var visit: Visit? { shown.visit }
@@ -161,10 +210,11 @@ final class PageName {
         return made.isSame(as: content)
     }
 
-    /// The name that led to `url` where the address doesn't have it.
+    /// The name that led to `url` where the address doesn't have it, wherever
+    /// that leads by now.
     func name(behind url: URL) -> String? {
-        guard let visit = shown.visit, visit.isKey, visit.covers(url) else { return nil }
-        return visit.name
+        guard let key = shown.key, key.covers(url) else { return nil }
+        return key.name
     }
 
     /// The same for the page WebKit is about to go back or forward to.
@@ -187,16 +237,14 @@ final class PageName {
         of name: String, for request: URLRequest, in webView: WKWebView, else resolver: any ENSResolving
     ) async throws -> ENSResolvedContent {
         let tab = tabs.object(forKey: webView)
-        if request.url == request.mainDocumentURL, let visit = tab?.coming?.visit, visit.name == name {
+        if request.url == request.mainDocumentURL, let visit = tab?.coming?.visit, visit.isAbout(name) {
             let content = try await visit.site()
             if tab?.coming?.visit === visit { tab?.coming?.made = content }
             return content
         }
-        guard let page = tab?.shown, let visit = page.visit, visit.name == name else {
-            return try await resolver.resolveContent(name)
-        }
-        if let made = page.made { return made }
-        return try await visit.site()
+        if let made = tab?.shown.made, made.name == name || made.uri.nameHost == name { return made }
+        if let visit = tab?.shown.visit, visit.isAbout(name) { return try await visit.site() }
+        return try await resolver.resolveContent(name)
     }
 
     // MARK: - Pages that come back
@@ -208,7 +256,10 @@ final class PageName {
         let name: String?
         let made: ENSResolvedContent?
 
-        init(_ page: Page) { (name, made) = (page.visit?.name, page.made) }
+        init(_ page: Page) {
+            made = page.made
+            name = made?.name ?? page.visit?.content?.name ?? page.visit?.name
+        }
 
         nonisolated deinit {}
     }
@@ -216,7 +267,20 @@ final class PageName {
     private let history = NSMapTable<WKBackForwardListItem, Record>.weakToStrongObjects()
 }
 
+private extension URL {
+    /// Under the same name, or key.
+    func isBeside(_ other: URL) -> Bool {
+        scheme?.lowercased() == other.scheme?.lowercased() && nameHost == other.nameHost
+    }
+}
+
 private extension ENSResolvedContent {
+    /// A DNS name is loaded by its content's key, which then stands in the
+    /// address.
+    var isKey: Bool { codec == .ipns && uri.ensName == nil }
+
+    func covers(_ url: URL) -> Bool { uri.isBeside(url) }
+
     /// The same site, whoever vouches for it.
     func isSame(as other: Self) -> Bool {
         (uri, contentRef, codec, basePath) == (other.uri, other.contentRef, other.codec, other.basePath)

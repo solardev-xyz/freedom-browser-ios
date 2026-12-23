@@ -252,7 +252,9 @@ final class NameResolver: ENSResolving {
         // want any asked.
         guard !settings.enableCcipRead else { return .failed(message) }
         if message.contains("CCIP gateways") { return .notFound(.ccipDisabled) }
-        // From one server alone, the engine doesn't even say that.
+        // Of servers that all failed, it doesn't even say how.
+        guard message.hasPrefix("No enabled name-resolution method") || message.contains("RPC providers failed for")
+        else { return .failed(message) }
         return .failed("\(message). It may need an offchain gateway (CCIP-Read), which is off in Settings → Advanced")
     }
 

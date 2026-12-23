@@ -526,6 +526,39 @@ final class CoreSessionTests: XCTestCase {
         try await assertAnswers(session, engine)
     }
 
+    /// The answer comes in time, and then the settings take too long to read.
+    @MainActor
+    func testALookupThatIsSettledTooLate() async throws {
+        let engine = ScriptedEngine()
+        let session = try await engine.session()
+        let stack = try ChainStackBundle()
+        var isAnswered = false
+        let naming = CoreNaming(
+            runtime: CoreRuntime { _ in session },
+            configure: {
+                if isAnswered { Thread.sleep(forTimeInterval: 1.2) }
+                return NameResolver.configuration(settings: stack.settings, chains: stack.chainStore, endpoints: $0)
+            },
+            availability: { .init(ready: false, enabled: false) }, deadline: .seconds(1)
+        )
+        nonisolated struct Subject: Encodable { let name = "site.eth" }
+        let caller = Task { () -> CoreNaming.Answer<Nothing> in
+            try await naming.lookup("naming.resolve_content", Subject(), in: .ens)
+        }
+        engine.answer(try await engine.request("naming.configure"), #""result":{"ens":1,"tezos":1,"lifecycle":1}"#)
+        engine.answer(try await engine.request("naming.availability"), #""result":{"lifecycle":2}"#)
+        let id = try await engine.request("naming.resolve_content")
+        isAnswered = true
+        engine.answer(id, #""result":{"generations":{"ens":1,"tezos":1,"lifecycle":2},"attempts":1,"result":{}}"#)
+        do {
+            _ = try await caller.value
+            XCTFail("found")
+        } catch let failure as CoreNaming.Failure {
+            XCTAssertEqual(failure.message, CoreNaming.Failure.tookTooLong.message)
+        }
+        await session.close()
+    }
+
     func testAHangIsNoticed() async throws {
         let engine = ScriptedEngine(closes: false)
         let session = try await engine.session(tick: .milliseconds(2))
