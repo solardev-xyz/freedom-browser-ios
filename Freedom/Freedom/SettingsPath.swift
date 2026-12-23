@@ -32,7 +32,7 @@ enum SettingsPath: Hashable {
     /// One source of a chain's read order: its switch and options.
     case chainSource(Int, ChainSource)
     /// One method of the name-resolution order: its switch and options.
-    case ensMethod(ENSResolutionMethod)
+    case ensMethod(NameMethod)
 
     case chainlistSearch
     case addChainForm(AddChainForm.Prefill?)

@@ -153,7 +153,7 @@ final class MyotisChainSource: ChainDataSource {
         chainID >= 0 && node.isReady(chainId: UInt64(chainID))
     }
 
-    func evidenceLabel(chainID: Int) -> String { ENSResolver.myotisProviderLabel }
+    func evidenceLabel(chainID: Int) -> String { "embedded P2P light client" }
 
     func verifiedHead(chainID: Int) -> UInt64? {
         guard chainID >= 0, let hex = node.blockNumberHex(chainId: UInt64(chainID)) else { return nil }
@@ -312,11 +312,12 @@ final class MyotisChainSource: ChainDataSource {
 
 /// Prover-backed verified reads for chains Colibri supports (mainnet +
 /// Gnosis since 2.0.x). One `Colibri()` instance per chain, rebuilt when
-/// the prover settings change — same lifecycle as `ColibriENSClient`.
+/// the prover settings change.
 @MainActor
 final class ColibriChainSource: ChainDataSource {
     let sourceName = "colibri"
     let kind: ChainSource = .colibri
+    static let mainnetProver = "https://mainnet1.colibri-proof.tech"
     private static let supportedChains: Set<Int> = [1, 100]
     private static let servableMethods: Set<String> = ["eth_call", "eth_getBalance"]
 
@@ -367,10 +368,8 @@ final class ColibriChainSource: ChainDataSource {
         }
     }
 
-    /// Mirror of `ColibriENSClient.currentClient`, parameterized by
-    /// chain: each chain's policy may override the prover and the ZK
-    /// setting (mainnet's live in the ENS settings keys); an empty
-    /// override means the binding's per-chain defaults.
+    /// Each chain's policy may override the prover and the ZK setting; an
+    /// empty override means the binding's per-chain defaults.
     private func currentClient(chainID: Int) -> Colibri {
         let policy = chainStore.policy(forChainID: chainID)
         let key = "\(chainID)|\(provers(chainID: chainID))|\(policy.zkProof)"
@@ -391,7 +390,7 @@ final class ColibriChainSource: ChainDataSource {
         if let override = chainStore.policy(forChainID: chainID).trimmedProverURL {
             return [override]
         }
-        if chainID == 1 { return [ColibriENSClient.defaultProverURL] }
+        if chainID == 1 { return [ColibriChainSource.mainnetProver] }
         return Colibri.defaultProvers(for: UInt64(max(0, chainID)))
     }
 }

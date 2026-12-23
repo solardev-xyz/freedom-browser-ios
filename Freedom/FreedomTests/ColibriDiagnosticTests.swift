@@ -1,10 +1,9 @@
 import XCTest
 import Colibri
-import web3
 @testable import Freedom
 
 /// Diagnostic harness that logs the sub-requests Colibri's verifier
-/// emits for a UR.resolve `eth_call` (type + method + url + payload).
+/// emits for an `eth_call` (type + method + url + payload).
 /// Originally written to identify the `eth_getCode` / `eth_getProof`
 /// fetches that PAP mode routes through `eth_rpcs` — kept as a tool for
 /// inspecting verifier behavior across binding upgrades. Run via
@@ -36,15 +35,11 @@ final class ColibriDiagnosticTests: XCTestCase {
         let handler = LoggingHandler()
         client.requestHandler = handler
 
-        // UR.resolve(dnsEncode("vitalik.eth"), addr(namehash("vitalik.eth")))
-        let dns = try ENSNameEncoding.dnsEncode("vitalik.eth")
-        let inner = UniversalResolverABI.addrSelector + ENSNameEncoding.namehash("vitalik.eth")
-        let calldata = try UniversalResolverABI.encodeResolve(name: dns, callData: inner)
-        let paramsJSON = try JSONSerialization.data(withJSONObject: [
-            ["to": UniversalResolverABI.address.asString(), "data": calldata.web3.hexString],
-            "latest",
-        ])
-        let params = String(data: paramsJSON, encoding: .utf8) ?? "[]"
+        // USDC's balanceOf(vitalik.eth): a proxy, so two contracts' code.
+        let account = "000000000000000000000000d8da6bf26964af9d7eed9e03e53415d37aa96045"
+        let params = """
+            [{"to":"0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48","data":"0x70a08231\(account)"},"latest"]
+            """
 
         _ = try? await client.rpc(method: "eth_call", params: params)
 

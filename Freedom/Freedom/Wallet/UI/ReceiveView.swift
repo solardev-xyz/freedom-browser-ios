@@ -10,7 +10,7 @@ import web3
 @MainActor
 struct ReceiveView: View {
     @Environment(Vault.self) private var vault
-    @Environment(ENSResolver.self) private var ensResolver
+    @Environment(NameResolver.self) private var nameResolver
 
     @State private var address: String?
     @State private var primaryName: ENSReverseResolution = .none
@@ -74,7 +74,7 @@ struct ReceiveView: View {
         self.qrImage = Self.generateQR(content: derived)
         // ENS reverse runs in the background — we already show address
         // and QR, the name is purely additive.
-        if let result = try? await ensResolver.reverseResolve(address: EthereumAddress(derived)) {
+        if let result = try? await nameResolver.reverseResolve(address: EthereumAddress(derived)) {
             self.primaryName = result
         }
     }

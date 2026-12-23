@@ -71,9 +71,9 @@ private struct TrustDetailsSheet: View {
                 if isMyotis {
                     Section("Light Client") {
                         LabeledContent("Runs on", value: "this device")
-                        if trust.block.number > 0 {
+                        if let block = trust.block, block.number > 0 {
                             LabeledContent("Verified head") {
-                                Text("\(trust.block.number)").monospacedDigit()
+                                Text("\(block.number)").monospacedDigit()
                             }
                         }
                     }
@@ -96,19 +96,21 @@ private struct TrustDetailsSheet: View {
                         }
                     }
                 } else {
-                    Section("Pinned Block") {
-                        HStack {
-                            Text("Number")
-                            Spacer()
-                            Text("\(trust.block.number)").monospacedDigit()
-                        }
-                        HStack {
-                            Text("Hash")
-                            Spacer()
-                            Text(truncatedHash)
-                                .font(.caption).monospaced()
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
+                    if let block = trust.block {
+                        Section("Pinned Block") {
+                            HStack {
+                                Text("Number")
+                                Spacer()
+                                Text("\(block.number)").monospacedDigit()
+                            }
+                            HStack {
+                                Text("Hash")
+                                Spacer()
+                                Text(Self.truncated(block.hash))
+                                    .font(.caption).monospaced()
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
                         }
                     }
 
@@ -211,8 +213,7 @@ private struct TrustDetailsSheet: View {
             }
         }
         if isMyotis, trust.level == .verified {
-            // Like Colibri, the Myotis tier only ever mints `.verified`.
-            return "Resolved by this device's embedded Ethereum light client — Merkle-proven state anchored to beacon-chain finality, with no RPC provider or prover in the loop."
+            return "Resolved by this device's embedded Ethereum light client from proven state, with no RPC provider or prover in the loop. The block is attested by Ethereum's validators, not yet final."
         }
         if isColibri {
             switch trust.level {
@@ -236,9 +237,8 @@ private struct TrustDetailsSheet: View {
         }
     }
 
-    private var truncatedHash: String {
+    private static func truncated(_ hash: String) -> String {
         // Keep enough prefix to eyeball-distinguish, suffix for checksum sanity.
-        let hash = trust.block.hash
         guard hash.count > 20 else { return hash }
         return String(hash.prefix(10)) + "…" + String(hash.suffix(6))
     }

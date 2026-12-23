@@ -4,6 +4,9 @@ Verification date: 2026-09-18. Environment: iPhone 17 Pro simulator, iOS 26.3.
 Reference: [ENSv2 readiness guide](https://docs.ens.domains/web/ensv2-readiness/).
 Desktop counterpart: freedom-browser PR #352 and `docs/audits/ensv2/README.md` there.
 
+This is a record of that day. Since then freedom-core resolves names
+([ens-resolution.md](../ens-resolution.md)), and Colibri answers none.
+
 ## What changed (branch `feat/ensv2-readiness`)
 
 - **CCIP-Read on the proven tiers.** An `OffchainLookup` revert from the

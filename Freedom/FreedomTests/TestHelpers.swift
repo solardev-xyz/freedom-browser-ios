@@ -1,7 +1,8 @@
+import CoreKit
 import Foundation
+import MyotisKit
 import SwiftData
 import UIKit
-import web3
 import WebKit
 @testable import Freedom
 
@@ -108,9 +109,20 @@ func makeWalletServices(
         permissionStore: PermissionStore(context: permissionContainer.mainContext),
         autoApproveStore: AutoApproveStore(context: autoApproveContainer.mainContext),
         transactionService: TransactionService(vault: vault, registry: bundle.registry),
-        ensResolver: ENSResolver(pool: bundle.mainnetPool, settings: bundle.settings)
+        nameResolver: nameResolver(bundle)
     )
     return (services, [permissionContainer, autoApproveContainer])
+}
+
+/// A resolver for tests that look up no name.
+@MainActor
+func nameResolver(_ bundle: ChainStackBundle) -> NameResolver {
+    let myotis = MyotisNode()
+    return NameResolver(
+        runtime: CoreRuntime { _ in throw CoreEnd.failed },
+        shell: CoreShell(settings: bundle.settings, myotis: myotis),
+        settings: bundle.settings, chains: bundle.chainStore, myotis: myotis
+    )
 }
 
 final class MutableClock {
@@ -122,47 +134,6 @@ final class MutableClock {
 actor ActorCallTracker {
     private(set) var value: Int = 0
     func increment() { value += 1 }
-}
-
-/// A deterministic `LegRunner` driven by a per-URL outcome map. Any URL
-/// not in the map returns a generic network error so missing entries are
-/// obvious in test failures.
-func makeLegRunner(_ kinds: [URL: QuorumLeg.Outcome.Kind]) -> QuorumWave.LegRunner {
-    { url, _, _, _, _, _, _ in
-        QuorumLeg.Outcome(url: url, kind: kinds[url] ?? .error(URLError(.badServerResponse)))
-    }
-}
-
-/// Wrap raw bytes as an ABI-encoded `bytes` payload — matches the shape
-/// the UR returns after one layer of unwrapping. Force-tries so encoding
-/// failures fail the test loudly rather than silently corrupting assertions.
-func abiEncodeBytes(_ payload: Data) -> Data {
-    let encoder = ABIFunctionEncoder("_")
-    try! encoder.encode(payload)
-    let full = try! encoder.encoded()
-    return Data(full.dropFirst(4))  // strip 4-byte method id
-}
-
-/// Encode an `OffchainLookup` revert payload (selector + ABI-encoded args)
-/// the way an RPC `error.data` field carries it. Used by both the forward
-/// CCIP tests and the reverse CCIP tests.
-func encodeOffchainLookupRevert(
-    address: EthereumAddress,
-    urls: [String],
-    callData: Data = Data([0xaa, 0xbb, 0xcc, 0xdd]),
-    callbackFunction: Data = Data([0xde, 0xad, 0xbe, 0xef]),
-    extraData: Data = Data()
-) -> Data {
-    let lookup = OffchainLookup(
-        address: address,
-        urls: urls,
-        callData: callData,
-        callbackFunction: callbackFunction,
-        extraData: extraData
-    )
-    let encoder = ABIFunctionEncoder(OffchainLookup.name)
-    try! lookup.encode(to: encoder)
-    return try! encoder.encoded()
 }
 
 /// JSON-RPC `result` envelope wrapper used across the wallet/router/tx
@@ -225,7 +196,7 @@ func attachToKeyWindow(_ webView: WKWebView) {
 enum TestTrust {
     static func verified(_ method: ENSResolutionMethod = .myotis, label: String = "myotis") -> ENSTrust {
         ENSTrust(
-            level: .verified, method: method, block: ENSBlock(number: 0, hash: ""),
+            level: .verified, method: method, block: nil,
             agreed: [label], dissented: [], queried: [label], k: 1, m: 1
         )
     }

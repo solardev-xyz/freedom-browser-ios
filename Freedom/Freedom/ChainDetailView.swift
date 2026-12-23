@@ -308,7 +308,7 @@ struct ChainSourceDetailView: View {
                     Text("Prover")
                 } footer: {
                     Text(chain.id == Chain.mainnetID
-                         ? "Leave the prover empty for the corpus.core default. ZK proof bootstraps the sync committee from a succinct proof instead of trusted checkpoints. These are also the Name Resolution page's Colibri settings."
+                         ? "Leave the prover empty for the corpus.core default. ZK proof bootstraps the sync committee from a succinct proof instead of trusted checkpoints."
                          : "Leave the prover empty for the corpus.core default for this chain. ZK proof bootstraps the sync committee from a succinct proof instead of trusted checkpoints.")
                 }
             case .quorum:
@@ -317,7 +317,7 @@ struct ChainSourceDetailView: View {
                 } header: {
                     Text("Agreement threshold")
                 } footer: {
-                    Text("Require matching responses from independently configured RPC endpoints. \(urls.count) endpoint\(urls.count == 1 ? "" : "s") currently available; verified quorum needs at least \(AnchorCorroboration.minQuorumProviders). The timeout also bounds every other source's wait.\(chain.id == Chain.mainnetID ? " These are also the Name Resolution page's quorum settings." : "")")
+                    Text("Require matching responses from independently configured RPC endpoints. \(urls.count) endpoint\(urls.count == 1 ? "" : "s") currently available; verified quorum needs at least \(ChainSourceRows.minQuorumProviders). The timeout also bounds every other source's wait.\(chain.id == Chain.mainnetID ? " These are also the Name Resolution page's quorum settings." : "")")
                 }
             case .direct:
                 Section {
@@ -357,7 +357,7 @@ struct ChainSourceDetailView: View {
     }
 
     private var defaultProver: String {
-        chain.id == Chain.mainnetID ? ColibriENSClient.defaultProverURL : "corpus.core default"
+        chain.id == Chain.mainnetID ? ColibriChainSource.mainnetProver : "corpus.core default"
     }
 
     private func setEnabled(_ enabled: Bool) {

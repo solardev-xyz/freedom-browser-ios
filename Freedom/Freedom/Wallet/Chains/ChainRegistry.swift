@@ -3,9 +3,7 @@ import Observation
 
 /// Resolves a chain to its live RPC provider pool. Pools are lazily
 /// materialized per chain ID from `ChainStore`; the mainnet pool is
-/// injected at init so it stays the same instance that `ENSResolver`
-/// and `AnchorCorroboration` hold — ENS and wallet share mainnet
-/// quarantine state.
+/// injected at init.
 @MainActor
 @Observable
 final class ChainRegistry {
@@ -34,8 +32,6 @@ final class ChainRegistry {
         self.chainStore = chainStore
         self.mainnetPool = mainnetPool
         self.poolOrderer = poolOrderer
-        // Seed the map with the injected mainnet pool so its instance
-        // identity is preserved (ENSResolver holds the same reference).
         self.pools[mainnetPool.chainID] = mainnetPool
     }
 
@@ -88,9 +84,7 @@ final class ChainRegistry {
 
     /// Clear shuffle + quarantine on every materialized pool. Called from
     /// `SettingsView.finish()` so a URL the user just re-added isn't kept
-    /// quarantined and so the next request picks a fresh shuffle. Mainnet's
-    /// invalidate() is also driven from `ENSResolver.invalidate()` — calling
-    /// both is harmless (idempotent reset on the shared instance).
+    /// quarantined and so the next request picks a fresh shuffle.
     func invalidateAllPools() {
         for pool in pools.values {
             pool.invalidate()

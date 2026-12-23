@@ -6,7 +6,7 @@ private let log = Logger(subsystem: "com.browser.Freedom", category: "SwarmManif
 /// Fetches `bzz://<host>/swarm-manifest.json` (or the older
 /// `freedom-manifest.json`) for a committed `bzz://`
 /// page through the same resolution the page itself used: an ENS host
-/// goes through `ENSResolver.resolveContent`, a bare reference straight
+/// goes through `NameResolver.resolveContent`, a bare reference straight
 /// to the local bee gateway. Desktop's `discover()` over
 /// `handleBzzRequest`.
 @MainActor

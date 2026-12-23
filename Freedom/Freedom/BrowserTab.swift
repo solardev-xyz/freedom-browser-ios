@@ -1,3 +1,4 @@
+import CoreKit
 import Foundation
 import IPFSKit
 import Observation
@@ -1430,9 +1431,8 @@ final class BrowserTab {
     /// identity stable across the patch for HistoryStore dedup.
     ///
     /// URLComponents-based reassembly (over string concat) is load-bearing:
-    /// `ENSResolver.doResolveContent` deliberately uses URLComponents to
-    /// build `result.uri` because ENSIP-15 normalization can produce
-    /// non-ASCII hosts (emoji.eth, IDN labels) that `URL(string:)` rejects.
+    /// ENSIP-15 normalization can produce non-ASCII hosts (emoji.eth, IDN
+    /// labels) that `URL(string:)` rejects.
     /// Round-tripping through `URL(string: "\(scheme)://\(host)\(path)")`
     /// would lose that handling and silently drop the path on non-ASCII
     /// names via the `?? base` fallback.
@@ -2185,15 +2185,13 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
 enum ENSErrorFormatting {
     static func describe(_ error: Error) -> String {
         switch error {
-        case ENSResolutionError.invalidName:
-            return "Invalid ENS name."
-        case ENSResolutionError.notFound(.noResolver, _):
+        case ENSResolutionError.notFound(.noResolver):
             return "This name isn't registered on ENS."
-        case ENSResolutionError.notFound(.noContenthash, _), ENSResolutionError.notFound(.emptyContenthash, _):
+        case ENSResolutionError.notFound(.noContenthash), ENSResolutionError.notFound(.emptyContenthash):
             return "No content set on this ENS name."
-        case ENSResolutionError.notFound(.ccipDisabled, _):
+        case ENSResolutionError.notFound(.ccipDisabled):
             return "This ENS name resolves via an offchain gateway (CCIP-Read). Enable it in Settings → Advanced to load it."
-        case ENSResolutionError.notFound(.emptyAddress, _):
+        case ENSResolutionError.notFound(.emptyAddress):
             return "This name has no address record for this network."
         case ENSResolutionError.notSupportedOnChain(let system, _):
             return "\(system.label) names only resolve on Ethereum. Pick Ethereum or enter a 0x address."
@@ -2212,12 +2210,12 @@ enum ENSErrorFormatting {
             return "RPC providers disagreed on the contenthash — possible attack."
         case ENSResolutionError.anchorDisagreement:
             return "RPC providers disagreed on the anchor block — possible attack."
-        case ENSResolutionError.allProvidersErrored:
-            return "All Ethereum RPC providers failed. Check your network."
-        case ENSResolutionError.customRpcFailed:
-            return "Your custom Ethereum RPC is unreachable or invalid. Check Settings → Custom RPC."
-        case ENSResolutionError.notImplemented:
-            return "ENS resolution not implemented."
+        case ENSResolutionError.failed(let reason):
+            return "This name couldn't be looked up: \(reason)"
+        case ENSResolutionError.engineEnded(.hung):
+            return "Name lookups have stopped working. Close Freedom and open it again."
+        case ENSResolutionError.engineEnded:
+            return "Name lookups stopped for a moment. Try again."
         case TezosDomainsError.notFound(let reason):
             return "Tezos Domains: \(reason)."
         case TezosDomainsError.unsupported(let reason):

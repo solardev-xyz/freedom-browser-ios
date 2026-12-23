@@ -178,7 +178,7 @@ struct ContentView: View {
             debugSettingsPath = [.about, .licenses, .license(String(raw.dropFirst("license:".count)))]
         case "ens":
             debugSettingsPath = [.ens]
-            if parts.count > 1, let method = ENSResolutionMethod(rawValue: parts[1]) {
+            if parts.count > 1, let method = NameMethod(rawValue: parts[1]) {
                 debugSettingsPath.append(.ensMethod(method))
             }
         case "chains":

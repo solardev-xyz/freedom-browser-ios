@@ -11,7 +11,6 @@
 		17C0118710000000000000A1 /* Colibri in Frameworks */ = {isa = PBXBuildFile; productRef = 17C0118710000000000000A2 /* Colibri */; };
 		17CFC0872F9EAD0B00A6E66C /* CryptoSwift in Frameworks */ = {isa = PBXBuildFile; productRef = 17CFC0862F9EAD0B00A6E66C /* CryptoSwift */; };
 		17E52F300000000000000003 /* web3.swift in Frameworks */ = {isa = PBXBuildFile; productRef = 17E52F200000000000000002 /* web3.swift */; };
-		17E52F50000000000000000E /* ENSNormalize in Frameworks */ = {isa = PBXBuildFile; productRef = 17E52F60000000000000000F /* ENSNormalize */; };
 		17E52F80000000000000000A /* secp256k1 in Frameworks */ = {isa = PBXBuildFile; productRef = 17E52F90000000000000000B /* secp256k1 */; };
 		17E52FA0000000000000000C /* BigInt in Frameworks */ = {isa = PBXBuildFile; productRef = 17E52FB0000000000000000D /* BigInt */; };
 		17F5F0F0000000000000F503 /* IPFSKit in Frameworks */ = {isa = PBXBuildFile; productRef = 17F5F0F0000000000000F502 /* IPFSKit */; };
@@ -73,8 +72,7 @@
 				17F5F0F0000000000000F507 /* RadicleKit in Frameworks */,
 				17C0118710000000000000A1 /* Colibri in Frameworks */,
 				17E52F300000000000000003 /* web3.swift in Frameworks */,
-				17E52F50000000000000000E /* ENSNormalize in Frameworks */,
-				17E52F80000000000000000A /* secp256k1 in Frameworks */,
+						17E52F80000000000000000A /* secp256k1 in Frameworks */,
 				17E52FA0000000000000000C /* BigInt in Frameworks */,
 				17CFC0872F9EAD0B00A6E66C /* CryptoSwift in Frameworks */,
 			);
@@ -135,7 +133,6 @@
 				17F5F0F0000000000000F506 /* RadicleKit */,
 				17C0118710000000000000A2 /* Colibri */,
 				17E52F200000000000000002 /* web3.swift */,
-				17E52F60000000000000000F /* ENSNormalize */,
 				17E52F90000000000000000B /* secp256k1 */,
 				17E52FB0000000000000000D /* BigInt */,
 				17CFC0862F9EAD0B00A6E66C /* CryptoSwift */,
@@ -196,7 +193,6 @@
 				17C0118710000000000000A4 /* XCRemoteSwiftPackageReference "colibri-stateless-swift" */,
 				17E52F100000000000000001 /* XCRemoteSwiftPackageReference "web3" */,
 				17E52F400000000000000004 /* XCRemoteSwiftPackageReference "secp256k1" */,
-				17E52F70000000000000000D /* XCRemoteSwiftPackageReference "ENSNormalize" */,
 				17E52FC0000000000000000E /* XCRemoteSwiftPackageReference "BigInt" */,
 				17CFC0852F9EAD0B00A6E66C /* XCRemoteSwiftPackageReference "CryptoSwift" */,
 			);
@@ -573,14 +569,6 @@
 				version = 0.19.0;
 			};
 		};
-		17E52F70000000000000000D /* XCRemoteSwiftPackageReference "ENSNormalize" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/adraffy/ENSNormalize.swift";
-			requirement = {
-				kind = revision;
-				revision = d848cc56f5ba8a9cb60dc26b61c96ca51509ef52;
-			};
-		};
 		17E52FC0000000000000000E /* XCRemoteSwiftPackageReference "BigInt" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/attaswift/BigInt";
@@ -610,11 +598,6 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 17E52F100000000000000001 /* XCRemoteSwiftPackageReference "web3" */;
 			productName = web3.swift;
-		};
-		17E52F60000000000000000F /* ENSNormalize */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 17E52F70000000000000000D /* XCRemoteSwiftPackageReference "ENSNormalize" */;
-			productName = ENSNormalize;
 		};
 		17E52F90000000000000000B /* secp256k1 */ = {
 			isa = XCSwiftPackageProductDependency;

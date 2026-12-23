@@ -86,7 +86,7 @@ final class ChainDataRouterTests: XCTestCase {
         XCTAssertEqual(r.source, .myotis)
         XCTAssertEqual(r.trust.level, .verified)
         XCTAssertEqual(r.trust.method, .myotis)
-        XCTAssertEqual(r.trust.block.number, 100)
+        XCTAssertEqual(r.trust.block?.number, 100)
         XCTAssertEqual(r.trust.agreed, ["myotis-label"])
         XCTAssertEqual(r.trust.k, 1)
     }
@@ -99,7 +99,7 @@ final class ChainDataRouterTests: XCTestCase {
         let r = try await router(Transport(), sources: [myotis]).request(
             chainID: 1, method: "eth_getBalance", params: ["0xabc", "latest"]
         )
-        XCTAssertEqual(r.trust.block.number, 0, "a head that moved during the call is not the call's block")
+        XCTAssertEqual(r.trust.block?.number, 0, "a head that moved during the call is not the call's block")
     }
 
     func testColibriAnswerNamesTheProver() async throws {
@@ -349,6 +349,5 @@ final class ChainDataRouterTests: XCTestCase {
         let policy = ChainAccessPolicy(readOrder: [.quorum, .direct], broadcastOrder: [.direct], quorumK: 4, quorumM: 3, quorumTimeoutMs: 800, proverURL: "https://p.example", zkProof: false)
         let data = try JSONEncoder().encode(policy)
         XCTAssertEqual(try JSONDecoder().decode(ChainAccessPolicy.self, from: data), policy)
-        XCTAssertEqual(ENSResolutionMethod.selectableCases, [.colibri, .quorum, .userConfigured], "direct never enters the ENS picker")
     }
 }

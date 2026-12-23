@@ -1,209 +1,120 @@
-# ENS Resolution (M4)
+# Name resolution
 
-How the iOS Freedom Browser resolves `vitalik.eth` / `ens://foo.eth` / `https://foo.eth` into a navigable `bzz://<content-hash>` URL without letting a single malicious public RPC silently redirect the user.
+How the app turns `vitalik.eth`, `ens://foo.eth`, a wallet recipient or a `.wei` / `.gwei` / `.tez` name into what it leads to, without letting a single lying RPC server redirect the user.
 
-The algorithm is a faithful Swift port of the desktop browser's `src/main/ens-resolver.js` → `consensusResolve()` path. This document captures the iOS-specific engineering decisions; the *why* of the algorithm itself lives at `/Users/florian/Git/freedom-dev/freedom-browser/research/ens-consensus-resolution.md` in the desktop repo and should be read alongside this one.
+**[freedom-core](https://github.com/solardev-xyz/freedom-core) does the resolving**, with the same code as the desktop browser: normalization, the Universal Resolver, quorum, CCIP-Read, caches, server quarantine and Tezos Domains. Its design document 0004 is the reference for all of that. This page is about what stays in the app: telling the core what to use, fetching what it asks for, and showing what it says.
 
-## Threat model (one-paragraph summary)
+## Threat model
 
-A user types `foo.eth`. Without cross-checking, we'd ask one public Ethereum RPC "what contenthash does `foo.eth` resolve to?", trust the answer, and load whatever `bzz://<hash>` it names. A single compromised or malicious public RPC in the default list could silently redirect any ENS name to attacker-chosen content. **We prevent this by requiring M-of-K public RPCs to return byte-identical Universal Resolver responses at a shared, corroborated block hash before any URL is loaded.** K=3, M=2 by default, configurable. In-scope: one lying RPC, flaky/timing-out RPCs, stale or forged block anchors. Out of scope: attacker-majority of the provider pool (K-of-M breaks structurally in that case — user must add their own provider or run a node). Users who configure their own RPC opt into single-source trust explicitly; users on the default pool get the quorum treatment.
+A user types `foo.eth`. Without cross-checking, we'd ask one public Ethereum RPC "what contenthash does `foo.eth` resolve to?", trust the answer, and load whatever `bzz://<hash>` it names. A single compromised or malicious public RPC in the default list could silently redirect any ENS name to attacker-chosen content. **We prevent this by asking the embedded light client for a proof, or by requiring M-of-K public RPCs to return byte-identical Universal Resolver responses at a shared, corroborated block hash.** K=3, M=2 by default, configurable. In-scope: one lying RPC, flaky/timing-out RPCs, stale or forged block anchors. Out of scope: attacker-majority of the provider pool (K-of-M breaks structurally in that case — user must add their own provider or run a node). Users who configure their own RPC opt into single-source trust explicitly; users on the default pool get the quorum treatment.
 
 ## Pipeline
 
-The code lives in a handful of files under `Freedom/Freedom/`. Call order, top-down:
-
 ```
-ENSResolver.resolveContent("foo.eth")          // the public entry
- → ENSIP15.ensNormalized()                     // adraffy/ENSNormalize port
- → ENSNameEncoding.dnsEncode + .namehash
- → ENSResolver.consensusResolve(...)
-      ├─ degraded?  → resolveSingleSource(url) // unverified trust label
-      │      ↓
-      │    QuorumLeg.run(url, ...)             // one UR.resolve() eth_call
-      │
-      ├─ AnchorCorroboration.getPinnedBlock    // median head + plurality-majority hash
-      │     ↓ throws on disagreement (security signal)
-      │     ↓ returns nil on infeasibility (degrade to single-source)
-      │
-      └─ QuorumWave.run(providers, ...)        // K parallel legs, M-of-K agreement
-            ↓ second-wave escalation on all-errored
-            ↓
-         ContenthashDecoder.unwrapABIBytes + .decode
-            ↓
-         ENSResolvedContent { uri: bzz://<hash>, codec: .bzz, trust: ENSTrust }
+NameResolver.resolveName / resolveAddress / reverseResolve      ENSResolving, for tabs, scheme handlers, wallet
+ → CoreNaming.lookup                                            tells the core what has changed, then asks it
+     → CoreRuntime.run                                          opens the engine the first time
+     → naming.configure, naming.availability                    only what the core doesn't know yet
+     → naming.resolve_content / _address / _reverse / _tezos
+          ← shell.rpc, shell.tezos     CoreHTTP                 one exchange with a configured server
+          ← shell.gateway              CoreGateway              one exchange with a CCIP-Read gateway
+          ← shell.verified             MyotisNode               one proven eth_call
+ → ENSResolvedContent / ResolvedAddress / ENSReverseResolution  or an ENSResolutionError
 ```
 
-`BrowserTab.resolveAndLoad` wraps this, interpreting the outcome against the user's `blockUnverifiedEns` setting and setting `pendingGate` for the UI to render an interstitial when appropriate.
+- **Order.** The core walks the user's methods: Myotis (when it can serve), RPC quorum, Direct RPC. A method's own failure falls through to the next; a definite answer (data, a proven "nothing there", a conflict) ends the walk. Colibri answers no names. It stays a source for chain data (`docs/chain-data-router.md`).
+- **Quorum.** At least three *providers* are needed, not three addresses: two endpoints of one provider count once (`CoreEndpoints.providers`). With fewer, one server answers and the result is unverified.
+- **Myotis** has 5 s in a lookup, then the next method is asked. Its call can't be cancelled, so at most eight run at once.
+- **A change overtakes an answer.** Each configuration, and each time the light client comes or goes, raises a counter in the core. An answer from before the last change is asked for again, three times at most.
+- **Caches** are the core's. `NameResolver.invalidate()` (Done in Settings) has it forget names and quarantined servers.
+- A lookup ends after 120 s whatever happens.
 
-## Layers
+## What the app must do right
 
-### Normalization — `ENSNameEncoding.swift` + `adraffy/ENSNormalize.swift`
+- **Servers are named by references.** The core gets `CoreEndpoints.reference(to:)`, a keyed hash that changes with every run of the engine, not the URL, which may hold an API key. A reference is only turned back into a URL while the current settings contain that server for that purpose.
+- **`CoreHTTP`** sends no cookies or credentials and keeps no cache. A redirect is followed on the same host only, never from https to http; for Tezos, none is. An answer is at most 720 KiB, and all answers in memory together at most 64 MiB. Cancelling closes the connection.
+- **`CoreGateway`** (in `CoreKit`) asks the URLs a *contract* names, so it goes through the Rust gateway client: https only, no redirects, and no address in the local network, even if DNS leads there. With CCIP-Read switched off none is asked, and the lookup fails with `.ccipDisabled`.
+- **`Proven`** passes on a result with the head's block number, or a revert's bytes. A malformed revert is a failure of the light client, not a name without a record.
+- **Pages load at their name** (`ipfs://vitalik.eth`, `bzz://foo.eth`), not at the hash, so their storage and permissions outlast a new version of the site. The exception is an IPNS record on a DNS name, which loads by its key, as `ipns://example.com` already means DNSLink.
 
-Full ENSIP-15 (Unicode + emoji labels). We use `adraffy/ENSNormalize.swift`, the first-party Swift port of `@adraffy/ens-normalize.js` by the same author (Andrew Raffensperger). Pinned to a commit SHA. The Unicode tables (~MB of data) are warmed on a detached task at app launch so the first address-bar ENS navigation doesn't pay the deserialization cost on the main actor.
+## Trust
 
-`dnsEncode` produces the length-prefixed wire format the Universal Resolver requires (`"foo.com"` → `03 f o o 03 c o m 00`). `namehash` is ENSIP-1 recursive keccak256. Neither utility is publicly exposed by `web3.swift`, so both are reimplemented — small, self-contained.
+`ENSTrust` carries the level, the method, the block and the servers.
 
-### RPC pool + quarantine — `EthereumRPCPool.swift`
+| Level | From |
+| --- | --- |
+| `verified` | a Myotis proof, or M of K providers that agree |
+| `userConfigured` | the user's own server (Direct RPC) |
+| `unverified` | one public server |
+| `conflict` | providers that disagree |
 
-Shuffles the user's (or default) provider list once per settings change; tracks per-URL failures with exponential backoff (60s × 2^failures, capped at 10min). When a provider is removed from settings it drops out of quarantine too (so re-adding gives it a fresh chance). `availableProviders()` returns the shuffled, non-quarantined list.
+A Myotis answer is at the *optimistic* head: attested by the sync committee, not final yet. The trust sheet says so.
 
-### Transport — `RPCSession.swift` + `QuorumLeg.swift`
+## Settings
 
-A dedicated `URLSession` (not `.shared`) so our per-request timeouts actually bite — `URLSession.shared` silently raises short request timeouts to the 60s session default. Timeout is enforced via Task-group race (`Task.sleep` vs the HTTP call, first-wins, loser cancelled) rather than relying on URLRequest/URLSession timeout semantics, which vary by iOS version.
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `ensResolutionOrder` | `myotis, quorum, user-configured` | Every method once, in order |
+| `ensResolutionEnabled` | `myotis, quorum` | Which of them run; Direct RPC is off by default |
+| `ensPreferVerified` | true | Hold an unverified answer while later methods try to verify |
+| `ensRpcUrl` | "" | Direct RPC's server; empty means the first public one. One that isn't a URL is never replaced by a public one |
+| `ensQuorumK`, `ensQuorumM` | 3, 2 | Providers asked, and how many must agree. Also Ethereum's chain policy |
+| `ensQuorumTimeoutMs` | 5000 | Per server. Also Ethereum's chain policy |
+| `ensBlockAnchor` | `latest` | `latest` / `latest-32` / `finalized` |
+| `ensBlockAnchorTtlMs` | 30000 | How long the quorum's block is reused |
+| `blockUnverifiedEns` | true | Route unverified outcomes through the interstitial |
+| `enableCcipRead` | true | Ask the gateways a resolver names (EIP-3668) |
 
-`QuorumLeg.run(url, ...)` is one `eth_call` at a pinned `blockHash` (EIP-1898). Because `web3.swift`'s `EthereumBlock` enum doesn't surface EIP-1898, we issue the JSON-RPC POST directly. `web3.swift` still does the ABI encode/decode and provides keccak256. Leg outcomes classify into `.data`, `.notFound(.noResolver)`, `.notFound(.noContenthash)`, or `.error`. **`.noResolver` (the UR custom error for "name isn't registered") and `.noContenthash` (any other resolver revert — typically a CCIP gateway failure) bucket separately** — otherwise a transient CCIP failure could combine with a real registration miss to forge a "verified not-found" verdict.
+The servers are those of Ethereum under Settings → Chains.
 
-### Anchor corroboration — `AnchorCorroboration.swift`
+**Saved orders with Colibri** are changed once, as on desktop: to Myotis and the RPC quorum if Myotis was on, else to the quorum alone. The earlier migration from the single method picker still runs before that.
 
-Before the quorum wave runs, we need every leg to query at the same block hash. Honest providers at slightly different chain heights would otherwise return legitimately different ENS data and produce false conflicts. **Two-phase**:
+## Which names
 
-1. **Head probe across the full pool** (not just K). Every available provider is asked for its head. Median of ≥3 responses — tolerates one outlier on either side. Fewer than 3 responses → caller degrades to single-source unverified (no false "verified" badge).
-2. **Hash quorum at `median − safetyDepth`.** The head-responders are asked for the block hash at the target number. **Plurality winner must also clear strict majority** (`> ⌊total/2⌋`), not just the user's M. Plurality alone would let two colluding providers satisfy `M=2` against a larger honest bucket that happened to disagree with itself — attacker-plurality is in scope even though attacker-majority isn't. Genuine disagreement throws `AnchorError.hashDisagreement`, which propagates up to `ENSResolutionError.anchorDisagreement` and surfaces as the `.anchorDisagreement` interstitial. Not cached longer than 10s.
+`NameSystem.isPotentialEnsName`: any dot-separated string without whitespace, `/ : @ ? # % \` or control characters and no empty label. It applies where the user asked for a name: the wallet's recipient field, `ens://`, and `bzz://` / `ipfs://` hosts (`URL.ensName`). Bare DNS in the address bar stays https; `ipns://<dns>` stays DNSLink; `NameSystem.isKnownIpfsGatewayHost` keeps `ipfs://ipfs.io/ipfs/<cid>` out. Whether a name is valid is the core's decision (ENSIP-15).
 
-Safety depths: `.latest` → 8 blocks (~1.5min), `.latestMinus32` → 32 blocks (~6.5min), `.finalized` → 0 (chain-consensus finalized). Anchor choice is configurable via `SettingsStore.ensBlockAnchor`. Pinned block cached per `ensBlockAnchorTtlMs` (default 30s).
+An address is the network's own record, the record for every EVM network, or the Ethereum address. The Send screen says so when it is the last (`ResolvedAddress.isEthereumFallback`). WNS and GNS have addresses on Ethereum only.
 
-### Quorum wave — `QuorumWave.swift`
+`.tez` names: see [tezos-domains.md](tezos-domains.md).
 
-K parallel `UR.resolve()` legs at the pinned block. Each successful response buckets by `resolvedData` bytes; each `.notFound` by reason. **Early-resolve on M agreement**: as soon as any bucket reaches M, the remaining tasks are cancelled and the outcome is tagged as `.verified` (trust tier). If no bucket reaches M:
-- `≥1 semantic responses in a single kind` but below M → `.unverified` data/notFound (only one provider answered meaningfully)
-- `≥2 semantic responses across distinct buckets` → `.conflict` (real disagreement)
-- `0 semantic responses` → `.allErrored`
-
-Second-wave escalation fires **only on `.allErrored`** — conflict and unverified mean honest providers already gave us answers and retrying wouldn't flip the verdict. The second wave runs against whatever pool members weren't in the first selection.
-
-### Contenthash decode — `ContenthashDecoder.swift` + `Base58.swift`
-
-The UR returns `bytes` from the resolver's `contenthash(bytes32)` call, wrapped in one more ABI `bytes` layer. We unwrap it via `ABIDecoder.decodeData`, then parse the EIP-1577 codec prefix:
-
-- `e40101fa011b20 + 32 bytes` → `bzz://<hex>` (Swarm)
-- `e3010170 + multihash` → `ipfs://<CIDv0>` (IPFS; base58-encoded multihash, produces `"Qm…"`)
-- `e5010172 + multihash` → `ipns://<CIDv0>` (IPNS)
-
-Everything else is `unsupportedCodec`. Only `bzz://` content actually loads; `ipfs://` and `ipns://` decode correctly but navigation surfaces an "IPFS/IPNS not yet supported on iOS" message. `Base58.swift` is a ~30-line Bitcoin-alphabet encoder, hand-rolled because no dependency in our tree provides it.
-
-### Caching — inside `ENSResolver`
-
-`resolveContent` caches outcomes per normalized name with trust-tier TTLs:
-
-| outcome                                      | TTL           |
-|----------------------------------------------|---------------|
-| success, `.verified` / `.userConfigured`    | 15 minutes    |
-| success, `.unverified`                       | 60 seconds    |
-| `.notFound(.verified)`                       | 15 minutes    |
-| `.notFound(.unverified)`                     | 60 seconds    |
-| `.conflict`, `.anchorDisagreement`           | 10 seconds    |
-| transient upstream failure (allErrored, etc) | not cached    |
-
-Capped at 500 entries (matches desktop); on overflow, expired entries evict first. In-flight dedup: concurrent `resolveContent` calls for the same name share one underlying consensus pass via a `[String: Task<CachedOutcome, Never>]` map.
-
-## Settings ↔ resolver
-
-All runtime configuration lives in `SettingsStore`, persisted to `UserDefaults`. Since the chain-data router landed (`docs/chain-data-router.md`) the resolver walks an **ordered policy** rather than a single method picker — desktop's "Resolution order":
-
-| Key                        | Default | Purpose |
-|----------------------------|---------|---------|
-| `ensResolutionOrder`       | `myotis, colibri, quorum, user-configured` | Every method once, in priority order |
-| `ensResolutionEnabled`     | `myotis, colibri, quorum` | Which of them run; Direct RPC is off by default |
-| `ensPreferVerified`        | true    | Hold an unverified Direct RPC answer while later methods try to verify |
-| `ensRpcUrl`                | ""      | Direct RPC's endpoint; empty means the first public endpoint that answers |
-| `ensColibriProverUrl`      | ""      | Colibri prover override (empty = corpus.core default) — also Ethereum's chain policy |
-| `ensColibriZkProof`        | true    | ZK sync-committee bootstrap — also Ethereum's chain policy |
-| `ensQuorumK`               | 3       | Endpoints per wave (clamped [2, 9]) — also Ethereum's chain policy |
-| `ensQuorumM`               | 2       | Required agreement count — also Ethereum's chain policy |
-| `ensQuorumTimeoutMs`       | 5000    | Per-leg / per-source timeout — also Ethereum's chain policy |
-| `ensBlockAnchor`           | `latest`| `latest` / `latest-32` / `finalized` |
-| `ensBlockAnchorTtlMs`      | 30000   | Pinned block cache TTL |
-| `blockUnverifiedEns`       | true    | Route unverified outcomes through the interstitial |
-| `enableCcipRead`           | true    | Follow EIP-3668 OffchainLookup reverts |
-
-The walk (`ENSResolver.consensusResolve`, and the same order for reverse lookups): for each enabled method — Myotis (when the embedded client is ready), Colibri, RPC quorum (`resolveQuorumTier`: anchor → wave → second wave), Direct RPC (`resolveDirectTier`: the user's endpoint if set, else the pool's first answer) — a method's own failure (prover error, P2P warm-up, an infeasible quorum, an unreachable custom node) falls through to the next; a deterministic answer (data, a verified negative, a conflict, an anchor disagreement) ends the walk. An underpowered quorum (K < 3, M < 2, fewer than 3 endpoints, no corroborated anchor) no longer degrades to a single source on its own: it falls through, and only an enabled Direct RPC row produces an unverified answer. When nothing answers, an unreachable custom node surfaces as `customRpcFailed` over generic failures.
-
-**Time bounds.** Every proven method is bounded like desktop's UR calls with the configured timeout (5 s by default; `ENSResolver.myotisDeadline` can cap Myotis lower, tests do). A ready-but-stalled engine (synced with snap peers that answer "0 headers" while one hangs into the engine's 15 s request timeout) therefore costs a lookup 5 s instead of 15 s, and after such a timeout Myotis is skipped for 15 / 30 / 60 s (escalating). The engine's read keeps running in the background and is observed: a read that succeeds after the lookup moved on sweeps the lower-tier results cached meanwhile and resets the cooldown, so the next lookups go back to Myotis. Measured on the simulator with myotis v0.1.10, a serving engine answers a name in 3.7–19 s (it asks peers one after another; one hung peer costs its 15 s request timeout), which is why the budget is not tighter — upstream issue #465. Myotis v0.1.11/v0.1.12 (engine ABI 32, pinned since 2026-09-24) closed that issue: header and state reads are hedged across peers, the pool admits and ranks peers by their announced head, and readiness gates on the engine's `snapServingPeers` instead of the raw pool size, so the stall and the "ready but every read fails" window should no longer occur; the budget and late adoption stay as the safety net.
-
-**Migration.** Installs predating the order derive it once from the legacy keys (`ensResolutionMethod`, `ensFallbackToQuorum`, `enableEnsQuorum`, marker `ensResolutionOrderMigrated`): Colibri primary → Myotis, Colibri, quorum (quorum only if the fallback switch was on); quorum primary → Myotis, quorum, or Myotis, Direct RPC if the quorum switch was off (the old single-source degrade); custom RPC → Myotis, Direct RPC and nothing public after it (fail-closed, as before). The legacy properties remain as shims that rewrite the order.
-
-The RPC pool itself (the Ethereum endpoints) is the mainnet `ChainRecord`, edited under Settings → Chains → Ethereum; the Name Resolution page shows the quorum numbers and prover and links there. `SettingsView`'s Done calls `ENSResolver.invalidate()` (name cache, in-flight tasks, anchor cache) and resets every pool so the next navigation runs against the new config.
-
-## ENSv2 readiness (2026-09)
-
-Mirrors desktop PR #352 against the [ENSv2 readiness guide](https://docs.ens.domains/web/ensv2-readiness/). Live verification and the remaining limits are in `docs/audits/ensv2-readiness.md`.
-
-- **Universal Resolver everywhere.** Every tier — Myotis (generic proven `eth_call`), Colibri, quorum, direct — enters the canonical UR proxy. There is no legacy-registry path.
-- **CCIP-Read on the proven tiers.** `tryMyotis` / `tryColibri` drive an `OffchainLookup` through `CCIPResolver` with the callback re-executed by the same verifier (`ENSResolver.provenCCIP`), so gateway-backed names keep proven trust. The sender check, a 4 MiB gateway cap and a 15 s per-gateway budget apply; gateway outages and callback reverts fall through rather than minting a proven negative. Same for `UR.reverse`.
-- **Revert classification** (`ENSResolver.classifyColibriRevert`): `OffchainLookup` → CCIP; `ResolverNotFound` / `ResolverNotContract` (`UniversalResolverABI.resolverNotFoundSelectors`) → verified `.noResolver`; dataless → fall through; anything else is a proved *execution* failure (e.g. DNSSEC `SignatureNotValidYet`) → fall through to the next method.
-- **Chain-scoped addresses.** `resolveAddress(_:chainID:)` uses `addr(bytes32)` on mainnet and `addr(bytes32,uint256)` with the ENSIP-11 coin type (`0x80000000 | chainId`) elsewhere; address and reverse caches are keyed `"<chainId>:<name>"` off mainnet; an absent L2 record is `.emptyAddress`, never the L1 address; WNS/GNS throw `.notSupportedOnChain` off mainnet. `reverseResolve(address:chainID:)` passes the coin type to `UR.reverse` (ENSIP-19).
-- **Candidates.** `NameSystem.isPotentialEnsName` — any dot-separated string without whitespace, `/ : @ ? # % \` or control characters and no empty label. Applied where the user asked for a name: the wallet recipient field, `ens://`, and `bzz://` / `ipfs://` name hosts (`URL.ensName` is scheme-aware). Bare DNS in the address bar stays HTTPS; `ipns://<dns>` stays DNSLink; `NameSystem.isKnownIpfsGatewayHost` keeps gateway-form `ipfs://ipfs.io/ipfs/<cid>` out of the name path. A DNS ENS name with an IPNS contenthash loads by content key.
-- **Direct tier** (`ENSResolver.resolveDirect`) walks the non-quarantined pool instead of trusting the first shuffled provider.
-
-## UI surface (M4.8 → M4.11)
+## What the user sees
 
 - **Address bar input**: `BrowserURL.parse` detects bare `name.eth`, `ens://<any candidate>` literal, and `https://name.eth` (no DNS `.eth` TLD exists, so routing to ENS is unambiguous). Bare Unicode names with a path tail (`🦇.eth/blog`) are parsed by hand rather than through `URL`.
 - **Resolve banner**: "Resolving `name.eth`…" above the progress bar while the consensus pass is in flight.
 - **Trust shield** (`TrustShield.swift`): small colored shield icon to the left of the address-bar text field, bound to `tab.currentTrust`. Tap opens a sheet listing agreed / dissented / silent providers + the pinned block.
 - **Interstitials** (`ENSInterstitial.swift`): replace the webview area (not overlay) when `tab.pendingGate` is set.
-  - `.unverifiedUntrusted` — amber. "Continue once" + "Go back". One-shot bypass, not remembered (cache TTL for unverified is 60s, so a second attempt within the minute re-gates).
+  - `.unverifiedUntrusted` — amber. "Continue once" + "Go back". One-shot bypass, not remembered.
   - `.conflict` — red. Lists each `ENSConflictGroup` with its hosts + a short hex preview of the disputed bytes. "Go back" only.
   - `.anchorDisagreement` — red. Shows bucket/threshold counts. "Go back" only.
   - `.codecMismatch` — amber (2026-10-02, desktop "typed scheme is an assertion"). `bzz://name.eth`, `ipfs://name.eth` or `ipns://name.eth` typed, clicked, restored or reloaded carries the scheme as `BrowserURL.ens(codec:)`; a resolution on another codec gates with "Resolves to X, not Y" instead of silently switching transports. "Open on X://" re-navigates without the assertion; "Go back". Bare names, `ens://` and `https://` assert nothing. The scheme handlers keep enforcing the same rule for subresource fetches (`SchemeHandlerErrorPage.codecMismatch`).
 
 **History and bookmarks store the `ens://name.eth` form**, not the resolved `bzz://<hash>`. Revisits re-resolve and pick up any content-hash rotation by the ENS record owner. Favicons key on the same form, so a cached favicon survives rotation.
 
-### CCIP-Read (EIP-3668) — `CCIPResolver.swift`
-
-When a resolver reverts with the `OffchainLookup` custom error (selector `0x556f1830`), our existing `QuorumLeg` detects it and, if the user has `enableCcipRead` on, hands off to `CCIPResolver`. The retry loop does the three things EIP-3668 requires:
-
-1. **Parse** the revert into `(address, string[] urls, bytes callData, bytes4 callbackFunction, bytes extraData)`. We go through web3.swift's public `ABIRevertError` / `ABIFunctionEncodable.decode(_:expectedTypes:filteringEmptyEntries:)` API because the library's `OffchainLookup.init?(decoded:)` is internal.
-2. **Hop** through each gateway URL in order. `{sender}` and `{data}` are substituted; `{data}` present ⇒ GET, otherwise POST with `{"sender": ..., "data": ...}` body. Per the EIP, **4xx from any gateway terminates the whole lookup** (deterministic client error); **5xx, transport failures, or unparseable bodies fall through to the next gateway**. Response is `{"data": "0x..."}`.
-3. **Callback** — re-issue `eth_call` against `callbackFunction(bytes response, bytes extraData)` on `address`, **at the same pinned `blockHash`** that anchor corroboration chose. The return value is the true `(bytes, address)` pair we'd have gotten without CCIP.
-
-A callback may itself revert with `OffchainLookup` (ethers.js compat); recursion is capped at `maxRedirects = 4` so a hostile gateway can't loop us forever. Callback encoding is `callbackFunction (4) || abi.encode(bytes, bytes)` — we use `ABIFunctionEncoder` with a throwaway name and strip its 4-byte method id prefix, since `OffchainLookup.encodeCall(withResponse:)` is internal.
-
-CCIP failures (all gateways unreachable, 4xx, too many redirects, parse error) surface as `CCIPError.*` out of the leg. Each leg then reports `.error(…)` to consensus, which aggregates: if every leg hits the same failure, we get `allErrored` and the user sees the standard all-providers-failed banner; if a subset succeed with `.data(…)`, that bucket can still reach M. We deliberately do not bucket CCIP failures as `NO_CONTENTHASH` — that would falsely pin a verified not-found when the gateway is merely broken.
-
-## What's deliberately not in M4
-
-- **Reverse resolution** (`addr` → `name`) landed with the wallet: `ENSResolver.reverseResolve(address:chainID:)`, display-only, single-shot per provider with the same tier order.
-- **Speculative gateway prefetch**. Desktop does it; it's a latency optimization, not a trust property. Skipped.
-- **Persistent resolution cache**. Desktop is in-memory only; we match.
-- **Operator diversity indicator**. The default 9 providers are distinct URLs but some may proxy the same backend (Alchemy, Infura). Users concerned about this edit the list manually or set their own RPC.
-
-## File map
+## Files
 
 ```
+Freedom/Freedom/Core/
+├── NameResolver.swift    the app's settings in, the app's types out
+├── NamingAnswers.swift   the core's answers, and ENSTrust from them
+├── CoreNaming.swift      configuration, availability, asking again
+├── CoreRuntime.swift     one engine; three starts a minute at most
+├── CoreShell.swift       what the core asks for
+├── CoreHTTP.swift        exchanges with configured servers
+└── CoreEndpoints.swift   references, and which servers are one provider
 Freedom/Freedom/
-├── ENSResolver.swift              — public entry, cache, in-flight dedup, consensusResolve orchestrator
-├── ENSNameEncoding.swift          — dnsEncode + namehash
-├── ENSResult.swift                — ENSResolvedContent, ENSResolutionError, ENSConflictGroup
-├── ENSTrust.swift                 — ENSTrust, ENSTrustLevel, ENSBlock
-├── AnchorCorroboration.swift      — getPinnedBlock (head+hash), EthereumHeadFetcher defaults
-├── QuorumWave.swift               — runConsensusWave, TrustTier, Resolution
-├── QuorumLeg.swift                — single UR.resolve at a pinned blockHash, JSON-RPC transport
-├── ContenthashDecoder.swift       — ABI unwrap + codec dispatch (bzz/ipfs/ipns)
-├── Base58.swift                   — encoder for multihash → CIDv0
-├── CCIPResolver.swift             — EIP-3668 gateway hop + callback eth_call, sender check, 4 MiB cap
-├── UniversalResolverABI.swift     — UR address, selectors, ENSIP-11 coin types, addr/reverse encode+decode
-├── NameSystem.swift               — ENS/WNS/GNS routing, isPotentialEnsName, known IPFS gateway hosts
-├── MyotisENSClient.swift          — proven tier (embedded light client), CCIP callback executor
-├── ColibriENSClient.swift         — proven tier (remote prover), CCIP callback executor
-├── RPCSession.swift               — shared URLSession, generic Response<R>, withTimeout
-├── EthereumRPCPool.swift          — shuffle + quarantine
-├── SettingsStore.swift            — the 10 ENS keys, UserDefaults-backed
-├── TrustShield.swift              — address-bar shield icon + details sheet
-└── ENSInterstitial.swift          — full-webArea gates
-
-Freedom/FreedomTests/
-├── ConsensusResolveTests.swift    — orchestrator: degraded paths, second-wave escalation, conflict
-├── AnchorCorroborationTests.swift — median, plurality+majority, cache, infeasibility, partial failure
-├── QuorumWaveTests.swift          — bucket isolation, early resolve shapes, conflict variants
-├── EthereumRPCPoolTests.swift     — shuffle + quarantine + orphan cleanup
-├── ContenthashDecoderTests.swift  — codec coverage + Base58 vector
-├── CCIPResolverTests.swift        — OffchainLookup round-trip, gateway fallback, redirect cap
-├── ENSResolverTests.swift         — resolveContent end-to-end, cache, dedup, error mapping, revert classes
-├── ProvenTierCCIPTests.swift      — CCIP on the proven tiers: sender, gateway failure, callback revert, reverse
-├── ENSChainScopedResolveTests.swift — ENSIP-11 coin types, per-chain caches, no L1 fallback, ENSIP-19 reverse
-├── ENSNameCandidateTests.swift    — isPotentialEnsName vectors, scheme-aware URL.ensName, DNS+IPNS content key
-├── ENSv2ReadinessLiveTests.swift  — opt-in live run of the guide's fixtures (see docs/audits/ensv2-readiness.md)
-└── BrowserURLTests.swift          — parse rules (bare .eth, ens://, .eth redirect, case)
+├── NameSystem.swift      which strings are names
+├── ENSResolving.swift    the protocol, and what consumers get
+├── ENSResult.swift       content, errors, conflict groups
+├── ENSTrust.swift        levels, methods, block
+├── TrustShield.swift     shield and sheet
+└── ENSInterstitial.swift gates
+Packages/SwarmKit/Sources/CoreKit/   the engine's Swift client, and CoreGateway
 ```
 
-Every security-critical invariant has a test.
+## Tests
+
+- `NamingReplayTests` plays the lookups recorded for freedom-core (`Vectors/naming-replay.json`, an exact copy of `vectors/naming-replay.json` there) through the app and the real engine: the settings go in, the recorded servers, gateways and light client answer, and what the app shows is compared. Longer scenarios and those with special limits are the core's own. The few whose outcome differs on purpose are listed in the test.
+- `NameResolverTests`: settings no recording has, such as only an own server, one provider, or none.
+- `CoreAdaptersTests`: servers, HTTP rules, gateways, proofs, restarts.
+- `ENSResolutionOrderTests`, `ENSNameCandidateTests`, `TezosDomainsTests`, `NameSystemTests`: settings and names.
+- `ENSv2ReadinessLiveTests`: the [ENSv2 readiness guide](https://docs.ens.domains/web/ensv2-readiness/)'s names on the real network, opt-in (`docs/audits/ensv2-readiness.md`).

@@ -200,8 +200,17 @@ private struct TrustSummary: View {
             detailsHeader
             LabeledContent("Responded", value: trust.agreed.first ?? "—")
                 .font(.caption)
-            LabeledContent("Block", value: String(trust.block.number))
-                .font(.caption)
+            BlockRow(trust: trust)
+        }
+    }
+}
+
+private struct BlockRow: View {
+    let trust: ENSTrust
+
+    var body: some View {
+        if let block = trust.block {
+            LabeledContent("Block", value: String(block.number)).font(.caption)
         }
     }
 }
@@ -227,8 +236,7 @@ private struct ConflictGroups: View {
                 .background(Color(.secondarySystemBackground))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
             }
-            LabeledContent("Block", value: String(trust.block.number))
-                .font(.caption)
+            BlockRow(trust: trust)
         }
     }
 
