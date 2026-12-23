@@ -1,6 +1,6 @@
 # Moving the iOS app onto freedom-core
 
-**Status:** proposal, 2026-12-22, updated 2026-12-23. No migration code exists. Nothing starts until the [decisions](#11-decisions) are made. **Decided 2026-12-23:** iCloud Keychain stays as the wallet's backup (D1); the order in [section 9](#9-milestones) (D2); all work goes to an integration branch.
+**Status:** proposal, 2026-12-22, updated 2026-12-23. No migration code exists. Nothing starts until the [decisions](#11-decisions) are made. **Decided 2026-12-23:** iCloud Keychain stays as the wallet's backup (D1); the order in [section 9](#9-milestones) (D2); the Swarm and Radicle nodes keep starting without Face ID (D4); all work goes to an integration branch.
 
 **Summary.** The app should embed freedom-core's own engine, the code desktop runs as `freedom-cored`, inside the app process behind one entry point in freedom-mobile-ffi. I tested this against the code: the engine builds for iOS, runs in-process on a simulator, produces the right addresses, and stops and restarts cleanly. It needs one refactor first, because today the engine exists only as a program and not as a library. Chain data and names should move first, because they hold no keys and everything else depends on them. The vault, all signing, `window.swarm` and the node identities then move together in one release, because a key can't live in two places. Page requests, approvals and sends follow. The biggest risk is not the crypto, which already matches desktop exactly. It is the backup: today's wallet is backed up only by iCloud Keychain, and users were never shown their recovery phrase. iCloud Keychain stays, which needs a written exception to two of the core's key-storage rules.
 
@@ -143,6 +143,7 @@ Desktop is the reference. "Core" below means the app changes.
 | **Reverse names** | checked by one source | quorum, forward check, normalization (`0004:329-377`) | **Core** |
 | **Approval** | answer in Swift, side choices written by the sheet | one-time token bound to site, document, account and content (`0012:265-300`) | **Core** |
 | **Auto-approve** | transactions only, no expiry, no limits | 30 days, rate limits, fee check; also signatures (`0012:417-438`) | **Core.** Existing rules are not imported; sites ask once more, as on desktop (`0012:424`) |
+| **Nodes at launch** | Swarm and Radicle start without Face ID | Bee starts; Radicle waits for the unlock (`0008:905-916`) | **iOS** ([D4](#11-decisions)) |
 | **Account per site** | all sites follow the active wallet | each site keeps the account chosen at connect | **Core** ([D7](#11-decisions)) |
 | **Changing chain** | asks | doesn't ask; the send sheet names the chain | **Core** |
 | **Wallet on `ipfs://`, `ipns://`, `rad://`** | refused | allowed | [D8](#11-decisions) |
@@ -248,7 +249,7 @@ Each needs its design amendment merged first, then the code. Every pull request 
 | **C2** | 0004 | the core runs the whole Myotis name lookup. Today the host does part of it (`0004:119`, `desktop:ens/myotis-resolver.js:50-102`). Removes "no mobile driver" (`0004:36`) | **yes:** desktop deletes that file |
 | **C3** | 0005, 0003 | agreed contract errors count as verified; a named error when sources disagree on a block; removes "no mobile driver" (`0005:46`) | **yes** |
 | **C4** | 0013 | Apple key store in Rust; password made by the core; the iCloud backup, with its exception to rule 4 in AGENTS.md; deleting a vault with Face ID (`vault.delete` needs a password today, `core:crates/freedom-cored/src/vault.rs:2779`); `grants.import`; hidden wallets and order | small additions |
-| **C5** | 0008, and rule 3 in AGENTS.md | in-process hand-over of the Bee and Radicle keys, Rust to Rust, never over the protocol | no |
+| **C5** | 0008, and rule 3 in AGENTS.md | in-process hand-over of the Bee and Radicle keys, Rust to Rust, never over the protocol; on phones, both nodes may start before the first unlock (D4) | no: Radicle still waits for the unlock there |
 | **C6** | 0012 | a remote-signer session for OpenLV: never stored, never auto-approved; refuse a send whose `chainId` isn't the selected network | the refusal, **yes** |
 | **C7** | 0011, 0012 | one shared function for a page's permission key, with vectors, including `tez://` | **yes:** desktop can drop its copy |
 | **C8** | new design for **APR-6** | nonce, order of saving and sending, broadcast, resend, finality | **yes:** replaces about 4,100 lines there |
@@ -353,7 +354,7 @@ In the order they block work.
 | **D1** | Does iCloud Keychain stay as the wallet's backup? | **Decided 2026-12-23: yes, for now.** See [section 7](#the-icloud-backup-stays-d1-decided-2026-12-23) and [section 13](#13-later-secure-enclave-and-passkeys) |
 | **D2** | Accept the changed order: chain data and names first, then all keys in one release? | **Decided 2026-12-23: yes.** |
 | **D3** | Move nonce and broadcast (APR-6) into the core before iOS page sends? | **Accepted 2026-12-23: yes.** Otherwise I'd port desktop's JavaScript to Swift and throw it away later |
-| **D4** | May Swarm and Radicle start before the first unlock, from keys sealed on the device? | Yes. Otherwise `bzz://` and `rad://` pages wait for Face ID after every app start. Bee already works this way on desktop; for Radicle it changes a decision recorded there (`0008:905-916`) |
+| **D4** | May Swarm and Radicle start before the first unlock, from keys sealed on the device? | **Decided 2026-12-23: yes, as today.** Otherwise `bzz://` and `rad://` pages would wait for Face ID after every app start. The two node keys are stored for this phone only and open without a prompt; wallet keys still need Face ID. Desktop's Bee already works this way. For Radicle, desktop's rule (`0008:905-916`) stays on desktop, and the design gets an exception for phones (C5) |
 | **D5** | May the core take over the Myotis name lookup, changing desktop too? | Yes. Otherwise Swift keeps a second resolver. On desktop, users see no difference: a step that runs in JavaScript today moves into the core, and `desktop:ens/myotis-resolver.js` is deleted |
 | **D6** | Keep Blockscout as a second check for the Swarm wallet scan? | **No** (corrected 2026-12-23; I first recommended keeping it). It answers apps with a bot challenge (HTTP 403, checked 2026-12-23). The core already has desktop's replacement: the quorum first, then one server for a span no quorum can serve (`0005:1228-1230`). Ant re-reads every batch and chequebook that server names, so it can hide one but not invent one |
 | **D7** | One account per site, chosen at connect, instead of all sites following the active wallet? | Yes, as on desktop |
