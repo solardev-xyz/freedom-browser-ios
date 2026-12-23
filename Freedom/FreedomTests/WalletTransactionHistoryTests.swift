@@ -118,10 +118,10 @@ final class WalletTransactionHistoryTests: XCTestCase {
 
     func testReceiptDecodesFromRPCShape() throws {
         let json = #"{"status":"0x1","blockNumber":"0x2a","gasUsed":"0x5208","effectiveGasPrice":"0x1","logs":[]}"#
-        let receipt = try RPCSession.decoder.decode(WalletRPC.TransactionReceipt.self, from: Data(json.utf8))
+        let receipt = try JSONDecoder().decode(WalletRPC.TransactionReceipt.self, from: Data(json.utf8))
         XCTAssertTrue(receipt.succeeded)
         XCTAssertEqual(receipt.blockNumber, "0x2a")
-        let legacy = try RPCSession.decoder.decode(WalletRPC.TransactionReceipt.self, from: Data(#"{"blockNumber":"0x1"}"#.utf8))
+        let legacy = try JSONDecoder().decode(WalletRPC.TransactionReceipt.self, from: Data(#"{"blockNumber":"0x1"}"#.utf8))
         XCTAssertFalse(legacy.succeeded)
     }
 

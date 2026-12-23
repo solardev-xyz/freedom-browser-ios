@@ -1,4 +1,5 @@
 import BigInt
+import Synchronization
 import XCTest
 import web3
 @testable import Freedom
@@ -30,63 +31,20 @@ final class TransactionServiceTests: XCTestCase {
         return vault
     }
 
-    /// Deterministic RPC responses keyed by method name. The transport
-    /// records every payload the service emits so we can assert on the
-    /// wire format. `prepare` fires its three RPCs concurrently (async
-    /// let), so the transport closure runs on multiple threads at once —
-    /// the lock is what makes the `@unchecked Sendable` claim true
-    /// (unsynchronized, this corrupted the heap and crashed whichever
-    /// test ran next, a long-standing intermittent suite flake).
-    private final class StubRPC: @unchecked Sendable {
-        private let lock = NSLock()
-        var responses: [String: [Data]] = [:]
-        private(set) var capturedBodies: [Data] = []
+    private var chains: FakeChains { chainStack.chains }
 
-        var transport: WalletRPC.Transport {
-            { [weak self] _, body in
-                guard let self else { throw URLError(.cancelled) }
-                self.lock.lock()
-                defer { self.lock.unlock() }
-                self.capturedBodies.append(body)
-                let parsed = try JSONSerialization.jsonObject(with: body) as? [String: Any]
-                let method = parsed?["method"] as? String ?? ""
-                guard var queue = self.responses[method], !queue.isEmpty else {
-                    throw URLError(.unknown)
-                }
-                let next = queue.removeFirst()
-                self.responses[method] = queue
-                return next
-            }
-        }
-
-        func decodedMethodCalls() -> [String] {
-            capturedBodies.compactMap { body in
-                (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["method"] as? String
-            }
-        }
-    }
-
-    private func makeService(vault: Vault, stub: StubRPC) -> TransactionService {
-        let registry = chainStack.registry
-        registry.walletRPC = WalletRPC(registry: registry, transport: stub.transport)
-        return TransactionService(vault: vault, registry: registry)
+    private func makeService(vault: Vault) -> TransactionService {
+        TransactionService(vault: vault, rpc: chainStack.rpc)
     }
 
     // MARK: - prepare
 
     func testPrepareParallelizesCallsAndComputesMaxFee() async throws {
         let vault = try await makeUnlockedVault()
-        let stub = StubRPC()
-        stub.responses = [
-            "eth_getTransactionCount": [try rpcResult("0xa")],  // 10
-            "eth_gasPrice": [try rpcResult("0x77359400")],      // 2 gwei
-            "eth_estimateGas": [try rpcResult("0x5208")],       // 21000
-            // Base fee low enough that the quote clears the oracle's
-            // floor — the floor's own math is covered in GasOracleTests.
-            "eth_getBlockByNumber": [try rpcResult(["baseFeePerGas": "0x1"])],
-        ]
-
-        let service = makeService(vault: vault, stub: stub)
+        chains.answers = ["eth_getTransactionCount": ["0xa"], "eth_estimateGas": ["0x5208"]]
+        // The floor above the base fee is `GasOracleTests`'.
+        chains.fee = .success(ChainFees(gasPrice: 2_000_000_000, baseFee: 1))
+        let service = makeService(vault: vault)
         let quote = try await service.prepare(
             from: EthereumAddress("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"),
             to: EthereumAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"),
@@ -100,11 +58,12 @@ final class TransactionServiceTests: XCTestCase {
         XCTAssertEqual(quote.gasLimit, BigUInt(21_000))
         XCTAssertEqual(quote.maxFeeWei, BigUInt(2_000_000_000) * BigUInt(21_000))
 
-        let calls = stub.decodedMethodCalls().sorted()
-        XCTAssertEqual(
-            calls,
-            ["eth_estimateGas", "eth_gasPrice", "eth_getBlockByNumber", "eth_getTransactionCount"]
-        )
+        let estimate = try XCTUnwrap(chains.asked.first { $0.method == "eth_estimateGas" })
+        XCTAssertEqual(estimate.params, [[
+            "from": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266", "to": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+            "value": "0xde0b6b3a7640000", "data": "0x",
+        ]])
+        XCTAssertEqual(chains.asked.map(\.method).sorted(), ["eth_estimateGas", "eth_getTransactionCount"])
     }
 
     // MARK: - send
@@ -113,21 +72,16 @@ final class TransactionServiceTests: XCTestCase {
     /// (chainId=100) that's 235 or 236. If this test fails with v=208/209,
     /// Argent's legacy-tx signing is mis-encoding v for non-mainnet chains.
     /// We decode from raw RLP bytes since SignedTransaction.v is internal.
-    /// `eth_estimateGas` precheck failure rewraps `WalletRPC.Error.insufficientFunds`
-    /// as `TransactionService.Error.insufficientBalance` so the UI doesn't
-    /// import `WalletRPC.Error`.
+    /// The estimate's failure for want of money is
+    /// `TransactionService.Error.insufficientBalance`.
     func testPrepareMapsInsufficientFundsToDomainError() async throws {
         let vault = try await makeUnlockedVault()
-        let stub = StubRPC()
-        stub.responses = [
-            "eth_getTransactionCount": [try rpcResult("0xa")],
-            "eth_gasPrice": [try rpcResult("0x77359400")],
-            "eth_getBlockByNumber": [try rpcResult(["baseFeePerGas": "0x1"])],
-            "eth_estimateGas": [
-                try rpcError(code: -32000, message: "err: insufficient funds for gas * price + value"),
-            ],
-        ]
-        let service = makeService(vault: vault, stub: stub)
+        chains.answers["eth_getTransactionCount"] = ["0xa"]
+        chains.fee = .success(ChainFees(gasPrice: 2_000_000_000, baseFee: 1))
+        chains.failures["eth_estimateGas"] = ChainFailure(
+            message: "err: insufficient funds for gas * price + value", code: -32000
+        )
+        let service = makeService(vault: vault)
 
         do {
             _ = try await service.prepare(
@@ -177,11 +131,12 @@ final class TransactionServiceTests: XCTestCase {
 
     func testSendBroadcastsSignedRawAndReturnsHash() async throws {
         let vault = try await makeUnlockedVault()
-        let stub = StubRPC()
-        stub.responses = [
-            "eth_sendRawTransaction": [try rpcResult("0xdeadbeef")],
-        ]
-        let service = makeService(vault: vault, stub: stub)
+        let sent = Mutex<[JSONValue]>([])
+        chainStack.network = { _, body in
+            sent.withLock { $0.append(JSONValue(text: String(decoding: body, as: UTF8.self))!) }
+            return .init(200, #"{"jsonrpc":"2.0","id":1,"result":"0xwhatever"}"#)
+        }
+        let service = makeService(vault: vault)
 
         let fromHDKey = try vault.signingKey(at: .mainUser)
         let quote = TransactionService.Quote(
@@ -197,14 +152,13 @@ final class TransactionServiceTests: XCTestCase {
             quote: quote,
             on: .gnosis
         )
-        XCTAssertEqual(hash, "0xdeadbeef")
 
-        // Verify the wire body contained a 0x-prefixed raw-tx hex — the
-        // exact bytes change per nonce/key but the shape is invariant.
-        let body = try XCTUnwrap(stub.capturedBodies.last)
-        let parsed = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: Any])
-        let params = try XCTUnwrap(parsed["params"] as? [String])
-        let raw = try XCTUnwrap(params.first)
+        // The exact bytes change with nonce and key, the shape doesn't.
+        XCTAssertEqual(sent.withLock(\.count), 1)
+        let body = try XCTUnwrap(sent.withLock(\.first))
+        XCTAssertEqual(body["method"], "eth_sendRawTransaction")
+        let raw = try XCTUnwrap(body["params"]?.array?.first?.string)
+        XCTAssertEqual(hash, raw.web3.hexData?.web3.keccak256.web3.hexString, "its own hash, whatever a server says")
         XCTAssertTrue(raw.hasPrefix("0x"))
         // Double-0x prefix got shipped once — check specifically. A valid
         // signed tx hex never starts with "0x0".
@@ -220,16 +174,9 @@ final class TransactionServiceTests: XCTestCase {
     // MARK: - awaitConfirmation
 
     func testAwaitConfirmationReturnsBlockNumberWhenSeen() async throws {
-        let stub = StubRPC()
-        stub.responses = [
-            "eth_getTransactionReceipt": [
-                try rpcResult(NSNull()),             // not yet seen
-                try rpcResult(NSNull()),             // still pending
-                try rpcResult(["blockNumber": "0x7b", "status": "0x1"]),  // 123
-            ],
-        ]
+        chains.answers["eth_getTransactionReceipt"] = [.null, .null, ["blockNumber": "0x7b", "status": "0x1"]]
         let vault = try await makeUnlockedVault()
-        let service = makeService(vault: vault, stub: stub)
+        let service = makeService(vault: vault)
 
         let block = try await service.awaitConfirmation(
             hash: "0xaaa",
@@ -241,14 +188,9 @@ final class TransactionServiceTests: XCTestCase {
     }
 
     func testAwaitConfirmationTimesOut() async throws {
-        let stub = StubRPC()
-        // Always-null responses (20 of them, well beyond the ~10 polls
-        // the short timeout will fit).
-        stub.responses = [
-            "eth_getTransactionReceipt": Array(repeating: try rpcResult(NSNull()), count: 20),
-        ]
+        chains.answers["eth_getTransactionReceipt"] = [.null]
         let vault = try await makeUnlockedVault()
-        let service = makeService(vault: vault, stub: stub)
+        let service = makeService(vault: vault)
 
         do {
             _ = try await service.awaitConfirmation(
@@ -264,14 +206,9 @@ final class TransactionServiceTests: XCTestCase {
     }
 
     func testAwaitConfirmationRejectsARevertedTransaction() async throws {
-        let stub = StubRPC()
-        stub.responses = [
-            "eth_getTransactionReceipt": [
-                try rpcResult(["blockNumber": "0x7b", "status": "0x0"]),
-            ],
-        ]
+        chains.answers["eth_getTransactionReceipt"] = [["blockNumber": "0x7b", "status": "0x0"]]
         let vault = try await makeUnlockedVault()
-        let service = makeService(vault: vault, stub: stub)
+        let service = makeService(vault: vault)
 
         do {
             _ = try await service.awaitConfirmation(

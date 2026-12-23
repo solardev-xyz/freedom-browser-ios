@@ -402,7 +402,7 @@ final class BrowserTab {
         self.settings = settings
         self.adblock = adblock
         self.ipfs = ipfs
-        self.onchainLoader = OnchainAppLoader(registry: wallet.chainRegistry, chainStore: wallet.chainStore)
+        self.onchainLoader = OnchainAppLoader(chains: wallet.rpc.chains, chainStore: wallet.chainStore)
         let config: WKWebViewConfiguration
         if let popupConfiguration {
             // WebKit-initiated popup (window.open / target=_blank): the
@@ -548,7 +548,7 @@ final class BrowserTab {
         bridgeGate.pageURL = { [weak self] in self?.bridgePageURL }
         if !isPrivate {
         let router = RPCRouter(
-            registry: wallet.chainRegistry,
+            chains: wallet.rpc.chains,
             permissionStore: wallet.permissionStore,
             activeChain: { WalletDefaults.activeChain(in: chainStore) },
             pinnedChain: { pin.chainID.flatMap { chainStore.chain(id: $0) } }

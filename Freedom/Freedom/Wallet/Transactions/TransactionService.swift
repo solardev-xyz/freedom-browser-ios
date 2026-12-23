@@ -34,18 +34,18 @@ final class TransactionService {
     }
 
     @ObservationIgnored let vault: Vault
-    @ObservationIgnored let registry: ChainRegistry
+    @ObservationIgnored let rpc: WalletRPC
     @ObservationIgnored let nonceTracker: NonceTracker
     @ObservationIgnored let gasOracle: GasOracle
     /// Where broadcasts are recorded (desktop's tx-recorder). Optional so
     /// the service stays constructible without a store in tests.
     @ObservationIgnored var history: WalletTransactionHistoryStore?
 
-    init(vault: Vault, registry: ChainRegistry) {
+    init(vault: Vault, rpc: WalletRPC) {
         self.vault = vault
-        self.registry = registry
-        self.nonceTracker = NonceTracker(rpc: registry.walletRPC)
-        self.gasOracle = GasOracle(rpc: registry.walletRPC)
+        self.rpc = rpc
+        self.nonceTracker = NonceTracker(rpc: rpc)
+        self.gasOracle = GasOracle(chains: rpc.chains)
     }
 
     /// Translates a logical "send N of token T to recipient" into the
@@ -91,7 +91,7 @@ final class TransactionService {
     ) async throws -> Quote {
         async let nonce = nonceTracker.next(for: from.asString(), on: chain)
         async let gasPriceWei = gasOracle.suggestedGasPrice(on: chain)
-        async let gasLimitHex = registry.walletRPC.estimateGas(
+        async let gasLimitHex = rpc.estimateGas(
             from: from.asString(),
             to: to.asString(),
             valueHex: "0x" + String(valueWei, radix: 16),
@@ -109,9 +109,7 @@ final class TransactionService {
                 gasPrice: try await gasPriceWei,
                 gasLimit: gasLimit
             )
-        } catch WalletRPC.Error.insufficientFunds {
-            // Don't leak WalletRPC internals into the UI — the send flow
-            // catches `TransactionService.Error` only.
+        } catch let failure as ChainFailure where failure.isInsufficientFunds {
             throw Error.insufficientBalance
         }
     }
@@ -181,7 +179,7 @@ final class TransactionService {
             // `raw.web3.hexString` already includes the `0x` prefix;
             // prepending another is how we shipped "0x0x..." as the RPC
             // param and got -32602 back. Don't.
-            let hash = try await registry.walletRPC.sendRawTransaction(
+            let hash = try await rpc.sendRawTransaction(
                 rawHex: raw.web3.hexString,
                 on: chain
             )
@@ -189,8 +187,7 @@ final class TransactionService {
             if let context, let history {
                 // Best-effort ledger: the broadcast already happened.
                 let row = history.record(txHash: hash, chainID: chain.id, from: quote.from.asString(), context: context)
-                let rpc = registry.walletRPC
-                history.track(row, pollInterval: chain.pollInterval) { hash, _ in
+                history.track(row, pollInterval: chain.pollInterval) { [rpc] hash, _ in
                     try await rpc.getTransactionReceipt(hash: hash, on: chain)
                 }
             }
@@ -218,7 +215,7 @@ final class TransactionService {
             try Task.checkCancellation()
             // The receipt, not the transaction: a mined transaction
             // has a block number whether it succeeded or reverted.
-            if let receipt = try await registry.walletRPC.getTransactionReceipt(hash: hash, on: chain),
+            if let receipt = try await rpc.getTransactionReceipt(hash: hash, on: chain),
                let blockHex = receipt.blockNumber,
                let block = Hex.int(blockHex) {
                 guard receipt.succeeded else { throw Error.transactionReverted }

@@ -55,6 +55,21 @@ public struct CoreRequest: Sendable, Equatable {
     public func params<Params: Decodable>(_: Params.Type = Params.self) throws -> Params {
         try JSONDecoder().decode(Params.self, from: json)
     }
+
+    /// The params as they arrived, for what is handed on unread.
+    public func members() throws -> CoreMembers { try CoreMembers(json) }
+}
+
+/// A reply that is JSON already. It goes out as it is written, and only
+/// whole: nothing else can hold one.
+public struct CoreJSON: Encodable, Sendable, Equatable {
+    public let data: Data
+
+    public init(_ data: Data) { self.data = data }
+
+    public func encode(to encoder: Encoder) throws {
+        throw EncodingError.invalidValue(self, .init(codingPath: encoder.codingPath, debugDescription: "Not a whole reply"))
+    }
 }
 
 /// Why the app didn't do what the engine asked. Names and chain data take
@@ -117,7 +132,10 @@ enum CoreMessage: Equatable {
     }
 
     static func result(_ id: UInt64, _ result: some Encodable) throws -> Data {
-        try encode(ReplyEnvelope(id: id, result: result))
+        if let json = result as? CoreJSON {
+            return Data(#"{"type":"response","id":\#(id),"result":"#.utf8) + json.data + Data("}".utf8)
+        }
+        return try encode(ReplyEnvelope(id: id, result: result))
     }
 
     static func refusal(_ id: UInt64, _ refusal: CoreRefusal) -> Data {
@@ -144,22 +162,37 @@ enum CoreOutcome: Sendable, Equatable {
         case .error(let error): throw error
         case .result(let json):
             if let value = try JSONDecoder().decode(ResultShape<Value>.self, from: json).value { return value }
-            throw CoreError(
-                code: CoreError.stateUnknown,
-                message: "Freedom couldn't confirm whether that took effect. Check, then try again if it didn't.",
-                data: json
-            )
+            throw Self.unsent(json)
         }
+    }
+
+    func members() throws -> CoreMembers {
+        switch self {
+        case .error(let error): throw error
+        case .result(let json):
+            let members = try CoreMembers(json)
+            if members["reply_too_large"] == Data("true".utf8) { throw Self.unsent(json) }
+            return members
+        }
+    }
+
+    /// The engine's word that its result was too large to send.
+    private static func unsent(_ json: Data) -> CoreError {
+        CoreError(
+            code: CoreError.stateUnknown,
+            message: "Freedom couldn't confirm whether that took effect. Check, then try again if it didn't.",
+            data: json
+        )
     }
 }
 
 /// The members of a JSON object, each as the JSON it arrived as. What isn't
 /// JSON breaks the protocol. A value Foundation can't take (more than 512
 /// levels deep, say) fails whoever reads it, not the engine's run.
-struct CoreMembers {
-    private(set) var values: [String: Data] = [:]
+public struct CoreMembers: Sendable {
+    public private(set) var values: [String: Data] = [:]
 
-    init(_ json: Data) throws {
+    public init(_ json: Data) throws {
         try json.withUnsafeBytes { bytes in
             guard String(validating: bytes, as: UTF8.self) != nil else { throw CoreMalformed() }
             var scanner = Scanner(bytes: bytes)
@@ -181,9 +214,9 @@ struct CoreMembers {
         }
     }
 
-    subscript(_ name: String) -> Data? { values[name] }
+    public subscript(_ name: String) -> Data? { values[name] }
 
-    func read<Value: Decodable>(_ name: String) throws -> Value {
+    public func read<Value: Decodable>(_ name: String, as _: Value.Type = Value.self) throws -> Value {
         guard let json = values[name] else { throw CoreMalformed() }
         return try JSONDecoder().decode(Value.self, from: json)
     }

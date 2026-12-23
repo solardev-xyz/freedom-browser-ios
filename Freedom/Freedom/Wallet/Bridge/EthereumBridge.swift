@@ -519,6 +519,8 @@ final class EthereumBridge: NSObject, WKScriptMessageHandler {
     }
 
     private func reply(id: Int, error: RPCRouter.ErrorPayload) {
-        replies.reply(id: id, errorObject: ["code": error.code, "message": error.message])
+        var object: [String: Any] = ["code": error.code, "message": error.message]
+        object["data"] = error.data?.foundation
+        replies.reply(id: id, errorObject: object)
     }
 }

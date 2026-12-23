@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// `wallet_switchEthereumChain` approval. Bridge has already resolved the
-/// requested chainID against `ChainRegistry` (unknown chains rejected
+/// requested chainID against `ChainStore` (unknown chains rejected
 /// with `4902` before the sheet shows) and short-circuited the no-op
 /// case (already on the requested chain → silent `null`); this sheet
 /// only handles real switches.

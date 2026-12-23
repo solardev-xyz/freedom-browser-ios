@@ -1,5 +1,4 @@
 import XCTest
-import web3
 @testable import Freedom
 
 /// URL shapes, permission keys and the `html()` decode for contract-hosted
@@ -73,37 +72,5 @@ final class OnchainAppRefTests: XCTestCase {
         }
         XCTAssertEqual(canon, app)
         XCTAssertEqual(BrowserURL.onchain(app: app, path: "/swap").url.absoluteString, "web3://\(zswap):100/swap")
-    }
-
-    // MARK: - html() decode
-
-    private func encodeString(_ s: String) -> String {
-        let encoder = ABIFunctionEncoder("_")
-        try! encoder.encode(s)
-        return Data(try! encoder.encoded().dropFirst(4)).web3.hexString
-    }
-
-    func testDecodeHTMLRoundTrip() throws {
-        let html = "<!doctype html><title>zSwap</title><p>hi ü 🦇</p>"
-        XCTAssertEqual(try OnchainAppRef.decodeHTML(encodeString(html)), html)
-    }
-
-    func testDecodeHTMLRejectsMalformedAndOversized() {
-        XCTAssertThrowsError(try OnchainAppRef.decodeHTML("0x"))
-        XCTAssertThrowsError(try OnchainAppRef.decodeHTML("zz"))
-        XCTAssertThrowsError(try OnchainAppRef.decodeHTML("0x1234"))
-        // Encoded size over the cap fails before any decode is attempted.
-        let huge = "0x" + String(repeating: "00", count: OnchainAppRef.maxHTMLBytes + 96)
-        XCTAssertThrowsError(try OnchainAppRef.decodeHTML(huge)) { error in
-            XCTAssertEqual(error as? OnchainAppError, .tooLarge)
-        }
-    }
-
-    func testHtmlHashIsKeccakOfUTF8() {
-        XCTAssertEqual(
-            OnchainAppRef.htmlHash(""),
-            "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
-        )
-        XCTAssertEqual(OnchainAppRef.htmlHash("<p>a</p>").count, 66)
     }
 }

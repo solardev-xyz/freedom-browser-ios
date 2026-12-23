@@ -3,18 +3,17 @@ import OSLog
 
 private let log = Logger(subsystem: "com.browser.Freedom", category: "AntChain")
 
-/// Serves the embedded Swarm node's Gnosis JSON-RPC requests from the
-/// app's chain-data router — desktop's `ant-chain-bridge.js` (PR #419)
-/// over ant's host transport callback (`ant_set_chain_transport`, ant
-/// #77) instead of a loopback HTTP endpoint.
+/// Serves the embedded Swarm node's Gnosis JSON-RPC requests from the app's
+/// chain data: desktop's `ant-chain-bridge.js` (PR #419) over ant's host
+/// transport callback (`ant_set_chain_transport`, ant #77) instead of a
+/// loopback HTTP endpoint.
 ///
-/// Ant keeps issuing exactly the eight requests it always issued; this
-/// only decides where they are answered: reads follow Gnosis's
-/// configured policy (Myotis → Colibri → RPC quorum → direct), signed
-/// transactions the broadcast policy. A read that exhausts every source
-/// comes back as a JSON-RPC error, never as a fabricated empty result
-/// and never as a `-32000` (ant's "coverage gap, ask the pinned URL
-/// instead" signal — for a broadcast that would be a second send).
+/// Ant keeps issuing exactly the eight requests it always issued; this only
+/// decides where they are answered: reads follow Gnosis's configured order,
+/// signed transactions its order for sending. A read that no source answers
+/// comes back as a JSON-RPC error, never as a fabricated empty result and
+/// never as a `-32000` (ant's "coverage gap, ask the pinned URL instead"
+/// signal — for a broadcast that would be a second send).
 ///
 /// The callback runs on ant's blocking pool; `serve` blocks that thread
 /// on a main-actor task. `SwarmNode` never calls into ant from the
@@ -30,23 +29,18 @@ final class AntChainBridge {
     static let broadcastMethod = "eth_sendRawTransaction"
     /// Desktop `MAX_RESPONSE`: a body ant would not accept anyway.
     static let maxResponseBytes = 16 * 1024 * 1024
-    static let maxErrorMessage = 500
-    /// A log scan gets a longer quorum budget than an interactive read:
-    /// a full-history answer can take seconds. The direct tier gets the
-    /// same per endpoint. It fits `requestTimeout` with room for the
-    /// router's own handling (desktop `LOG_SCAN_QUORUM_TIMEOUT_MS`).
-    static let logScanQuorumTimeout: TimeInterval = 30
-    /// Desktop `timeoutMs`: the whole routed request.
-    static let requestTimeout: TimeInterval = 120
+    nonisolated static let maxErrorMessage = 500
 
-    private let router: ChainDataRouter
+    private let chains: any ChainReading
+    private let sender: TransactionSender
 
-    init(router: ChainDataRouter) {
-        self.router = router
+    init(chains: any ChainReading, sender: TransactionSender) {
+        self.chains = chains
+        self.sender = sender
     }
 
     /// The closure `SwarmNode.chainTransport` takes. Blocks the calling
-    /// (non-main) thread until the router answers.
+    /// (non-main) thread until there is an answer.
     nonisolated var transport: @Sendable (String) -> String? {
         { [self] request in
             let box = ResultBox()
@@ -60,183 +54,138 @@ final class AntChainBridge {
         }
     }
 
-    /// One JSON-RPC request in, one response body out (`nil` only when
-    /// the request cannot even be parsed as JSON — ant then falls back
-    /// to its pinned URL, which is also what it does for a body it can't
-    /// read).
-    func serve(_ raw: String) async -> String? {
-        guard let data = raw.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) else {
-            return Self.encode(Self.errorBody(id: NSNull(), code: -32700, message: "Invalid JSON"))
-        }
-        guard let request = object as? [String: Any],
-              request["jsonrpc"] as? String == "2.0",
-              let id = request["id"], Self.validID(id),
-              let params = request["params"] as? [Any] else {
-            return Self.encode(Self.errorBody(id: NSNull(), code: -32600, message: "Single JSON-RPC request with id and params required"))
-        }
-        let method = request["method"] as? String ?? ""
-        // The bridge serves one chain, so it answers the chain id itself.
-        // ant v0.5.58+ keys its saved wallet scan by it and asks first; a
-        // refusal fails the scan before any log is read (desktop #508).
-        if method == "eth_chainId" {
-            return Self.encode(["jsonrpc": "2.0", "id": id, "result": "0x" + String(Self.chainID, radix: 16)])
-        }
-        guard Self.readMethods.contains(method) || method == Self.broadcastMethod else {
-            return Self.encode(Self.errorBody(id: id, code: -32601, message: "Method not available to Ant"))
-        }
+    private struct Request: Decodable {
+        let jsonrpc: String
+        let id: JSONValue
+        let method: String?
+        let params: [JSONValue]
 
-        do {
-            let result: Any
-            let source: ChainSource
-            if method == Self.broadcastMethod {
-                guard params.count == 1, let rawTransaction = params[0] as? String,
-                      SignedTransactionInspector.chainID(rawTransaction: rawTransaction) == Self.chainID else {
-                    return Self.encode(Self.errorBody(id: id, code: -32602, message: "Expected a signed Gnosis transaction"))
-                }
-                let receipt = try await withTimeout(Self.requestTimeout) {
-                    try await self.router.broadcast(chainID: Self.chainID, rawTransaction: rawTransaction)
-                }
-                result = receipt.hash
-                source = receipt.source
-            } else {
-                var options = ChainDataRouter.Options()
-                // Ant's polling must not queue ahead of wallet/app reads.
-                options.background = true
-                if method == "eth_getLogs" {
-                    options = Self.logScanOptions(params: params)
-                }
-                let answer = try await withTimeout(Self.requestTimeout) {
-                    try await self.router.request(chainID: Self.chainID, method: method, params: params, context: .wallet, options: options)
-                }
-                result = answer.result
-                source = answer.source
+        /// A string (≤ 128) or an integer.
+        var hasValidID: Bool {
+            switch id {
+            case .string(let text): text.count <= 128
+            case .number(let number): number == number.rounded()
+            default: false
             }
-            let body: [String: Any] = ["jsonrpc": "2.0", "id": id, "result": result]
-            guard let encoded = Self.encode(body) else {
-                return Self.encode(Self.errorBody(id: id, code: -32002, message: "Chain response is not JSON"))
-            }
-            if encoded.utf8.count > Self.maxResponseBytes {
-                return Self.encode(Self.errorBody(id: id, code: -32002, message: "Chain response exceeds bridge limit"))
-            }
-            log.info("[Ant chain] \(method, privacy: .public) via \(source.rawValue, privacy: .public)")
-            return encoded
-        } catch {
-            let reply = Self.errorReply(method: method, error: error)
-            log.warning("[Ant chain] \(method, privacy: .public) failed (\(reply.code))")
-            return Self.encode(Self.errorBody(id: id, code: reply.code, message: reply.message, data: reply.data))
         }
     }
 
-    /// Router options for ant's `eth_getLogs` (window-halving) scans.
-    /// The RPC quorum answers every span it can: a log ant does not
-    /// receive is the one failure it cannot detect (it re-reads every
-    /// batch and chequebook it finds; a missing chequebook transfer would
-    /// make it deploy a second one). Myotis serves no logs, and Colibri
-    /// proves only the logs it returns, not that none are missing.
+    /// One JSON-RPC request in, one response body out.
+    func serve(_ raw: String) async -> String? {
+        guard let json = try? JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8)) else {
+            return Self.reply(.null, ErrorReply(code: -32700, message: "Invalid JSON"))
+        }
+        guard case .object = json, let request = try? JSONDecoder().decode(Request.self, from: Data(raw.utf8)),
+              request.jsonrpc == "2.0", request.hasValidID else {
+            return Self.reply(.null, ErrorReply(code: -32600, message: "Single JSON-RPC request with id and params required"))
+        }
+        let method = request.method ?? ""
+        do {
+            let result: Data
+            let source: String
+            switch method {
+            // The bridge serves one chain, so it answers the chain id itself.
+            // ant v0.5.58+ keys its saved wallet scan by it and asks first; a
+            // refusal fails the scan before any log is read (desktop #508).
+            case "eth_chainId":
+                (result, source) = (Data("\"0x\(String(Self.chainID, radix: 16))\"".utf8), "the app")
+            case Self.broadcastMethod:
+                guard request.params.count == 1, let transaction = request.params[0].string,
+                      SignedTransactionInspector.chainID(rawTransaction: transaction) == Self.chainID else {
+                    return Self.reply(request.id, ErrorReply(code: -32602, message: "Expected a signed Gnosis transaction"))
+                }
+                let hash = try await sender.send(transaction, onChain: Self.chainID)
+                (result, source) = (Data("\"\(hash)\"".utf8), "broadcast")
+            case _ where Self.readMethods.contains(method):
+                let answer = try await chains.read(Self.ask(method, request.params))
+                (result, source) = (answer.json, answer.source.rawValue)
+            default:
+                return Self.reply(request.id, ErrorReply(code: -32601, message: "Method not available to Ant"))
+            }
+            guard result.count <= Self.maxResponseBytes else {
+                return Self.reply(request.id, ErrorReply(code: -32002, message: "Chain response exceeds bridge limit"))
+            }
+            log.info("[Ant chain] \(method, privacy: .public) via \(source, privacy: .public)")
+            return Self.reply(request.id, "result", result)
+        } catch {
+            let reply = Self.errorReply(method: method, error: error)
+            log.warning("[Ant chain] \(method, privacy: .public) failed (\(reply.code))")
+            return Self.reply(request.id, reply)
+        }
+    }
+
+    /// Ant's polling must not queue ahead of what the user waits for.
     ///
-    /// The wallet scan's wider spans (a first scan, a catch-up after about
-    /// 14 hours offline) go to the direct tier: only one keyless Gnosis RPC
-    /// serves them, so no quorum can form, and window by window a first
-    /// scan takes most of an hour. Every other scan stays the quorum's; the
-    /// postage contract's whole history is also far too large to pass
-    /// through here (`SwarmNode.unverifiedLogsRPC` reads it).
-    /// Desktop `LOG_SCAN_ROUTER_OPTIONS` (freedom-browser #493, #1148).
-    static func logScanOptions(params: [Any]) -> ChainDataRouter.Options {
-        var options = ChainDataRouter.Options()
-        options.background = true
-        options.sources = isWalletScan(params) ? [.quorum, .direct] : [.quorum]
-        options.quorumTimeout = logScanQuorumTimeout
-        options.directTimeout = logScanQuorumTimeout
-        options.rankError = { AntLogScanErrors.rank($0) }
-        options.rangeCapOf = { AntLogScanErrors.rangeCap($0) }
-        return options
+    /// For `eth_getLogs`, the RPC quorum answers every span it can: a log ant
+    /// does not receive is the one failure it cannot detect (it re-reads every
+    /// batch and chequebook it finds; a missing chequebook transfer would make
+    /// it deploy a second one).
+    ///
+    /// The wallet scan's wider spans (a first scan, a catch-up after about 14
+    /// hours offline) may go to one server: only one keyless Gnosis RPC serves
+    /// them, so no quorum can form, and window by window a first scan takes
+    /// most of an hour. Every other scan stays the quorum's; the postage
+    /// contract's whole history is also far too large to pass through here
+    /// (`SwarmNode.unverifiedLogsRPC` reads it).
+    static func ask(_ method: String, _ params: [JSONValue]) -> ChainAsk {
+        var ask = ChainAsk(chainID: chainID, method: method, params: params, isBackground: true)
+        if method == "eth_getLogs" {
+            ask.isSwarmLogScan = true
+            if !isWalletScan(params) { ask.excluded = [.direct] }
+        }
+        return ask
     }
 
     /// xBZZ on Gnosis and ERC-20 `Transfer`: what ant's wallet scan reads.
     static let xbzzToken = "0xdbf3ea6f5bee45c02255b2c26a16f300502f68da"
     static let transferTopic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 
-    /// The xBZZ transfers out of one wallet between two block numbers (the
-    /// router can keep only a known span with the quorum), nothing wider.
-    static func isWalletScan(_ params: [Any]) -> Bool {
-        guard params.count == 1, let filter = params.first as? [String: Any],
-              (filter["address"] as? String)?.lowercased() == xbzzToken,
-              let topics = filter["topics"] as? [Any], topics.count == 2,
-              (topics[0] as? String)?.lowercased() == transferTopic,
-              LogScanRange.blockNumber(filter["fromBlock"]) != nil, LogScanRange.blockNumber(filter["toBlock"]) != nil,
-              let from = topics[1] as? String else { return false }
+    /// The xBZZ transfers out of one wallet between two block numbers (only a
+    /// known span can be kept with the quorum), nothing wider.
+    static func isWalletScan(_ params: [JSONValue]) -> Bool {
+        guard params.count == 1, let filter = params.first,
+              filter["address"]?.string?.lowercased() == xbzzToken,
+              case .array(let topics)? = filter["topics"], topics.count == 2,
+              topics[0].string?.lowercased() == transferTopic,
+              filter["fromBlock"]?.string.flatMap(Hex.int) != nil, filter["toBlock"]?.string.flatMap(Hex.int) != nil,
+              let from = topics[1].string else { return false }
         return from.count == 66 && from.hasPrefix("0x" + String(repeating: "0", count: 24))
     }
 
-    // MARK: - Error mapping (desktop `antErrorReply`)
+    // MARK: - Replies (desktop `antErrorReply`)
 
-    struct ErrorReply: Equatable {
+    nonisolated struct ErrorReply: Encodable, Equatable {
         let code: Int
         let message: String
-        let data: String?
-    }
-
-    /// The JSON-RPC error ant receives for a failed routed request. Codes
-    /// survive except `-32000`, which on the FFI transport means "can't
-    /// serve, replay against the pinned URL" and is therefore never
-    /// emitted for a genuine failure.
-    static func errorReply(method: String, error: Swift.Error) -> ErrorReply {
-        let leaf = Self.leaf(error)
-        var code = -32002
         var data: String?
-        var detail = Self.sanitize(ChainDataRouter.safeErrorMessage(leaf))
-        var message: String?
-        if let rpc = leaf as? WalletRPC.Error {
-            switch rpc {
-            case .rpc(let c, let m, let d):
-                code = c
-                detail = Self.sanitize(m)
-                if let d, d.hasPrefix("0x"), d.count <= 256 * 1024, d.dropFirst(2).allSatisfy(\.isHexDigit) { data = d }
-            case .insufficientFunds(let m):
-                code = -32003
-                detail = Self.sanitize(m)
-            case .broadcastUncertain:
-                message = "Broadcast outcome uncertain; reconcile the signed transaction"
-            case .noProviders:
-                detail = "no RPC providers configured"
-            case .invalidResponse, .allProvidersFailed:
-                break
-            }
-        } else if error is TimeoutError {
-            detail = "request timed out"
-        }
-        if code == -32000 { code = -32002 }
-
-        if method == "eth_getLogs" {
-            let rank = AntLogScanErrors.rank(leaf)
-            if rank == .timeout, !AntLogScanErrors.antShrinksOn(detail) {
-                // A timeout ant cannot recognise must still make it halve
-                // its window rather than give up.
-                detail = "query timeout (\(detail))"
-            } else if rank == .endpoint, AntLogScanErrors.antShrinksOn(detail),
-                      !(leaf is WalletRPC.Error) || AntLogScanErrors.isEndpointLimit(detail) {
-                // A throttle must not read as a range limit, or ant halves
-                // and repeats the scan against the throttle.
-                detail = "endpoint unavailable"
-            }
-        }
-        let text = message ?? (code == 3 ? "Execution reverted" : "Chain request failed\(detail.isEmpty ? "" : ": \(detail)")")
-        return ErrorReply(code: code, message: text, data: data)
     }
 
-    /// The error worth reporting: the router's most useful failure sits
-    /// first in `allProvidersFailed` (see `ErrorKeeper`).
-    private static func leaf(_ error: Swift.Error) -> Swift.Error {
-        if case .allProvidersFailed(let errors)? = error as? WalletRPC.Error, let first = errors.first {
-            return leaf(first)
+    /// The JSON-RPC error ant receives for a failed request. Codes survive
+    /// except `-32000`, which on the FFI transport means "can't serve, replay
+    /// against the pinned URL" and is therefore never emitted for a genuine
+    /// failure.
+    nonisolated static func errorReply(method: String, error: Swift.Error) -> ErrorReply {
+        if error is TransactionSender.Uncertain {
+            return ErrorReply(code: -32002, message: "Broadcast outcome uncertain; reconcile the signed transaction")
         }
-        return error
+        let failure = error as? ChainFailure ?? ChainFailure(message: "")
+        let code = failure.code ?? -32002
+        var detail = sanitize(failure.message)
+        if method == "eth_getLogs" { detail = AntLogScanErrors.detail(detail, of: failure) }
+        var data = failure.data?.string
+        if let hex = data, !hex.hasPrefix("0x") || hex.count > 256 * 1024 || !hex.dropFirst(2).allSatisfy(\.isHexDigit) {
+            data = nil
+        }
+        return ErrorReply(
+            code: code == -32000 ? -32002 : code,
+            message: code == 3 ? "Execution reverted" : "Chain request failed\(detail.isEmpty ? "" : ": \(detail)")",
+            data: data
+        )
     }
 
     /// Desktop `sanitizeErrorMessage`: no URLs (they may carry API keys),
     /// no control characters, bounded length.
-    static func sanitize(_ message: String) -> String {
+    nonisolated static func sanitize(_ message: String) -> String {
         var text = message.replacingOccurrences(
             of: #"\b[a-z][a-z0-9+.-]*://[^\s;,)]+"#, with: "[url]", options: [.regularExpression, .caseInsensitive]
         )
@@ -246,43 +195,17 @@ final class AntChainBridge {
         return String(text.prefix(maxErrorMessage))
     }
 
-    // MARK: - JSON helpers
-
-    /// A string (≤ 128) or an integer. JSON booleans also arrive as
-    /// `NSNumber`, and `NSNumber(1) as? Bool` succeeds, so the boolean
-    /// check has to look at the encoded type, not the value — ant's
-    /// requests all carry `"id": 1`.
-    static func validID(_ id: Any) -> Bool {
-        if let s = id as? String { return s.count <= 128 }
-        guard let n = id as? NSNumber, String(cString: n.objCType) != "c" else { return false }
-        return n.doubleValue == n.doubleValue.rounded()
+    private static func reply(_ id: JSONValue, _ error: ErrorReply) -> String? {
+        (try? JSONEncoder().encode(error)).flatMap { reply(id, "error", $0) }
     }
 
-    static func errorBody(id: Any, code: Int, message: String, data: String? = nil) -> [String: Any] {
-        var error: [String: Any] = ["code": code, "message": message]
-        if let data { error["data"] = data }
-        return ["jsonrpc": "2.0", "id": id, "error": error]
-    }
-
-    static func encode(_ body: [String: Any]) -> String? {
-        guard JSONSerialization.isValidJSONObject(body),
-              let data = try? JSONSerialization.data(withJSONObject: body) else { return nil }
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    private struct TimeoutError: Swift.Error {}
-
-    private func withTimeout<T: Sendable>(_ seconds: TimeInterval, _ work: @escaping @MainActor () async throws -> T) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask { @MainActor in try await work() }
-            group.addTask {
-                try await Task.sleep(for: .seconds(seconds))
-                throw TimeoutError()
-            }
-            let first = try await group.next()!
-            group.cancelAll()
-            return first
-        }
+    /// `value` is JSON already, and may be megabytes of it.
+    private static func reply(_ id: JSONValue, _ member: String, _ value: Data) -> String? {
+        guard let id = try? JSONEncoder().encode(id) else { return nil }
+        return String(
+            validating: Data(#"{"jsonrpc":"2.0","id":"#.utf8) + id + Data(",\"\(member)\":".utf8) + value + Data("}".utf8),
+            as: UTF8.self
+        )
     }
 }
 
@@ -290,77 +213,41 @@ private final class ResultBox: @unchecked Sendable {
     var value: String?
 }
 
-/// Desktop's `rankLogScanError` and its needle lists: how useful a failed
-/// `eth_getLogs` attempt is to ant, whose scan halves its window only
-/// when the error text matches `is_range_limit_error`'s needles.
-enum AntLogScanErrors {
-    /// Ant v0.5.45 `is_range_limit_error` (crates/ant-chain/src/discover.rs).
-    static let shrinkNeedles = [
+/// What ant makes of a failed log scan: it halves its window only when the
+/// error's text matches `is_range_limit_error`'s needles
+/// (crates/ant-chain/src/discover.rs, ant v0.5.80). freedom-core ranks the
+/// sources' errors by the same rules and hands on the most useful one.
+nonisolated enum AntLogScanErrors {
+    private static let rateLimitNeedles = [
+        "rate limit", "rate-limit", "ratelimit", "rate limited", "too many requests",
+        "request rate", "requests per", "per second", "request limit",
+    ]
+    private static let shrinkNeedles = [
         "block range", "range", "more than", "exceed", "too large", "10000", "limit",
         "logs matched", "response size", "up to a", "query timeout", "too many results",
     ]
-    static let timeoutText = #"time(?:d)?[\s-]?out"#
-    static let rangeSizeText = #"(?:max(?:imum)?|allowed|permitted) (?:block )?range|exceeds? (?:the )?(?:block )?range|(?:block )?range (?:is |of )?(?:too\b|larger|greater|wider|bigger|longer|more than|limit|exceed|limited|capped|size|span)|(?:limited to|up to) (?:an? )?[\w,.]+ (?:blocks? )?range"#
-    static let requestLimitText = #"too many (?:results|logs|blocks)|response size|logs? matched|(?:returned )?more than [\d,]+ (?:results|logs|blocks)|(?:max(?:imum)?|too many) (?:number of )?(?:results|logs|blocks)|result(?:s| set)? (?:size |limit|too large|exceed)"#
-    static let endpointLimitText = #"\brate\b|rate[\s-]?limit|too many requests|\b429\b|quota|credits?\b|daily request|capacity|requests? (?:per|limit)|throttl"#
-    static let endpointStateText = #"beyond (?:the )?(?:current |latest )?(?:executed )?(?:head|latest|chain)|(?:still |is )syncing|not (?:yet )?synced|head block|latest executed block"#
-
-    /// The block-range cap an endpoint names when it refuses a log query,
-    /// or nil when its reply names none (or is a throttle or a lagging
-    /// endpoint, whose numbers say nothing about the range it serves). A
-    /// cap on the number of results is not a block range. Measured
-    /// wordings (desktop `BLOCK_RANGE_CAP_TEXT`, 2026-10-03): Nethermind
-    /// "exceeds the maximum of 10000 blocks", publicnode "exceed maximum
-    /// block range: 50000", dRPC "ranges over 10000 blocks are not
-    /// supported", Alchemy-style "up to a 2K block range". Nethermind since
-    /// November 2026 (publicnode): "reads 20481 blocks without the log
-    /// index, over the maximum of 10000 per request".
-    static let blockRangeCapText = [
-        #"maximum of ([\d,]+)(k?) blocks?\b"#,
-        #"max(?:imum)? (?:allowed )?block range(?: is)?:? ?([\d,]+)(k?)\b"#,
-        #"(?:up to|limited to) an? ([\d,]+)(k?)[ -]?(?:blocks? )?range"#,
-        #"ranges? (?:over|above|greater than|larger than|wider than) ([\d,]+)(k?) blocks?\b"#,
-        #"\breads [\d,]+ blocks without the log index, over the maximum of ([\d,]+)(k?) per request\b"#,
-    ]
-
-    static func rangeCap(_ error: Swift.Error) -> Int? {
-        guard case .rpc(_, let message, _)? = error as? WalletRPC.Error,
-              !matches(endpointLimitText, message), !matches(endpointStateText, message) else { return nil }
-        for pattern in blockRangeCapText {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-                  let match = regex.firstMatch(in: message, range: NSRange(message.startIndex..., in: message)),
-                  let digits = Range(match.range(at: 1), in: message) else { continue }
-            let kilo = Range(match.range(at: 2), in: message).map { !message[$0].isEmpty } ?? false
-            guard let base = Int(message[digits].replacingOccurrences(of: ",", with: "")) else { return nil }
-            let (cap, overflow) = base.multipliedReportingOverflow(by: kilo ? 1_000 : 1)
-            return !overflow && cap > 0 ? cap : nil
-        }
-        return nil
-    }
+    private static let timeoutText = #"time(?:d)?[\s-]?out"#
+    private static let endpointLimitText = #"\brate\b|rate[\s-]?limit|too many requests|\b429\b|quota|credits?\b|daily request|capacity|requests? (?:per|limit)|throttl"#
 
     static func antShrinksOn(_ message: String) -> Bool {
         let lower = message.lowercased()
-        return shrinkNeedles.contains { lower.contains($0) }
+        return !rateLimitNeedles.contains(where: lower.contains) && shrinkNeedles.contains(where: lower.contains)
     }
 
-    static func isEndpointLimit(_ message: String) -> Bool { matches(endpointLimitText, message) }
-
-    static func rank(_ error: Swift.Error) -> ChainDataRouter.ErrorRank {
-        let message = ChainDataRouter.safeErrorMessage(error)
-        let coded: Bool
-        switch error as? WalletRPC.Error {
-        case .rpc?, .insufficientFunds?: coded = true
-        default: coded = false
+    /// The text ant gets, so that it halves its window when that can help
+    /// and only then.
+    static func detail(_ detail: String, of failure: ChainFailure) -> String {
+        if failure.isTimeout || matches(timeoutText, detail) {
+            // Whatever the source called it.
+            if antShrinksOn(detail) { return detail }
+            let named = "query timeout (\(detail))"
+            return antShrinksOn(named) ? named : "query timeout"
         }
-        if error is ChainSourceDeadline || (error as? URLError)?.code == .timedOut
-            || ChainDataRouter.failureKind(error) == .timeout || matches(timeoutText, message) {
-            return .timeout
-        }
-        if !coded || matches(endpointLimitText, message) || matches(endpointStateText, message) {
-            return .endpoint
-        }
-        if !antShrinksOn(message) { return .endpoint }
-        return matches(rangeSizeText, message) || matches(requestLimitText, message) ? .request : .hint
+        // A throttle must not read as a range limit, or ant halves and
+        // repeats the scan against the throttle. Neither may a failure that
+        // isn't a server's answer.
+        if antShrinksOn(detail), failure.code == nil || matches(endpointLimitText, detail) { return "endpoint unavailable" }
+        return detail
     }
 
     private static func matches(_ pattern: String, _ text: String) -> Bool {

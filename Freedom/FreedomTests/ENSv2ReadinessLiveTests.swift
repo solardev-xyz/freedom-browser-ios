@@ -56,7 +56,9 @@ final class ENSv2ReadinessLiveTests: XCTestCase {
         stack.settings.setResolutionOrder([method])
         stack.settings.ensResolutionEnabled = [method]
         let light = MyotisNode()
-        let shell = CoreShell(settings: stack.settings, myotis: light)
+        let shell = CoreShell(
+            settings: stack.settings, myotis: light, prover: ColibriProver(chains: stack.chainStore)
+        )
         runtime = CoreRuntime(shell: shell, root: profile)
         return NameResolver(
             runtime: runtime, settings: stack.settings, chains: stack.chainStore, myotis: light

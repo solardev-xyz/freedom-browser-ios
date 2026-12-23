@@ -22,7 +22,7 @@ NameResolver.resolveName / resolveAddress / reverseResolve      ENSResolving, fo
  → ENSResolvedContent / ResolvedAddress / AddressName          or an ENSResolutionError
 ```
 
-- **Order.** The core walks the user's methods: Myotis (when it can serve), RPC quorum, Direct RPC. A method's own failure falls through to the next; a definite answer (data, a proven "nothing there", a conflict) ends the walk. Colibri answers no names. It stays a source for chain data (`docs/chain-data-router.md`).
+- **Order.** The core walks the user's methods: Myotis (when it can serve), RPC quorum, Direct RPC. A method's own failure falls through to the next; a definite answer (data, a proven "nothing there", a conflict) ends the walk. Colibri answers no names. It stays a source for chain data (`docs/chain-data.md`).
 - **Quorum.** At least three *providers* are needed, not three addresses: two endpoints of one provider count once (`CoreEndpoints.providers`). With fewer, one server answers and the result is unverified.
 - **Myotis** has 5 s in a lookup, then the next method is asked. Its call can't be cancelled, so at most eight run at once.
 - **A change overtakes an answer.** Each configuration, and each time the light client comes or goes, raises a counter in the core. An answer from before the last change is asked for again, three times at most. Work the core asked for before the change isn't started any more (`CoreEndpoints.isCurrent`).

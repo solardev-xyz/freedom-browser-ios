@@ -22,7 +22,8 @@ final class NameResolverTests: XCTestCase {
         light.isReady = false
         profile = .temporaryDirectory.appending(path: "names-\(UUID().uuidString)")
         let shell = CoreShell(
-            settings: stack.settings, myotis: light, http: StubHTTP.client { [network] in await network.answer($0, $1) },
+            settings: stack.settings, myotis: light, prover: ScriptedProver(),
+            http: StubHTTP.client { [network] in await network.answer($0, $1) },
             gateway: { [network] url, _, _ in
                 network.gateways.withLock { $0.append(url) }
                 return (200, Data(#"{"data":"0xcafe"}"#.utf8))
@@ -115,7 +116,7 @@ final class NameResolverTests: XCTestCase {
         let naming = naming { [stack] in
             let configured = NameResolver.configuration(settings: stack!.settings, chains: stack!.chainStore, endpoints: $0)
             // More of them than the engine takes.
-            return stack!.settings.ensQuorumK == 65 ? (configured.0.with(count: 65), [.names: []]) : configured
+            return stack!.settings.ensQuorumK == 65 ? (configured.0.with(count: 65), []) : configured
         }
         _ = try await lookup("one.eth", naming)
         let before = stack.settings.ensQuorumK
@@ -138,7 +139,7 @@ final class NameResolverTests: XCTestCase {
         use(["https://a.example"])
         let naming = naming { [stack] in
             let configured = NameResolver.configuration(settings: stack!.settings, chains: stack!.chainStore, endpoints: $0)
-            return stack!.settings.ensQuorumK == 65 ? (configured.0.with(count: 65), [.names: []]) : configured
+            return stack!.settings.ensQuorumK == 65 ? (configured.0.with(count: 65), []) : configured
         }
         let first = try await lookup("vitalik.eth", naming)
         XCTAssertEqual(first.type, "ok")

@@ -1,26 +1,30 @@
+import Synchronization
 import XCTest
 import web3
 @testable import Freedom
 
-/// The Swarm node's chain requests through the chain-data router —
-/// desktop `ant-chain-bridge.test.js` / `ant-log-scan-routing.test.js`
-/// parity over ant's FFI transport contract.
+/// The Swarm node's chain requests, and what it gets for an answer (desktop
+/// `ant-chain-bridge.test.js` over ant's FFI transport contract). How a log
+/// scan finds its source is `CoreChainTests`'.
 @MainActor
 final class AntChainBridgeTests: XCTestCase {
     private var bundle: ChainStackBundle!
-    private var transport: ChainDataRouterTests.Transport!
-    private var router: ChainDataRouter!
     private var bridge: AntChainBridge!
+    private let sent = Mutex(0)
 
     private let gnosis = AntChainBridge.chainID
 
+    private var chains: FakeChains { bundle.chains }
+
     override func setUp() async throws {
         try await super.setUp()
-        bundle = try ChainStackBundle(orderer: { $0 })
-        bundle.chainStore.updateRPCURLs(forChainID: gnosis, ["https://g1.example", "https://g2.example"])
-        transport = ChainDataRouterTests.Transport()
-        router = ChainDataRouter(registry: bundle.registry, transport: transport.closure)
-        bridge = AntChainBridge(router: router)
+        bundle = try ChainStackBundle()
+        bundle.light.isReady = false
+        bundle.network = { [weak self] _, _ in
+            self?.sent.withLock { $0 += 1 }
+            return .init(200, #"{"jsonrpc":"2.0","id":1,"result":"0x01"}"#)
+        }
+        bridge = AntChainBridge(chains: chains, sender: bundle.rpc.sender)
     }
 
     // MARK: - Helpers
@@ -31,16 +35,6 @@ final class AntChainBridgeTests: XCTestCase {
 
     private func request(_ method: String, _ params: [Any] = [], id: Any = 7) -> String {
         json(["jsonrpc": "2.0", "id": id, "method": method, "params": params])
-    }
-
-    private func result(_ value: Any) -> Data {
-        try! JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1, "result": value])
-    }
-
-    private func rpcError(_ code: Int, _ message: String, data: String? = nil) -> Data {
-        var error: [String: Any] = ["code": code, "message": message]
-        if let data { error["data"] = data }
-        return try! JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1, "error": error])
     }
 
     private func serve(_ raw: String) async throws -> [String: Any] {
@@ -74,14 +68,14 @@ final class AntChainBridgeTests: XCTestCase {
 
     // MARK: - Contract
 
-    func testReadIsRoutedAndEchoesTheRequestID() async throws {
-        transport.answers["g1.example"] = .success(result("0x10"))
-        let response = try await serve(request("eth_blockNumber", id: "abc"))
+    func testAReadIsAnsweredUnderTheRequestsID() async throws {
+        chains.answers["eth_blockNumber"] = ["0x10"]
+        let response = try await serve(request("eth_blockNumber", id: "a\"bc"))
         XCTAssertEqual(response["result"] as? String, "0x10")
-        XCTAssertEqual(response["id"] as? String, "abc")
-        XCTAssertEqual(transport.hits, ["g1.example"])
-        // Ant's requests carry `"id": 1`, which JSONSerialization hands
-        // over as an NSNumber that also reads as a Bool.
+        XCTAssertEqual(response["id"] as? String, "a\"bc")
+        XCTAssertEqual(response["jsonrpc"] as? String, "2.0")
+        // It never waits in front of what the user waits for.
+        XCTAssertEqual(chains.asked, [ChainAsk(chainID: 100, method: "eth_blockNumber", isBackground: true)])
         for id: Any in [1, 0, 42] {
             let numbered = try await serve(request("eth_blockNumber", id: id))
             XCTAssertEqual(numbered["result"] as? String, "0x10", "id \(id)")
@@ -89,6 +83,17 @@ final class AntChainBridgeTests: XCTestCase {
         }
         try await assertCode(request("eth_blockNumber", id: true), -32600)
         try await assertCode(request("eth_blockNumber", id: 1.5), -32600)
+        try await assertCode(request("eth_blockNumber", id: String(repeating: "x", count: 129)), -32600)
+    }
+
+    /// Megabytes of logs go through as they are, up to what ant takes.
+    func testAnAnswerIsPassedOnAsItIs() async throws {
+        let filter: [String: Any] = ["fromBlock": "0x1", "toBlock": "0x2"]
+        chains.answers["eth_getLogs"] = [[["data": .string("0x" + String(repeating: "ab", count: 4 << 20))]]]
+        let served = await bridge.serve(request("eth_getLogs", [filter]))
+        XCTAssertEqual(try XCTUnwrap(served).utf8.count, (8 << 20) + #"{"jsonrpc":"2.0","id":7,"result":[{"data":"0x"}]}"#.utf8.count)
+        chains.answers["eth_getLogs"] = [.string(String(repeating: "a", count: 16 << 20))]
+        try await assertCode(request("eth_getLogs", [filter]), -32002)
     }
 
     /// ant v0.5.58+ asks for the chain id before every wallet scan; a
@@ -98,7 +103,7 @@ final class AntChainBridgeTests: XCTestCase {
         let response = try await serve(request("eth_chainId", [], id: 3))
         XCTAssertEqual(response["result"] as? String, "0x64")
         XCTAssertEqual(response["id"] as? Int, 3)
-        XCTAssertTrue(transport.hits.isEmpty)
+        XCTAssertEqual(chains.asked, [])
     }
 
     func testRejectsWhatAntNeverSends() async throws {
@@ -107,42 +112,58 @@ final class AntChainBridgeTests: XCTestCase {
         try await assertCode(json(["jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber"]), -32600)
         try await assertCode(json([["jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []]]), -32600)
         try await assertCode("{not json", -32700)
-        XCTAssertTrue(transport.hits.isEmpty, "nothing reached an endpoint")
+        XCTAssertEqual(chains.asked, [])
     }
 
     func testBroadcastAcceptsOnlySignedGnosisTransactions() async throws {
         try await assertCode(request("eth_sendRawTransaction", [signedTransaction(chainID: 1, typed: true)]), -32602)
         try await assertCode(request("eth_sendRawTransaction", ["0x02c0"]), -32602)
         try await assertCode(request("eth_sendRawTransaction", []), -32602)
-        XCTAssertTrue(transport.hits.isEmpty)
+        XCTAssertEqual(sent.withLock(\.self), 0)
 
-        transport.answers["g1.example"] = .success(result("0x" + String(repeating: "ab", count: 32)))
-        let response = try await serve(request("eth_sendRawTransaction", [signedTransaction(chainID: gnosis, typed: true)]))
-        XCTAssertEqual(response["result"] as? String, "0x" + String(repeating: "ab", count: 32))
-        XCTAssertEqual(transport.hits, ["g1.example"])
-        let legacy = try await serve(request("eth_sendRawTransaction", [signedTransaction(chainID: gnosis, typed: false)]))
-        XCTAssertNotNil(legacy["result"])
+        for typed in [true, false] {
+            let raw = signedTransaction(chainID: gnosis, typed: typed)
+            let response = try await serve(request("eth_sendRawTransaction", [raw]))
+            XCTAssertEqual(response["result"] as? String, raw.web3.hexData?.web3.keccak256.web3.hexString)
+        }
+        XCTAssertEqual(sent.withLock(\.self), 2)
+        XCTAssertEqual(chains.asked, [])
     }
 
-    func testEndpointErrorsReachAntWithTheirCodeExceptTheFallbackCode() async throws {
-        transport.answers["g1.example"] = .success(rpcError(-32000, "nonce too low"))
-        transport.answers["g2.example"] = .success(rpcError(-32000, "nonce too low"))
-        let replyResponse = try await serve(request("eth_getTransactionCount", ["0x11", "latest"]))
-        let reply = try XCTUnwrap(error(of: replyResponse))
-        XCTAssertEqual(reply.code, -32002, "-32000 would make ant replay the request against its pinned URL")
-        XCTAssertTrue(reply.message.contains("nonce too low"), reply.message)
+    /// Ant looks for the transaction then, instead of making another one.
+    func testATransactionThatMayBeOutIsReconciled() async throws {
+        bundle.light.isReady = true
+        bundle.light.broadcast = .uncertain(reason: "no peers")
+        let response = try await serve(request("eth_sendRawTransaction", [signedTransaction(chainID: gnosis, typed: true)]))
+        let reply = try XCTUnwrap(error(of: response))
+        XCTAssertEqual(reply.code, -32002)
+        XCTAssertEqual(reply.message, "Broadcast outcome uncertain; reconcile the signed transaction")
+        XCTAssertEqual(sent.withLock(\.self), 0)
+    }
 
-        transport.answers["g1.example"] = .success(rpcError(3, "execution reverted", data: "0x08c379a0"))
+    func testAServersErrorKeepsItsCodeExceptTheFallbackOne() async throws {
+        chains.failures["eth_getTransactionCount"] = ChainFailure(message: "nonce too low", code: -32000)
+        let response = try await serve(request("eth_getTransactionCount", ["0x11", "latest"]))
+        let reply = try XCTUnwrap(error(of: response))
+        XCTAssertEqual(reply.code, -32002, "-32000 would make ant replay the request against its pinned URL")
+        XCTAssertEqual(reply.message, "Chain request failed: nonce too low")
+
+        chains.failures["eth_call"] = ChainFailure(message: "execution reverted", code: 3, data: "0x08c379a0")
         let revertResponse = try await serve(request("eth_call", [["to": "0x11", "data": "0x"], "latest"]))
         let revert = try XCTUnwrap(error(of: revertResponse))
         XCTAssertEqual(revert.code, 3)
         XCTAssertEqual(revert.message, "Execution reverted")
         XCTAssertEqual(revert.data, "0x08c379a0")
+        for data: JSONValue in ["reason", ["0x08"], .number(8)] {
+            chains.failures["eth_call"]?.data = data
+            let response = try await serve(request("eth_call", [["to": "0x11", "data": "0x"], "latest"]))
+            XCTAssertNil(error(of: response)?.data)
+        }
     }
 
-    func testTransportFailureIsAnErrorNeverAnEmptyResult() async throws {
-        let replyResponse = try await serve(request("eth_getBalance", ["0x11", "latest"]))
-        let reply = try XCTUnwrap(error(of: replyResponse))
+    func testNoAnswerIsAnErrorNeverAnEmptyResult() async throws {
+        let response = try await serve(request("eth_getBalance", ["0x11", "latest"]))
+        let reply = try XCTUnwrap(error(of: response))
         XCTAssertEqual(reply.code, -32002)
         XCTAssertTrue(reply.message.hasPrefix("Chain request failed"), reply.message)
     }
@@ -151,125 +172,57 @@ final class AntChainBridgeTests: XCTestCase {
         XCTAssertEqual(AntChainBridge.sanitize("failed https://rpc.example/v1/SECRET; retry\n now"), "failed [url]; retry now")
     }
 
-    // MARK: - eth_getLogs ranking (desktop's one rule)
+    // MARK: - eth_getLogs
 
-    /// Log scans go to the RPC quorum only, so these tests give Gnosis
-    /// its default policy (the bundle pins a quorum-free ladder).
-    private func useQuorumPolicy() {
-        bundle.registry.policyOverrides[gnosis] = ChainAccessPolicy.default(forChainID: gnosis)
-    }
-
-    func testRangeLimitReachesAntVerbatim() async throws {
-        useQuorumPolicy()
-        transport.answers["g1.example"] = .success(rpcError(-32005, "query exceeds max block range 50000"))
-        transport.answers["g2.example"] = .success(result([]))
-        let replyResponse = try await serve(request("eth_getLogs", [["fromBlock": "0x1", "toBlock": "latest"]]))
-        let reply = try XCTUnwrap(error(of: replyResponse))
-        XCTAssertEqual(reply.code, -32005)
-        XCTAssertTrue(reply.message.contains("query exceeds max block range 50000"), reply.message)
-        XCTAssertEqual(Set(transport.hits), ["g1.example", "g2.example"], "one endpoint's answer never settles a range")
-    }
-
-    func testThrottleIsStrippedOfAntsNeedles() async throws {
-        useQuorumPolicy()
-        transport.answers["g1.example"] = .success(rpcError(-32005, "rate limit exceeded"))
-        transport.answers["g2.example"] = .success(rpcError(-32005, "rate limit exceeded"))
-        let replyResponse = try await serve(request("eth_getLogs", [["fromBlock": "0x1"]]))
-        let reply = try XCTUnwrap(error(of: replyResponse))
-        XCTAssertEqual(reply.code, -32005)
-        XCTAssertEqual(reply.message, "Chain request failed: endpoint unavailable")
-        XCTAssertEqual(transport.hits.count, 2)
-    }
-
-    func testTimeoutIsWordedSoAntHalvesItsWindow() async throws {
-        useQuorumPolicy()
-        transport.answers["g1.example"] = .failure(URLError(.timedOut))
-        transport.answers["g2.example"] = .failure(URLError(.timedOut))
-        let replyResponse = try await serve(request("eth_getLogs", [["fromBlock": "0x1"]]))
-        let reply = try XCTUnwrap(error(of: replyResponse))
-        XCTAssertTrue(reply.message.contains("query timeout"), reply.message)
-    }
-
-    func testHintIsKeptOverEndpointFailures() async throws {
-        useQuorumPolicy()
-        transport.answers["g1.example"] = .success(rpcError(-32005, "limit exceeded"))
-        transport.answers["g2.example"] = .success(rpcError(-32603, "internal error"))
-        let replyResponse = try await serve(request("eth_getLogs", [["fromBlock": "0x1"]]))
-        let reply = try XCTUnwrap(error(of: replyResponse))
-        XCTAssertEqual(reply.code, -32005)
-        XCTAssertTrue(reply.message.contains("limit exceeded"), reply.message)
-        XCTAssertEqual(transport.hits.count, 2)
-    }
-
-    /// No single endpoint's answer settles a range: one answering member
-    /// out of two is no answer, and there is no direct fallback.
-    func testLogScanNeverFallsBackToOneEndpoint() async throws {
-        useQuorumPolicy()
-        transport.answers["g1.example"] = .success(result([]))
-        transport.answers["g2.example"] = .success(rpcError(-32603, "internal error"))
-        let response = try await serve(request("eth_getLogs", [["fromBlock": "0x1"]]))
-        XCTAssertNil(response["result"])
-        XCTAssertEqual(transport.hits.count, 2)
-    }
-
-    func testLogScanUsesTheQuorumWithTheWideBudget() async throws {
-        useQuorumPolicy()
-        transport.answers["g1.example"] = .success(result([]))
-        transport.answers["g2.example"] = .success(result([]))
-        let response = try await serve(request("eth_getLogs", [["fromBlock": "0x1"]]))
-        XCTAssertEqual((response["result"] as? [Any])?.count, 0)
-        XCTAssertEqual(transport.timeouts, [AntChainBridge.logScanQuorumTimeout, AntChainBridge.logScanQuorumTimeout])
-        _ = try await serve(request("eth_blockNumber"))
-        XCTAssertNotEqual(transport.timeouts.last, AntChainBridge.logScanQuorumTimeout)
-    }
-
-    func testRangeCapIsReadFromTheRefusal() {
-        func cap(_ code: Int?, _ message: String) -> Int? {
-            let error: Swift.Error = code.map { WalletRPC.Error.rpc(code: $0, message: message) } ?? URLError(.cannotConnectToHost)
-            return AntLogScanErrors.rangeCap(error)
+    /// Only the wallet's own xBZZ transfers may come from one server alone.
+    func testWhichScansOneServerMayAnswer() async throws {
+        let wallet = "0x" + String(repeating: "0", count: 24) + String(repeating: "11", count: 20)
+        let filter: [String: Any] = [
+            "address": AntChainBridge.xbzzToken, "topics": [AntChainBridge.transferTopic, wallet],
+            "fromBlock": "0x1", "toBlock": "0x20000",
+        ]
+        chains.answers["eth_getLogs"] = [[]]
+        func excluded(_ filter: [String: Any]) async throws -> [ChainSource]? {
+            _ = try await serve(request("eth_getLogs", [filter]))
+            let ask = try XCTUnwrap(chains.asked.last)
+            XCTAssertTrue(ask.isSwarmLogScan && ask.isBackground)
+            return ask.excluded
         }
-        XCTAssertEqual(cap(-32701, "exceed maximum block range: 50000"), 50_000)
-        XCTAssertEqual(cap(35, "ranges over 10000 blocks are not supported on free plan"), 10_000)
-        XCTAssertEqual(cap(-32602, "Block range 50000 exceeds the maximum of 10000 blocks per logs request"), 10_000)
-        XCTAssertEqual(cap(-32600, "You can make eth_getLogs requests with up to a 2K block range"), 2_000)
-        XCTAssertEqual(cap(-32602, "Logs request reads 20481 blocks without the log index, over the maximum of 10000 per request. Use a narrower fromBlock/toBlock range or increase Receipt.MaxBlockDepth."), 10_000)
-        XCTAssertEqual(cap(-32005, "max block range is 1,000"), 1_000)
-        XCTAssertNil(cap(-32005, "query returned more than 10000 results"), "a result-count cap is not a block range")
-        XCTAssertNil(cap(-32005, "rate limit exceeded: maximum of 100 blocks per second"), "a throttle names no range")
-        XCTAssertNil(cap(-32000, "block range extends beyond current head block"))
-        XCTAssertNil(cap(nil, "maximum of 10000 blocks"), "only a coded reply names a cap")
-    }
-
-    func testRanking() {
-        func rank(_ code: Int?, _ message: String) -> ChainDataRouter.ErrorRank {
-            let error: Swift.Error = code.map { WalletRPC.Error.rpc(code: $0, message: message) } ?? URLError(.cannotConnectToHost)
-            return AntLogScanErrors.rank(error)
+        var seen = try await excluded(filter)
+        XCTAssertEqual(seen, [])
+        for (member, value) in [
+            ("address", "0x" + String(repeating: "22", count: 20)), ("address", [AntChainBridge.xbzzToken]),
+            ("topics", [AntChainBridge.transferTopic]), ("topics", [AntChainBridge.transferTopic, NSNull()]),
+            ("topics", [wallet, wallet]), ("topics", [AntChainBridge.transferTopic, "0x" + String(repeating: "11", count: 32)]),
+            ("toBlock", "latest"), ("fromBlock", NSNull()),
+        ] as [(String, Any)] {
+            seen = try await excluded(filter.merging([member: value]) { $1 })
+            XCTAssertEqual(seen, [.direct], "\(member) \(value)")
         }
-        XCTAssertEqual(rank(-32005, "query exceeds max block range 50000"), .request)
-        XCTAssertEqual(rank(-32005, "query returned more than 10000 results"), .request)
-        XCTAssertEqual(rank(-32005, "limit exceeded"), .hint)
-        XCTAssertEqual(rank(-32005, "project ID request rate exceeded"), .endpoint)
-        XCTAssertEqual(rank(-32000, "block range extends beyond current head block"), .endpoint)
-        XCTAssertEqual(rank(-32603, "internal error"), .endpoint)
-        XCTAssertEqual(rank(nil, "connection refused"), .endpoint)
-        XCTAssertEqual(rank(-32603, "request timed out"), .timeout)
-        XCTAssertEqual(AntLogScanErrors.rank(URLError(.timedOut)), .timeout)
     }
 
-    // MARK: - Background admission
-
-    func testBackgroundReadNeverQueuesBehindMyotis() async throws {
-        let myotis = ChainDataRouterTests.FakeSource(.myotis)
-        myotis.served["eth_blockNumber"] = "0x99"
-        bundle.registry.verifiedSources = [myotis]
-        // Someone interactive holds the single Myotis slot.
-        _ = router.admission.acquireMyotis(chainID: gnosis)
-        transport.answers["g1.example"] = .success(result("0x10"))
-        let response = try await serve(request("eth_blockNumber"))
-        XCTAssertEqual(response["result"] as? String, "0x10", "served by the direct tier")
-        XCTAssertEqual(router.admission.myotisQueueDepth(chainID: gnosis), 0)
-        XCTAssertTrue(myotis.calls.isEmpty)
-        router.admission.releaseMyotis(chainID: gnosis)
+    /// Ant halves its window when the text says that it asked for too much,
+    /// and must not when only the server is busy.
+    func testWhatAntReadsInAFailedScan() {
+        func detail(_ message: String, code: Int? = -32005, isTimeout: Bool = false) -> String {
+            AntLogScanErrors.detail(message, of: ChainFailure(message: message, code: code, isTimeout: isTimeout))
+        }
+        for range in ["query exceeds max block range 50000", "query returned more than 10000 results", "limit exceeded"] {
+            XCTAssertEqual(detail(range), range)
+            XCTAssertTrue(AntLogScanErrors.antShrinksOn(range))
+        }
+        // A server's throttle in ant's own words for one stays readable.
+        XCTAssertEqual(detail("rate limit exceeded"), "rate limit exceeded")
+        XCTAssertFalse(AntLogScanErrors.antShrinksOn("rate limit exceeded"))
+        for busy in ["daily request quota: limit reached", "capacity exceeded", "too large a queue, throttled"] {
+            XCTAssertEqual(detail(busy), "endpoint unavailable")
+        }
+        XCTAssertEqual(detail("out of range", code: nil), "endpoint unavailable", "not a server's answer")
+        XCTAssertEqual(detail("internal error", code: -32603), "internal error")
+        XCTAssertEqual(detail("request timed out", code: -32603), "query timeout (request timed out)")
+        XCTAssertEqual(detail("took too long", code: nil, isTimeout: true), "query timeout (took too long)")
+        XCTAssertEqual(detail("query timeout of 10 s"), "query timeout of 10 s")
+        XCTAssertEqual(detail("timed out: too many requests"), "query timeout")
     }
 
     // MARK: - Signed transaction inspection

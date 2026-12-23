@@ -12,40 +12,24 @@ final class NonceTrackerTests: XCTestCase {
         chainStack = try ChainStackBundle()
     }
 
-    private func makeStubRPC(responses: [Data]) -> (WalletRPC, () -> Int) {
-        let index = ResponseIndex()
-        let registry = chainStack.registry
-        let rpc = WalletRPC(registry: registry) { _, _ in
-            let i = index.next()
-            XCTAssertLessThan(i, responses.count, "RPC called more times than stubbed")
-            return responses[i]
-        }
-        return (rpc, index.snapshot)
-    }
-
-    /// Wrap the `Int` so we can mutate it safely from the Sendable transport closure.
-    private final class ResponseIndex: @unchecked Sendable {
-        private var i = 0
-        func next() -> Int { defer { i += 1 }; return i }
-        func snapshot() -> Int { i }
+    /// What the chain says, one answer after the other.
+    private func tracker(_ nonces: JSONValue...) -> NonceTracker {
+        chainStack.chains.answers["eth_getTransactionCount"] = nonces
+        return NonceTracker(rpc: chainStack.rpc)
     }
 
     func testFirstCallFetchesFromChain() async throws {
-        let (rpc, _) = makeStubRPC(responses: [try rpcResult("0x5")])
-        let tracker = NonceTracker(rpc: rpc)
+        let tracker = tracker("0x5")
         let nonce = try await tracker.next(for: address, on: .gnosis)
         XCTAssertEqual(nonce, 5)
+        XCTAssertEqual(chainStack.chains.asked.map(\.params), [[.string(address), "pending"]])
     }
 
     func testMarkSentBumpsCachedNonceAheadOfChain() async throws {
         // Chain reports 5 both times. After marking nonce 5 as sent, the
         // next call should return 6 (our optimistic next), not 5 (what the
         // chain still shows because the tx hasn't propagated).
-        let (rpc, _) = makeStubRPC(responses: [
-            try rpcResult("0x5"),
-            try rpcResult("0x5"),
-        ])
-        let tracker = NonceTracker(rpc: rpc)
+        let tracker = tracker("0x5", "0x5")
         _ = try await tracker.next(for: address, on: .gnosis)
         tracker.markSent(address: address, on: .gnosis, usedNonce: 5)
         let next = try await tracker.next(for: address, on: .gnosis)
@@ -55,11 +39,7 @@ final class NonceTrackerTests: XCTestCase {
     func testChainCatchUpSupersedesCache() async throws {
         // Chain eventually sees our broadcast and reports 7 (two sends
         // later). The cache shouldn't artificially hold nonce 6 back.
-        let (rpc, _) = makeStubRPC(responses: [
-            try rpcResult("0x5"),
-            try rpcResult("0x7"),
-        ])
-        let tracker = NonceTracker(rpc: rpc)
+        let tracker = tracker("0x5", "0x7")
         _ = try await tracker.next(for: address, on: .gnosis)
         tracker.markSent(address: address, on: .gnosis, usedNonce: 5)
         let next = try await tracker.next(for: address, on: .gnosis)
@@ -67,11 +47,7 @@ final class NonceTrackerTests: XCTestCase {
     }
 
     func testInvalidateResetsToChain() async throws {
-        let (rpc, _) = makeStubRPC(responses: [
-            try rpcResult("0x5"),
-            try rpcResult("0x5"),
-        ])
-        let tracker = NonceTracker(rpc: rpc)
+        let tracker = tracker("0x5", "0x5")
         _ = try await tracker.next(for: address, on: .gnosis)
         tracker.markSent(address: address, on: .gnosis, usedNonce: 5)
         tracker.invalidate(address: address, on: .gnosis)
@@ -82,11 +58,7 @@ final class NonceTrackerTests: XCTestCase {
     }
 
     func testSeparateAccountsDontShareCache() async throws {
-        let (rpc, _) = makeStubRPC(responses: [
-            try rpcResult("0x5"),
-            try rpcResult("0x10"),
-        ])
-        let tracker = NonceTracker(rpc: rpc)
+        let tracker = tracker("0x5", "0x10")
         let a = try await tracker.next(for: "0xaa", on: .gnosis)
         let b = try await tracker.next(for: "0xbb", on: .gnosis)
         XCTAssertEqual(a, 5)
@@ -96,11 +68,7 @@ final class NonceTrackerTests: XCTestCase {
     func testCaseInsensitiveAddress() async throws {
         // 0xABCD and 0xabcd should hit the same cache entry — we lowercase
         // internally so the user's checksum casing doesn't fragment state.
-        let (rpc, _) = makeStubRPC(responses: [
-            try rpcResult("0x5"),
-            try rpcResult("0x5"),
-        ])
-        let tracker = NonceTracker(rpc: rpc)
+        let tracker = tracker("0x5", "0x5")
         _ = try await tracker.next(for: "0xABCD", on: .gnosis)
         tracker.markSent(address: "0xABCD", on: .gnosis, usedNonce: 5)
         let next = try await tracker.next(for: "0xabcd", on: .gnosis)

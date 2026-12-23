@@ -17,6 +17,8 @@ final class RPCRouter {
     struct ErrorPayload: Equatable {
         let code: Int
         let message: String
+        /// What the contract gave as its reason. A page decodes it.
+        var data: JSONValue?
 
         /// EIP-1193 + EIP-1474 + EIP-3326 error codes. Grouped here so the
         /// magic numbers in bridge handlers map back to a spec reference.
@@ -31,18 +33,18 @@ final class RPCRouter {
         }
     }
 
-    @ObservationIgnored private let registry: ChainRegistry
+    @ObservationIgnored private let chains: any ChainReading
     @ObservationIgnored private let permissionStore: PermissionStore
     private let activeChain: @MainActor () -> Chain
     private let pinnedChainSource: @MainActor () -> Chain?
 
     init(
-        registry: ChainRegistry,
+        chains: any ChainReading,
         permissionStore: PermissionStore,
         activeChain: @escaping @MainActor () -> Chain,
         pinnedChain: @escaping @MainActor () -> Chain? = { nil }
     ) {
-        self.registry = registry
+        self.chains = chains
         self.permissionStore = permissionStore
         self.activeChain = activeChain
         self.pinnedChainSource = pinnedChain
@@ -59,11 +61,9 @@ final class RPCRouter {
     func pinnedChain() -> Chain? { pinnedChainSource() }
 
     /// Read-only methods a page may call without connecting, passed to
-    /// the chain-data router as they come (desktop `READ_ONLY_METHODS` in
+    /// freedom-core as they come (desktop `READ_ONLY_METHODS` in
     /// dapp-provider.js; `eth_chainId` and `net_version` are answered
-    /// above). The router picks the source per method: stateful filters
-    /// and `web3_*` go to a direct endpoint only
-    /// (`ChainDataRouter.directOnlyMethods`).
+    /// above). It picks the source per method.
     static let readMethods: Set<String> = [
         "eth_blockNumber", "eth_getBalance", "eth_getCode", "eth_getStorageAt",
         "eth_getTransactionCount", "eth_getBlockByNumber", "eth_getBlockByHash",
@@ -90,10 +90,6 @@ final class RPCRouter {
             return String(chain.id)
         case "eth_accounts":
             return permissionStore.accounts(for: origin.key)
-        // Page-driven reads carry the page's permission key so the
-        // chain-data router treats them as interactive: a slow verified
-        // source falls through after its interactive budget instead of
-        // stalling the page.
         case "eth_getBalance":
             guard let address = params.first as? String else {
                 throw RouterError.invalidParams(method: method, detail: "expected [address, blockTag]")
@@ -117,9 +113,10 @@ final class RPCRouter {
     }
 
     private func read(_ method: String, params: [Any], chain: Chain, origin: OriginIdentity) async throws -> Any {
-        try await registry.chainData.request(
-            chainID: chain.id, method: method, params: params, context: RoutingContext(origin: origin.key)
-        ).result
+        let answer = try await chains.read(
+            ChainAsk(chainID: chain.id, method: method, params: params.map(JSONValue.init(_:)), page: origin.key)
+        )
+        return try JSONSerialization.jsonObject(with: answer.json, options: .fragmentsAllowed)
     }
 
     func errorPayload(for error: Swift.Error) -> ErrorPayload {
@@ -133,11 +130,8 @@ final class RPCRouter {
                 return ErrorPayload(code: -32602, message: "Invalid params for \(m): \(detail)")
             }
         }
-        if let rpc = error as? WalletRPC.Error {
-            if case .rpc(let code, let message, _) = rpc {
-                return ErrorPayload(code: code, message: message)
-            }
-            return ErrorPayload(code: -32603, message: rpc.errorDescription ?? "internal error")
+        if let failure = error as? ChainFailure {
+            return ErrorPayload(code: failure.code ?? ErrorPayload.Code.internalError, message: failure.message, data: failure.data)
         }
         return ErrorPayload(code: -32603, message: "\(error)")
     }

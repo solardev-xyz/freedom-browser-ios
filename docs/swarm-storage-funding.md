@@ -74,7 +74,7 @@ deposited xBZZ the node no longer holds.
 - **No light / ultra-light mode.** ant has none any more: `light_mode` on
   `ant_start_gateway` is a label, the Gnosis RPC argument is the switch
   that makes ant build a chain client, and the installed chain transport
-  routes that client's requests through the app's chain-data router.
+  routes that client's requests through the app's chain data.
   Freedom always passes the RPC (desktop #459 does the same), so the
   `BeeNodeMode` setting, the mode row, the post-buy restart and the
   startup `ant_deploy_chequebook` / `ant_storage_discover` calls are gone.

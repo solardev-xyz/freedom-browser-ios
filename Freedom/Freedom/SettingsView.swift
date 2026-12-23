@@ -6,7 +6,6 @@ import SwiftUI
 /// toggle) take effect on the next navigation.
 struct SettingsView: View {
     @Environment(NameResolver.self) private var resolver
-    @Environment(ChainRegistry.self) private var chainRegistry
     @Environment(ChainStore.self) private var chainStore
     @Environment(\.dismiss) private var dismiss
 
@@ -176,9 +175,6 @@ struct SettingsView: View {
 
     private func finish() {
         resolver.invalidate()
-        // Drop quarantine + shuffle on every per-chain pool so a URL the
-        // user just edited / re-added is reconsidered on the next request.
-        chainRegistry.invalidateAllPools()
         dismiss()
     }
 }

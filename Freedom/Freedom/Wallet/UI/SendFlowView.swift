@@ -5,7 +5,6 @@ import web3
 @MainActor
 struct SendFlowView: View {
     @Environment(Vault.self) private var vault
-    @Environment(ChainRegistry.self) private var chains
     @Environment(TransactionService.self) private var txService
     @Environment(NameResolver.self) private var nameResolver
     @Environment(WalletBalanceStore.self) private var balances

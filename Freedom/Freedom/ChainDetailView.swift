@@ -339,7 +339,7 @@ struct ChainSourceDetailView: View {
     }
 
     private var defaultProver: String {
-        chain.id == Chain.mainnetID ? ColibriChainSource.mainnetProver : "corpus.core default"
+        chain.id == Chain.mainnetID ? ColibriProver.mainnetProver : "corpus.core default"
     }
 
     private func setEnabled(_ enabled: Bool) {

@@ -55,21 +55,20 @@ final class NameResolver: ENSResolving {
 
     static func configuration(
         settings: SettingsStore, chains: ChainStore, endpoints: CoreEndpoints
-    ) -> (NamingConfiguration, NamingConfiguration.Servers) {
-        func server(_ text: String) -> URL? {
-            URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isHTTP ? $0 : nil }
-        }
+    ) -> (NamingConfiguration, [CoreEndpoints.Server]) {
+        func reference(_ url: URL) -> String { endpoints.reference(to: .init(url: url, purpose: .names)) }
         let servers = Array(
-            chains.rpcURLs(forChainID: Chain.mainnetID).compactMap(server).prefix(NamingConfiguration.maxEndpoints)
+            chains.rpcURLs(forChainID: Chain.mainnetID).compactMap(URL.init(server:)).prefix(CoreEndpoints.maxServers)
         )
         // With a server of their own, the user wants that one or none.
         let own = settings.ensRpcUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        let direct = own.isEmpty ? servers.first : server(own)
+        let direct = own.isEmpty ? servers.first : URL(server: own)
+        let tezos = tezosServers.map { CoreEndpoints.Server(url: $0, purpose: .tezos) }
         let configuration = NamingConfiguration(
             rpc: zip(servers, CoreEndpoints.providers(of: servers)).map {
-                .init(endpoint: endpoints.reference(to: $0), provider: $1)
+                .init(endpoint: reference($0), provider: $1)
             },
-            direct: direct.map { .init(endpoint: endpoints.reference(to: $0), user_configured: !own.isEmpty) },
+            direct: direct.map { .init(endpoint: reference($0), user_configured: !own.isEmpty) },
             policy: .init(
                 order: settings.ensEnabledResolutionMethods.map {
                     switch $0 {
@@ -85,10 +84,11 @@ final class NameResolver: ENSResolving {
                 anchor: settings.ensBlockAnchor.rawValue, anchor_ttl_ms: settings.ensBlockAnchorTtlMs
             ),
             myotis_enabled: settings.isMyotisEnabled(chainID: Chain.mainnetID),
-            tezos: tezosServers.map(endpoints.reference(to:)),
+            tezos: tezos.map(endpoints.reference(to:)),
             asksGateways: settings.enableCcipRead
         )
-        return (configuration, [.names: servers + (direct.map { [$0] } ?? []), .tezos: tezosServers])
+        let named = (servers + [direct].compactMap(\.self)).map { CoreEndpoints.Server(url: $0, purpose: .names) }
+        return (configuration, named + tezos)
     }
 
     // MARK: - Content

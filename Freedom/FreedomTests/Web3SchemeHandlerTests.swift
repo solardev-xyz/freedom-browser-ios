@@ -11,8 +11,7 @@ final class Web3SchemeHandlerTests: XCTestCase {
         html: "<!doctype html><title>zSwap</title>",
         provenance: OnchainAppProvenance(
             app: app, networkName: "Ethereum",
-            htmlHash: OnchainAppRef.htmlHash("<!doctype html><title>zSwap</title>"),
-            trust: TestTrust.verified()
+            htmlHash: "0xc5d2", standing: .trusted, trust: TestTrust.verified()
         )
     )
 
@@ -97,7 +96,7 @@ final class Web3SchemeHandlerTests: XCTestCase {
         XCTAssertFalse(handler.hasStagedDocument(for: OnchainAppRef(address: app.address, chainID: 100)!.canonicalURL()))
         for i in 0..<Web3SchemeHandler.capacity {
             let other = OnchainAppRef(address: String(format: "0x%040x", i + 1), chainID: 1)!
-            handler.stage(OnchainAppDocument(html: "", provenance: OnchainAppProvenance(app: other, networkName: "", htmlHash: "0x", trust: document.provenance.trust)))
+            handler.stage(OnchainAppDocument(html: "", provenance: OnchainAppProvenance(app: other, networkName: "", htmlHash: "0x", standing: .trusted, trust: document.provenance.trust)))
         }
         XCTAssertNil(handler.stagedDocument(for: app), "oldest app evicted")
     }

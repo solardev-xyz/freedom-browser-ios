@@ -1,3 +1,4 @@
+@testable import Freedom
 import Foundation
 
 /// freedom-core's replay vectors (`vectors/*-replay.json` there, copied as
@@ -51,36 +52,12 @@ nonisolated struct Recording: Decodable, Sendable {
     }
 }
 
-nonisolated enum JSONValue: Decodable, Equatable, Sendable {
-    case null, bool(Bool), number(Double), string(String), array([JSONValue]), object([String: JSONValue])
-
-    init(from decoder: Decoder) throws {
-        let value = try decoder.singleValueContainer()
-        if value.decodeNil() {
-            self = .null
-        } else if let string = try? value.decode(String.self) {
-            self = .string(string)
-        } else if let bool = try? value.decode(Bool.self) {
-            self = .bool(bool)
-        } else if let number = try? value.decode(Double.self) {
-            self = .number(number)
-        } else if let array = try? value.decode([JSONValue].self) {
-            self = .array(array)
-        } else {
-            self = .object(try value.decode([String: JSONValue].self))
-        }
-    }
-
+nonisolated extension JSONValue {
     init?(text: String) {
         guard let value = try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)) else { return nil }
         self = value
     }
 
-    subscript(key: String) -> JSONValue? {
-        if case .object(let members) = self { members[key] } else { nil }
-    }
-
-    var string: String? { if case .string(let string) = self { string } else { nil } }
     var number: Double? { if case .number(let number) = self { number } else { nil } }
     var array: [JSONValue]? { if case .array(let array) = self { array } else { nil } }
     var isTrue: Bool { self == .bool(true) }

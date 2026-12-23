@@ -17,6 +17,9 @@ nonisolated struct CoreHTTP: Sendable {
         var held: Held?
     }
 
+    /// The server wasn't reached at all, so it has seen nothing.
+    struct NotReached: Error {}
+
     /// The largest answer to a name's lookup: 960 KiB in base64.
     static let maxNameAnswer = 720 << 10
 
@@ -27,35 +30,47 @@ nonisolated struct CoreHTTP: Sendable {
     }
 
     /// JSON-RPC, as ethers asks: at most 12 times, again after a 429.
-    ///
-    /// A redirect is followed on the configured server only. The user chose
-    /// that server, not the one it points to.
     func rpc(_ server: URL, _ body: String, upTo limit: Int = Self.maxNameAnswer) async throws -> Reply {
         var url = server
         var last = Reply(status: 599, body: Data())
         for attempt in 0..<12 {
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = Data(body.utf8)
-            let answer = try await exchange(request, upTo: limit)
-            switch answer.status {
-            case 301, 302, 307, 308:
-                guard let target = answer.header("Location").flatMap({ URL(string: $0) }), target.isHTTP,
-                      !(url.scheme?.lowercased() == "https" && target.scheme?.lowercased() == "http")
-                else { return answer.reply }
-                guard target.host()?.lowercased() == server.host()?.lowercased() else { throw CoreRefusal.refused }
+            let answer = try await exchange(.jsonRPC(body, to: url), upTo: limit)
+            if let target = try redirect(answer, from: url, of: server) {
                 url = target
-            case 429:
+            } else if answer.status == 429 {
                 var delay = 250 * Int(Double.random(in: 0..<1) * Double(1 << attempt))
                 if let asked = answer.header("Retry-After").flatMap({ Int($0) }), asked > 0 { delay = asked }
                 try await Task.sleep(for: .milliseconds(delay))
-            default:
+            } else {
                 return answer.reply
             }
             last = Reply(status: 599, body: answer.body, held: answer.held)
         }
         return last
+    }
+
+    /// JSON-RPC, asked once. An answer that isn't a success is its status
+    /// only.
+    func once(_ server: URL, _ body: String, upTo limit: Int) async throws -> Reply {
+        var url = server
+        for _ in 0..<12 {
+            let answer = try await exchange(.jsonRPC(body, to: url), upTo: limit) { (200..<300).contains($0) }
+            guard let target = try redirect(answer, from: url, of: server) else { return answer.reply }
+            url = target
+        }
+        return Reply(status: 599, body: Data())
+    }
+
+    /// Where an answer sends the request on to. That is followed on the
+    /// configured server only: the user chose that one, not the one it
+    /// points to.
+    private func redirect(_ answer: Answer, from url: URL, of server: URL) throws -> URL? {
+        guard [301, 302, 307, 308].contains(answer.status),
+              let target = answer.header("Location").flatMap({ URL(string: $0) }), target.isHTTP,
+              !(url.scheme?.lowercased() == "https" && target.scheme?.lowercased() == "http")
+        else { return nil }
+        guard target.host()?.lowercased() == server.host()?.lowercased() else { throw CoreRefusal.refused }
+        return target
     }
 
     /// A Tezos node's REST API. No redirect is followed.
@@ -203,6 +218,8 @@ nonisolated struct CoreHTTP: Sendable {
                 let reason: any Error = switch (error as? URLError)?.code {
                 case .cancelled: CancellationError()
                 case .timedOut: CoreRefusal.timeout
+                case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .notConnectedToInternet,
+                     .secureConnectionFailed, .appTransportSecurityRequiresSecureConnection: NotReached()
                 default: CoreRefusal.network
                 }
                 finish(.failure(reason))
@@ -251,5 +268,21 @@ nonisolated extension URL {
     /// An absolute http(s) URL with a host: one a server can be asked at.
     var isHTTP: Bool {
         ["http", "https"].contains(scheme?.lowercased()) && host()?.isEmpty == false
+    }
+
+    /// The server a user or a list of servers names, if it is one.
+    init?(server text: String) {
+        self.init(string: text.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard isHTTP else { return nil }
+    }
+}
+
+nonisolated private extension URLRequest {
+    static func jsonRPC(_ body: String, to url: URL) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(body.utf8)
+        return request
     }
 }

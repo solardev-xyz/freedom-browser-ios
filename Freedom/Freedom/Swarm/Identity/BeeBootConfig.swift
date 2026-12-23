@@ -13,7 +13,7 @@ enum BeeBootConfig {
     /// chain access: ant has no light/ultra-light modes any more (desktop
     /// #459 dropped the switch too); the RPC URL is the switch that makes
     /// ant build a chain client, and the installed chain transport then
-    /// routes its requests through the app's chain-data router. A node
+    /// routes its requests through the app's chain data. A node
     /// that never bought storage pays nothing for it: ant's startup chain
     /// block only reads.
     static func build(password: String) async -> SwarmConfig {

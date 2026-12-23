@@ -340,14 +340,14 @@ public final class SwarmNode {
             // Verified chain reads: install the host transport before
             // anything builds a chain client (the chequebook step below,
             // the gateway) so ant's Gnosis requests go through the app's
-            // chain-data router instead of one pinned URL.
+            // chain data instead of one pinned URL.
             var transportBox: Unmanaged<ChainTransportBox>?
             if let transport {
                 let box = Unmanaged.passRetained(ChainTransportBox(transport))
                 let rc = ant_set_chain_transport(handle, chainTransportCallback, box.toOpaque())
                 if rc == ANT_CHAIN_TRANSPORT_OK {
                     transportBox = box
-                    await MainActor.run { self?.append("chain transport: routed through the app's chain-data router") }
+                    await MainActor.run { self?.append("chain transport: routed through the app's chain data") }
                 } else {
                     box.release()
                     await MainActor.run { self?.append("chain transport not installed (rc=\(rc)); using the pinned RPC") }
