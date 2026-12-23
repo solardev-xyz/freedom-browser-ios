@@ -382,6 +382,13 @@ public actor CoreSession {
         return await withCheckedContinuation { endWaiters.append($0) }
     }
 
+    /// How the run ended, or nil while it takes requests. One that is ending
+    /// is waited for.
+    public func endIfOver() async -> CoreEnd? {
+        if case .running = state { return nil }
+        return await ended()
+    }
+
     /// Ends a run that can't go on, for `reason`.
     private func cutOff(_ reason: CoreEnd) {
         state = .cutOff(reason, since: ticks)

@@ -153,9 +153,9 @@ enum CoreOutcome: Sendable, Equatable {
     }
 }
 
-/// The members of a JSON object, each as the JSON it arrived as. An object
-/// with a broken member is still read: a value Foundation can't take (more
-/// than 512 levels deep, say) fails whoever reads it, not the engine's run.
+/// The members of a JSON object, each as the JSON it arrived as. What isn't
+/// JSON breaks the protocol. A value Foundation can't take (more than 512
+/// levels deep, say) fails whoever reads it, not the engine's run.
 struct CoreMembers {
     private(set) var values: [String: Data] = [:]
 
@@ -187,7 +187,9 @@ struct CoreMembers {
         return try JSONDecoder().decode(Value.self, from: json)
     }
 
-    /// Finds where a value ends: by its quotes and brackets, without a stack.
+    /// Finds where a value ends, and that it is JSON. Only what is inside a
+    /// string is left to whoever reads it: a large result is one string,
+    /// and its quotes are found at the speed of memory.
     private struct Scanner {
         let bytes: UnsafeRawBufferPointer
         private var at = 0
@@ -206,8 +208,13 @@ struct CoreMembers {
         }
 
         mutating func pass(_ expected: Unicode.Scalar) throws {
-            guard peek() == UInt8(ascii: expected) else { throw CoreMalformed() }
+            guard take(expected) else { throw CoreMalformed() }
+        }
+
+        private mutating func take(_ expected: Unicode.Scalar) -> Bool {
+            guard peek() == UInt8(ascii: expected) else { return false }
             at += 1
+            return true
         }
 
         mutating func string() throws -> Range<Int> {
@@ -225,36 +232,71 @@ struct CoreMembers {
         }
 
         mutating func value() throws -> Range<Int> {
-            guard let first = peek() else { throw CoreMalformed() }
+            guard peek() != nil else { throw CoreMalformed() }
             let start = at
-            var depth = 0
-            var next = first
-            while true {
-                switch next {
-                case UInt8(ascii: "\""): _ = try string()
-                case UInt8(ascii: "{"), UInt8(ascii: "["): (depth, at) = (depth + 1, at + 1)
-                case UInt8(ascii: "}"), UInt8(ascii: "]"): (depth, at) = (depth - 1, at + 1)
-                case UInt8(ascii: ","), UInt8(ascii: ":"): at += 1
-                default: word()
+            // The objects (true) and arrays it is in, however many.
+            var open: [Bool] = []
+            repeat {
+                if take("{") {
+                    if !take("}") {
+                        open.append(true)
+                        try key()
+                        continue
+                    }
+                } else if take("[") {
+                    if !take("]") {
+                        open.append(false)
+                        continue
+                    }
+                } else if peek() == UInt8(ascii: "\"") {
+                    _ = try string()
+                } else {
+                    try word()
                 }
-                if depth == 0 { break }
-                guard depth > 0, let byte = peek() else { throw CoreMalformed() }
-                next = byte
-            }
+                while let isObject = open.last {
+                    if take(",") {
+                        if isObject { try key() }
+                        break
+                    }
+                    try pass(isObject ? "}" : "]")
+                    open.removeLast()
+                }
+            } while !open.isEmpty
             return start..<at
         }
 
+        private mutating func key() throws {
+            _ = try string()
+            try pass(":")
+        }
+
         /// A number, `true`, `false` or `null`.
-        private mutating func word() {
-            while true {
-                at += 1
-                guard at < bytes.count else { return }
-                switch bytes[at] {
-                case ...0x20, UInt8(ascii: ","), UInt8(ascii: ":"), UInt8(ascii: "\""),
-                     UInt8(ascii: "]"), UInt8(ascii: "}"), UInt8(ascii: "["), UInt8(ascii: "{"): return
-                default: break
-                }
+        private mutating func word() throws {
+            for word in ["true", "false", "null"] where bytes[at...].starts(with: word.utf8) {
+                at += word.utf8.count
+                return
             }
+            next("-")
+            if !next("0") { try digits() }
+            if next(".") { try digits() }
+            if next("e") || next("E") {
+                if !next("+") { next("-") }
+                try digits()
+            }
+        }
+
+        private mutating func digits() throws {
+            let start = at
+            while at < bytes.count, (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(bytes[at]) { at += 1 }
+            guard at > start else { throw CoreMalformed() }
+        }
+
+        /// Passes `expected` if it is right here.
+        @discardableResult
+        private mutating func next(_ expected: Unicode.Scalar) -> Bool {
+            guard at < bytes.count, bytes[at] == UInt8(ascii: expected) else { return false }
+            at += 1
+            return true
         }
     }
 }

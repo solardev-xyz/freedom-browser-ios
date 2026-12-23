@@ -156,6 +156,17 @@ final class CoreSessionTests: XCTestCase {
         ] {
             XCTAssertThrowsError(try CoreMembers(Data(broken.utf8)), broken)
         }
+        for value in ["0", "-0.5E+10", "10e-1", "[ ]", "[[],{}]", #"[true,{"b":[null,"]"]}]"#] {
+            XCTAssertEqual(try CoreMembers(Data(#"{"a":\#(value)}"#.utf8)).values, ["a": Data(value.utf8)])
+        }
+        for broken in [
+            "[1,]", "[,1]", "[1 2]", "[1:2]", #"{"b":1,}"#, #"{"b"}"#, #"{"b" 1}"#, #"{1:1}"#, #"{"b":[}]"#,
+            "01", "-", "+1", "1.", ".5", "1e", "NaN", "tru", "truefalse", "nullx",
+        ] {
+            for json in [#"{"a":\#(broken)}"#, #"{"a":[\#(broken)]}"#] {
+                XCTAssertThrowsError(try CoreMembers(Data(json.utf8)), json)
+            }
+        }
     }
 
     // MARK: - Large answers
@@ -445,6 +456,7 @@ final class CoreSessionTests: XCTestCase {
             (CoreFrame.message, #"{"type":"response","id":2,"result":{},"error":{"code":"busy","message":""}}"#),
             (CoreFrame.message, #"{"type":"response","id":2,"error":{"code":"busy"}}"#),
             (CoreFrame.message, #"{"type":"response","result":{}}"#),
+            (CoreFrame.message, #"{"type":"response","id":2,"result":{"a":[1,]}}"#),
             (CoreFrame.message, "[]"),
             (CoreFrame.message, #"{"type":"request","id":2}"#),
             (CoreFrame.message, #"{"type":"request","id":0,"method":"shell.echo","params":{}}"#),
@@ -830,6 +842,7 @@ private nonisolated final class ScriptedEngine: CoreLink, @unchecked Sendable {
             let part = try await nextFrame()
             guard [CoreFrame.fragment, CoreFrame.last].contains(part.kind) else { throw NeverCame() }
             whole.append(part.payload)
+            guard whole.count <= CoreFrame.maxMessage else { throw NeverCame() }
             if part.kind == CoreFrame.last { return whole }
         }
     }
