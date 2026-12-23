@@ -117,7 +117,9 @@ final class BrowserTab {
     /// Non-nil when a navigation is blocked by an interstitial. The UI
     /// renders an ENSInterstitial in place of the webview; the gate is
     /// cleared by dismissGate() or continuePastGate().
-    var pendingGate: Gate?
+    private(set) var pendingGate: Gate?
+    /// Where the tab would go if the user lets it.
+    private var gatedURL: URL?
 
     /// The URL whose origin the provider bridges act for: the page WebKit
     /// reports, or nil while an ENS name or onchain app is resolving.
@@ -140,6 +142,11 @@ final class BrowserTab {
         case .idle, .failed: return url.map(Self.presented)
         }
     }
+
+    /// What the address bar names: the page, or the one the user is asked
+    /// about. The page behind the question goes on under its own address, so
+    /// this is never the origin anything acts for.
+    var addressURL: URL? { pendingGate == nil ? displayURL : gatedURL.map(Self.presented) }
 
     /// The user-facing form of a URL WebKit reports: a canonical
     /// `web3://<addr>.eip155-<n>/` origin reads as `web3://<addr>[:<n>]/`
@@ -190,7 +197,7 @@ final class BrowserTab {
     /// (a private tab's own ephemeral store, else the shared one) — what
     /// the address bar lists and lets the user revoke.
     var permissionContext: SitePermissionContext? {
-        guard let origin = (url ?? displayURL).flatMap(SitePermissionStore.origin(for:)) else { return nil }
+        guard pendingGate == nil, let origin = (url ?? displayURL).flatMap(SitePermissionStore.origin(for:)) else { return nil }
         // Private tabs get no window.swarm, so no Swarm section either.
         let swarmOrigin = isPrivate ? nil : OriginIdentity.from(displayURL: displayURL)
             .flatMap { $0.isEligibleForSwarm ? $0.key : nil }
@@ -308,6 +315,18 @@ final class BrowserTab {
     /// or that of a page that came back, with the gate over it.
     @ObservationIgnored private var gatedVisit: PageName.Visit?
     private var isGateOverPage: Bool { gatedVisit != nil && gatedVisit === pageName.visit }
+    /// Who asked for what is looked up: the user, or a page by script.
+    @ObservationIgnored private var isUsers = true
+    /// The names that led to where the tab is going, by the websites they
+    /// have. No page has come between them.
+    @ObservationIgnored private var ledBy: [String] = []
+    /// Back or Forward, until WebKit comes to it.
+    private enum Step {
+        case asked
+        /// The user has asked for something else since.
+        case overtaken
+    }
+    @ObservationIgnored private var step: Step?
     @ObservationIgnored private let settings: SettingsStore
     @ObservationIgnored private let adblock: AdblockService
     @ObservationIgnored private let ipfs: IPFSNode
@@ -729,6 +748,41 @@ final class BrowserTab {
         showVerdict()
     }
 
+    /// WebKit looks for a place in the page it has, and says so when the tab
+    /// asked for that.
+    fileprivate func pageStays(for url: URL) {
+        guard let visit = pageName.stays(for: url) else { return }
+        showVerdict()
+        Task { [weak self] in
+            // Until WebKit is there. It doesn't say when.
+            _ = try? await self?.webView.evaluateJavaScript("0", contentWorld: .defaultClient)
+            guard self?.pageName.visit === visit else { return }
+            self?.judgePage()
+        }
+    }
+
+    /// Whether WebKit won't load `url`, but look for its fragment in the page
+    /// it has: a link to `#section`, or an address with one. To go through
+    /// the name again would lose the scroll position and all a script did.
+    fileprivate func isInPage(_ url: URL, _ action: WKNavigationAction) -> Bool {
+        guard action.navigationType != .reload, action.navigationType != .backForward,
+              action.request.httpMethod == "GET", url.fragment != nil,
+              let current = webView.backForwardList.currentItem?.url else { return false }
+        // The address the page has already is loaded again if the tab asks.
+        if url == current, pageName.isAhead(url) { return false }
+        // As it is written: "/a/" is another page than "/a".
+        func page(_ url: URL) -> Substring { url.absoluteString.prefix { $0 != "#" } }
+        return page(url) == page(current)
+    }
+
+    /// Whether the tab has asked for another page since WebKit began with
+    /// this one, which it then lets go of.
+    fileprivate func isPast(_ url: URL, _ type: WKNavigationType) -> Bool {
+        let goesBack = type == .backForward
+        if expectingErrorPageLoad || goesBack && step == .asked { return false }
+        return pageName.isPast(url, goesBack: goesBack)
+    }
+
     /// Whether the tab waits for an answer of its own, or asks the user
     /// something. That comes before all there is to say about the page.
     private var isAsking: Bool {
@@ -744,10 +798,15 @@ final class BrowserTab {
     /// name is looked up again under the current settings, and once the page
     /// and the answer are both there, `judgePage` says what follows.
     fileprivate func pageGoesBack(to url: URL) {
-        activeResolveTask?.cancel()
-        pendingGate = nil
-        gatedVisit = nil
-        ensStatus = .idle
+        // Behind a question only a page can do this by itself. The question,
+        // or what the user asked for since, stays: the page changes under it.
+        let isUnder = isAsking && (step == .overtaken || step == nil && pendingGate != nil)
+        step = nil
+        if !isUnder {
+            activeResolveTask?.cancel()
+            clearGate()
+            ensStatus = .idle
+        }
         defer { showVerdict() }
         guard let name = pageName.name(returningTo: url, in: webView) ?? BrowserURL.classify(url)?.name else {
             return pageName.goesElsewhere()
@@ -762,11 +821,9 @@ final class BrowserTab {
     }
 
     fileprivate func pageDidCommit() {
-        if isGateOverPage {
-            // That page is gone.
-            pendingGate = nil
-            gatedVisit = nil
-        }
+        // That page is gone.
+        if isGateOverPage { clearGate() }
+        ledBy = []
         pageName.arrives(in: webView)
         judgePage()
         showVerdict()
@@ -802,10 +859,7 @@ final class BrowserTab {
         guard !isAsking, !pageName.isLeaving, let url = webView.url,
               let visit = pageName.visit, visit.verdict == nil, let outcome = visit.outcome else { return }
         defer { showVerdict() }
-        func ask(_ gate: Gate) {
-            pendingGate = gate
-            gatedVisit = visit
-        }
+        func ask(_ gate: Gate) { self.ask(gate, about: url, visit) }
         switch outcome {
         case .success(.web): break
         case .failure(ENSResolutionError.conflict(let groups, let trust)):
@@ -834,7 +888,25 @@ final class BrowserTab {
         }
     }
 
+    /// The user wants to go there.
     func navigate(to browserURL: BrowserURL) {
+        (isUsers, ledBy) = (true, [])
+        if step == .asked { step = .overtaken }
+        go(to: browserURL)
+    }
+
+    /// A page sends the tab to a name or an onchain app. While the user is
+    /// asked something, or waits for what they asked for themselves, only a
+    /// link they tap on takes its place, and under a question they can't tap.
+    fileprivate func follow(_ browserURL: BrowserURL, isTapped: Bool) {
+        guard pendingGate == nil, isTapped || !isAsking || !isUsers else { return }
+        if isTapped { return navigate(to: browserURL) }
+        // Where a name's website leads on, it is still what they asked for.
+        if ledBy.isEmpty { isUsers = false }
+        go(to: browserURL)
+    }
+
+    private func go(to browserURL: BrowserURL) {
         hasNavigated = true
         activeResolveTask?.cancel()
         resetENSState()
@@ -883,14 +955,14 @@ final class BrowserTab {
         let target = app.canonicalURL(tail: path)
         if document.provenance.hasConflict {
             ensStatus = .idle
-            pendingGate = .conflictOnchain(document: document, url: target)
+            ask(.conflictOnchain(document: document, url: target), about: target)
             return
         }
         if !document.provenance.isTrusted, !OnchainApprovals.shared.isApproved(document.provenance) {
             // Withhold the load — and the shield — until the user opts
             // in to exactly these bytes.
             ensStatus = .idle
-            pendingGate = .unverifiedOnchain(document: document, url: target)
+            ask(.unverifiedOnchain(document: document, url: target), about: target)
             return
         }
         ensStatus = .idle
@@ -1011,6 +1083,9 @@ final class BrowserTab {
         cancelPermissionPrompts()
         endFind()
         endRefreshing()
+        // Nor does it say what became of what it was asked for.
+        pageName.stops()
+        step = nil
         let now = Date()
         let response = Self.processDeathResponse(lastDeath: lastProcessDeath, now: now, onScreen: isShown)
         lastProcessDeath = now
@@ -1120,28 +1195,9 @@ final class BrowserTab {
 
     private func loadInWebView(_ url: URL, _ visit: PageName.Visit? = nil) {
         adblock.updateURL(url, for: contentController)
-        let isScroll = isInPage(url)
-        if let visit {
-            isScroll ? pageName.keeps(for: visit) : pageName.bring(visit)
-        } else if !isScroll {
-            pageName.bring(url)
-        }
+        if let visit { pageName.bring(visit) } else { pageName.bring(url) }
         webView.load(URLRequest(url: url))
         showVerdict()
-        guard isScroll, let visit else { return }
-        Task { [weak self] in
-            // Until WebKit is there. It doesn't say when.
-            _ = try? await self?.webView.evaluateJavaScript("0", contentWorld: .defaultClient)
-            guard self?.pageName.visit === visit else { return }
-            self?.judgePage()
-        }
-    }
-
-    /// Whether WebKit won't load `url`, but look for its fragment in the page
-    /// it has.
-    private func isInPage(_ url: URL) -> Bool {
-        guard let current = webView.backForwardList.currentItem?.url, url != current else { return false }
-        return NavDelegate.isSameDocumentFragmentNav(target: url, current: current)
     }
 
     /// Loads what a name leads to, which the user may see.
@@ -1262,12 +1318,23 @@ final class BrowserTab {
     }
 
     private func resetENSState() {
-        gatedVisit = nil
+        clearGate()
         ensStatus = .idle
         currentTrust = nil
         currentOnchain = nil
-        pendingGate = nil
         chainPin.chainID = nil
+    }
+
+    /// Asks the user before the tab goes to `url`, or shows the page it has
+    /// there.
+    private func ask(_ gate: Gate, about url: URL, _ visit: PageName.Visit? = nil) {
+        (gatedURL, gatedVisit) = (url, visit)
+        pendingGate = gate
+    }
+
+    private func clearGate() {
+        pendingGate = nil
+        (gatedURL, gatedVisit) = (nil, nil)
     }
 
     /// One-shot bypass of the current unverified gate. Conflict and
@@ -1279,8 +1346,7 @@ final class BrowserTab {
             // To load a page that came back like a new one would put it into
             // the history twice.
             let isShown = isGateOverPage
-            pendingGate = nil
-            gatedVisit = nil
+            clearGate()
             ensStatus = .idle
             if isShown {
                 visit.isWanted = true
@@ -1292,7 +1358,7 @@ final class BrowserTab {
             // Remembered for this chain + contract + exact hash for the
             // rest of the process; different bytes warn again.
             OnchainApprovals.shared.approve(document.provenance)
-            pendingGate = nil
+            clearGate()
             ensStatus = .idle
             loadOnchain(document, url: url)
         case .codecMismatch(let name, let path, _, _):
@@ -1307,7 +1373,7 @@ final class BrowserTab {
     /// honest reorg on its own and re-gates a persistent disagreement.
     func retryGatedNavigation() {
         guard case .conflictOnchain(let document, _) = pendingGate else { return }
-        pendingGate = nil
+        clearGate()
         navigate(to: .onchain(app: document.app, path: document.app.canonicalURL(tail: "").path))
     }
 
@@ -1316,21 +1382,24 @@ final class BrowserTab {
         // user was on, the one they left for a page that came back and is
         // refused, or the home page.
         let isOverPage = isGateOverPage
-        pendingGate = nil
-        gatedVisit = nil
+        clearGate()
         ensStatus = .idle
         showVerdict()
         // The page that is shown may be waiting for an answer of its own.
         if !isOverPage, webView.backForwardList.currentItem != nil { return judgePage() }
         if isOverPage, let left = pageName.refuses(in: webView) {
-            webView.go(to: left)
+            steps(webView.go(to: left))
         } else {
             hasNavigated = false
         }
     }
 
-    func goBack()    { webView.goBack() }
-    func goForward() { webView.goForward() }
+    func goBack()    { steps(webView.goBack()) }
+    func goForward() { steps(webView.goForward()) }
+
+    private func steps(_ navigation: WKNavigation?) {
+        if navigation != nil { step = .asked }
+    }
 
     /// Occurrences of `query` in the page's rendered text — the number
     /// the address bar's "On This Page" row shows while typing. Zero
@@ -1426,6 +1495,7 @@ final class BrowserTab {
         }
         cancelActivePreload()
         webView.stopLoading()
+        step = nil
         pageName.stops()
         judgePage()
         showVerdict()
@@ -1486,31 +1556,34 @@ final class BrowserTab {
         defer { if !handedToWebView { endRefreshing() } }
 
         let result: ENSResolvedContent
-        let visit = pageName.lookUp(name)
+        let visit: PageName.Visit
         do {
+            if ledBy.contains(name.lowercased()) { throw TezosDomainsError.leadsBack }
+            visit = pageName.lookUp(name)
             switch try await visit.resolution() {
             case .content(let content):
                 result = content
             case .web(let target, _):
                 // A Tezos Domains HTTP(S) website record: navigate to it
-                // directly, as desktop does; the page is ordinary web.
+                // directly, as desktop does; the page is ordinary web, or
+                // another name.
                 if Task.isCancelled { return }
-                ensStatus = .idle
+                ledBy.append(visit.name)
                 handedToWebView = true
+                if let next = BrowserURL.classify(target), next.isName { return go(to: next) }
+                ensStatus = .idle
                 loadInWebView(target)
                 return
             }
         } catch ENSResolutionError.conflict(let groups, let trust) {
             if Task.isCancelled { return }
             ensStatus = .idle
-            pendingGate = .conflict(groups: groups, trust: trust)
+            ask(.conflict(groups: groups, trust: trust), about: displayURL)
             return
         } catch ENSResolutionError.anchorDisagreement(let largest, let total, let threshold) {
             if Task.isCancelled { return }
             ensStatus = .idle
-            pendingGate = .anchorDisagreement(
-                largestBucketSize: largest, total: total, threshold: threshold
-            )
+            ask(.anchorDisagreement(largestBucketSize: largest, total: total, threshold: threshold), about: displayURL)
             return
         } catch {
             if Task.isCancelled { return }
@@ -1525,15 +1598,17 @@ final class BrowserTab {
         // one-tap way through on the resolved transport.
         if let expectedCodec, result.codec != expectedCodec {
             ensStatus = .idle
-            pendingGate = .codecMismatch(name: name, path: path, requested: expectedCodec, resolved: result.codec)
+            ask(
+                .codecMismatch(name: name, path: path, requested: expectedCodec, resolved: result.codec),
+                about: displayURL
+            )
             return
         }
         let finalURL = Self.appendingPath(path, to: result.uri)
         if result.trust.level == .unverified, settings.blockUnverifiedEns {
             // Withhold the load, and the shield, until the user opts in.
             ensStatus = .idle
-            gatedVisit = visit
-            pendingGate = .unverifiedUntrusted(url: finalURL, trust: result.trust)
+            ask(.unverifiedUntrusted(url: finalURL, trust: result.trust), about: finalURL, visit)
             return
         }
         ensStatus = .idle
@@ -1598,6 +1673,7 @@ final class BrowserTab {
             MainActor.assumeIsolated {
                 guard let self, self.url != wv.url else { return }
                 self.url = wv.url
+                self.step = nil
                 self.pageName.moves(in: wv)
                 // Redundant for `loadInWebView`-initiated loads (host already
                 // matches and updateURL early-returns); required for
@@ -2096,15 +2172,20 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
         }
         let type = navigationAction.navigationType
         let page = navigationAction.targetFrame?.isMainFrame == true ? navigationAction.request.url : nil
+        if let url = page, MainActor.assumeIsolated({ owner?.isPast(url, type) == true }) {
+            decisionHandler(.cancel)
+            return
+        }
+        let isInPage = page.map { url in MainActor.assumeIsolated { owner?.isInPage(url, navigationAction) == true } } ?? false
         if let url = page,
-           !Self.isSameDocumentFragmentNav(target: url, current: webView.url),
+           !isInPage,
            let browserURL = BrowserURL.classify(url),
            browserURL.isName,
            type == .linkActivated
            || (type == .other || type == .reload) && MainActor.assumeIsolated({ owner?.isSent(to: url) == true })
         {
             decisionHandler(.cancel)
-            MainActor.assumeIsolated { owner?.navigate(to: browserURL) }
+            MainActor.assumeIsolated { owner?.follow(browserURL, isTapped: type == .linkActivated) }
             return
         }
         // Contract-hosted apps: any main-frame `web3:` load the tab
@@ -2114,17 +2195,16 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
         // a script on another origin setting `location`. Loads the tab
         // staged (its own `loadInWebView`, back/forward, in-app links
         // under the same origin) pass straight to the handler.
-        if let url = navigationAction.request.url,
+        if let url = page,
            url.scheme?.lowercased() == OnchainAppRef.scheme,
-           navigationAction.targetFrame?.isMainFrame == true,
-           !Self.isSameDocumentFragmentNav(target: url, current: webView.url),
+           !isInPage,
            let browserURL = BrowserURL.classify(url),
            case .onchain = browserURL
         {
             let staged = MainActor.assumeIsolated { owner?.hasStagedOnchainDocument(for: url) ?? false }
             if !staged {
                 decisionHandler(.cancel)
-                MainActor.assumeIsolated { owner?.navigate(to: browserURL) }
+                MainActor.assumeIsolated { owner?.follow(browserURL, isTapped: type == .linkActivated) }
                 return
             }
         }
@@ -2142,28 +2222,14 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
             MainActor.assumeIsolated {
                 if type == .backForward {
                     owner?.pageGoesBack(to: url)
-                } else if type == .reload
-                    || !Self.isSameDocumentFragmentNav(target: url, current: webView.backForwardList.currentItem?.url)
-                {
+                } else if isInPage {
+                    owner?.pageStays(for: url)
+                } else {
                     owner?.pageGoes(to: url)
                 }
             }
         }
         decisionHandler(.allow)
-    }
-
-    /// True when `target` differs from `current` only in its fragment
-    /// (same scheme + host + path + query) — WebKit fires `decidePolicyFor`
-    /// for `<a href="#section">` clicks even though the navigation is a
-    /// same-document scroll, and re-routing through `navigate(.ens)` would
-    /// trigger a redundant ENS resolve + full-page reload, discarding
-    /// scroll position and any JS state.
-    fileprivate static func isSameDocumentFragmentNav(target: URL, current: URL?) -> Bool {
-        guard let current, target.fragment != nil else { return false }
-        return target.scheme == current.scheme
-            && target.host == current.host
-            && target.path == current.path
-            && target.query == current.query
     }
 
     /// A response the web view cannot display (or one the server marks
@@ -2205,7 +2271,7 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
         // The page's look (theme color, bottom chrome mode) changes at
         // commit, when the next page replaces this one (`didCommit`).
         MainActor.assumeIsolated {
-            owner?.pageName.starts(navigation)
+            owner?.pageName.starts(navigation, in: webView)
             owner?.noteNavigationStarted()
             // A page that navigates (or is navigated away) no longer waits for its dialog.
             owner?.cancelDialog()
@@ -2325,6 +2391,8 @@ enum ENSErrorFormatting {
             return "Couldn't reach the Tezos RPC providers (\(reason)). Check your network."
         case TezosDomainsError.notContent:
             return "This .tez name points at a regular website, not IPFS content."
+        case TezosDomainsError.leadsBack:
+            return "This .tez name's website leads back to the name itself."
         case OnchainAppError.unknownChain(let chainID):
             return "Chain \(chainID) isn't in your wallet's chain list. Add it in Wallet → Networks, then try again."
         case OnchainAppError.unreachable:

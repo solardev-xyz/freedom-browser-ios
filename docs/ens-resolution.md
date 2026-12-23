@@ -38,7 +38,9 @@ NameResolver.resolveName / resolveAddress / reverseResolve      ENSResolving, fo
 - **A page and its shield rest on one answer** (`PageName`). The tab looks the name up, and the scheme handlers take the answer from the tab for the page and all it loads under its own name. A script that sends the tab to another name goes through the tab as well.
 - **There can be two pages:** the one that is shown and the one on its way, or behind a gate. Each has its own answer. The shown page goes on loading from its own. The shield says nothing while another one is on its way, since the address bar already has that one's address, and comes with the new page, or back if that never comes.
 - **Back and Forward look the name up again.** WebKit may bring a page back as it was left, so the tab keeps what each page in its history was made of. The shield says something only once that and the new answer agree. If the name leads to other content, the page is loaded again, once. If it is published in another way now (`ipfs` instead of `bzz`), the tab asks, as it does for a typed `bzz://` address. What the user asked for since then goes first. "Go back" on such a page returns to the one they left for it.
-- **A typed place in the page** (`foo.eth/#chapter`) makes WebKit scroll instead of load. If the name leads to other content by now, the page is loaded again.
+- **What the user asked for, a page can't replace.** While the tab looks up a name the user typed, or asks them about one, a script in the page can't send it to another name. Back and Forward by script change only the page behind the question. What WebKit still says about a page the tab has turned away from is ignored. A tapped link and a swipe count as the user's.
+- **A typed place in the page** (`foo.eth/#chapter`) makes WebKit scroll instead of load, where all before the `#` is written alike. If the name leads to other content by now, the page is loaded again.
+- **A Tezos name's website may be another name.** One that leads back to a name on the way ends with an error page.
 - **Pages load at their name** (`ipfs://vitalik.eth`, `bzz://foo.eth`), not at the hash, so their storage and permissions outlast a new version of the site. The exception is an IPNS record on a DNS name, which loads by its key, as `ipns://example.com` already means DNSLink. The tab remembers which name led to a key, and a refresh asks the name again.
 
 ## Trust
@@ -88,7 +90,7 @@ An address is the network's own record, the record for every EVM network, or the
 - **Address bar input**: `BrowserURL.parse` detects bare `name.eth`, `ens://<any candidate>` literal, and `https://name.eth` (no DNS `.eth` TLD exists, so routing to ENS is unambiguous). Bare Unicode names with a path tail (`🦇.eth/blog`) are parsed by hand rather than through `URL`.
 - **Resolve banner**: "Resolving `name.eth`…" above the progress bar while the consensus pass is in flight.
 - **Trust shield** (`TrustShield.swift`): small colored shield icon to the left of the address-bar text field, bound to `tab.currentTrust`. Tap opens a sheet listing agreed / dissented / silent providers + the pinned block.
-- **Interstitials** (`ENSInterstitial.swift`): replace the webview area (not overlay) when `tab.pendingGate` is set.
+- **Interstitials** (`ENSInterstitial.swift`): replace the webview area (not overlay) when `tab.pendingGate` is set. They and the address bar name the site they are about (`addressURL`). For the page behind, which goes on, `displayURL` stays what it is: the wallet and the other providers act for that.
   - `.unverifiedUntrusted` — amber. "Continue once" + "Go back". One-shot bypass, not remembered.
   - `.conflict` — red. Lists each `ENSConflictGroup` with its hosts + a short hex preview of the disputed bytes. "Go back" only.
   - `.anchorDisagreement` — red. Shows bucket/threshold counts. "Go back" only.

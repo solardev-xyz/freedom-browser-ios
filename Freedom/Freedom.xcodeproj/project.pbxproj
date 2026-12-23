@@ -72,7 +72,7 @@
 				17F5F0F0000000000000F507 /* RadicleKit in Frameworks */,
 				17C0118710000000000000A1 /* Colibri in Frameworks */,
 				17E52F300000000000000003 /* web3.swift in Frameworks */,
-						17E52F80000000000000000A /* secp256k1 in Frameworks */,
+				17E52F80000000000000000A /* secp256k1 in Frameworks */,
 				17E52FA0000000000000000C /* BigInt in Frameworks */,
 				17CFC0872F9EAD0B00A6E66C /* CryptoSwift in Frameworks */,
 			);

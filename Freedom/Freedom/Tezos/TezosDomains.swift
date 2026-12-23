@@ -23,4 +23,6 @@ enum TezosDomainsError: Error, Equatable {
     case unavailable(reason: String)
     /// The name publishes a regular website, but content was asked for.
     case notContent(URL)
+    /// Its website is a name, and that one's is this again.
+    case leadsBack
 }

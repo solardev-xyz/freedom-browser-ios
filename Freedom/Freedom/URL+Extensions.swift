@@ -33,7 +33,7 @@ extension URL {
         guard let lowered = nameHost, !lowered.isEmpty else { return nil }
         if NameSystem.navigableSuffixes.contains(where: lowered.hasSuffix) { return lowered }
         // A Tezos Domains host on a content scheme is a name too; the
-        // shared `ContentNameResolver` routes it to Tezos.
+        // resolver looks it up on Tezos.
         if TezosDomains.isName(lowered), ["ipfs", "ipns", "bzz", "tez"].contains(scheme?.lowercased() ?? "") { return lowered }
         switch scheme?.lowercased() {
         case "ens":

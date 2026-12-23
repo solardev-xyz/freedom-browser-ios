@@ -79,6 +79,8 @@ final class PageName {
         var made: ENSResolvedContent?
         /// Where the tab sends WebKit without a name.
         var address: URL?
+        /// The tab has asked WebKit for it, and WebKit hasn't come to it yet.
+        var isAhead = false
         var navigation: WKNavigation?
         /// Its place in the history, and the one Back or Forward left for it.
         var item, left: WKBackForwardListItem?
@@ -101,6 +103,9 @@ final class PageName {
         self.resolver = resolver
     }
 
+    // As for a visit.
+    nonisolated deinit {}
+
     func lookUp(_ name: String) -> Visit {
         Visit(name, Task { [resolver] in try await resolver.resolveName(name) })
     }
@@ -109,23 +114,40 @@ final class PageName {
 
     /// The tab loads what `visit` leads to.
     func bring(_ visit: Visit) {
-        coming = Page(visit: visit, made: visit.content.flatMap { $0.isKey ? $0 : nil })
+        coming = Page(visit: visit, made: visit.content.flatMap { $0.isKey ? $0 : nil }, isAhead: true)
     }
 
     /// The tab loads `url`, which no name led to.
-    func bring(_ url: URL) { coming = Page(address: url) }
+    func bring(_ url: URL) { coming = Page(address: url, isAhead: true) }
 
-    /// The tab wants what `visit` leads to, at a place in the page that is
-    /// shown. Whether that is still the same one is for the tab to see.
-    func keeps(for visit: Visit) {
-        coming = nil
-        shown.visit = visit
+    /// Whether the tab has asked for another page since WebKit began with
+    /// `url`. WebKit says so all the same, and then lets go of it.
+    func isPast(_ url: URL, goesBack: Bool) -> Bool {
+        guard let coming, coming.isAhead else { return false }
+        return goesBack || coming.visit != nil && !coming.leads(to: url)
     }
+
+    /// Whether the tab itself has asked for `url` just now.
+    func isAhead(_ url: URL) -> Bool { coming?.isAhead == true && coming?.leads(to: url) == true }
 
     /// WebKit is about to load `url`: the tab wants it, or a page does.
     func goes(to url: URL) {
-        guard coming?.leads(to: url) != true else { return }
-        coming = shown.leads(to: url) ? Page(visit: shown.visit, made: shown.key, address: shown.address) : Page()
+        if coming?.leads(to: url) == true {
+            coming?.isAhead = false
+        } else {
+            coming = shown.leads(to: url) ? Page(visit: shown.visit, made: shown.key, address: shown.address) : Page()
+        }
+    }
+
+    /// WebKit won't load `url`, but look for its place in the page that is
+    /// shown. If the tab looked its name up for that, returns the visit:
+    /// whether the page still is what it leads to is for the tab to see.
+    func stays(for url: URL) -> Visit? {
+        guard isAhead(url), let page = coming else { return nil }
+        coming = nil
+        guard let visit = page.visit else { return nil }
+        shown.visit = visit
+        return visit
     }
 
     /// WebKit is about to load a page that stands for itself.
@@ -141,7 +163,11 @@ final class PageName {
         refused = nil
     }
 
-    func starts(_ navigation: WKNavigation?) { coming?.navigation = navigation }
+    func starts(_ navigation: WKNavigation?, in webView: WKWebView) {
+        // It was taken for a place in the page that is shown.
+        if coming == nil, let url = webView.url { goes(to: url) }
+        coming?.navigation = navigation
+    }
 
     /// `navigation` came to nothing. False if it isn't the latest.
     func stays(after navigation: WKNavigation?, in webView: WKWebView) -> Bool {

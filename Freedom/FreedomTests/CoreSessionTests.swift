@@ -534,11 +534,12 @@ final class CoreSessionTests: XCTestCase {
         let engine = ScriptedEngine()
         let session = try await engine.session()
         let stack = try ChainStackBundle()
-        var isAnswered = false
+        final class Answered { var isOn = false }
+        let answered = Answered()
         let naming = CoreNaming(
             runtime: CoreRuntime { _ in session },
             configure: {
-                if isAnswered { Thread.sleep(forTimeInterval: 1.2) }
+                if answered.isOn { Thread.sleep(forTimeInterval: 1.2) }
                 return NameResolver.configuration(settings: stack.settings, chains: stack.chainStore, endpoints: $0)
             },
             availability: { .init(ready: false, enabled: false) }, deadline: .seconds(1)
@@ -550,7 +551,7 @@ final class CoreSessionTests: XCTestCase {
         engine.answer(try await engine.request("naming.configure"), #""result":{"ens":1,"tezos":1,"lifecycle":1}"#)
         engine.answer(try await engine.request("naming.availability"), #""result":{"lifecycle":2}"#)
         let id = try await engine.request("naming.resolve_content")
-        isAnswered = true
+        answered.isOn = true
         engine.answer(id, #""result":{"generations":{"ens":1,"tezos":1,"lifecycle":2},"attempts":1,"result":{}}"#)
         do {
             _ = try await caller.value
