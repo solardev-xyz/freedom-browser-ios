@@ -96,7 +96,7 @@ final class MessageSignerTests: XCTestCase {
         let sigBytes = try XCTUnwrap(signatureHex.web3.hexData)
         XCTAssertEqual(sigBytes.count, 65)
 
-        let hash = try typed.signableHash()
+        let hash = try TypedDataHasher.signableHash(typed)
         let recovered = try KeyUtil.recoverPublicKey(message: hash, signature: sigBytes)
         XCTAssertEqual(recovered.lowercased(), account0)
     }
