@@ -25,7 +25,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, integration/freedom-core]
   workflow_dispatch:
 
 permissions:

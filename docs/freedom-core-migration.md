@@ -273,7 +273,7 @@ As on desktop, where `integration/rust-core` plays this role:
 - **A fix in code the integration branch has already replaced** is made twice: in Swift on `main`, and in the core if the core has the same bug.
 - **freedom-mobile-ffi** needs an integration branch too, because `main` may still need small library updates. The app pins an exact release and checksum (`Packages/SwarmKit/Package.swift:37-40`), so a release for one branch never reaches the other.
 - **freedom-core** changes go to its own `main`, under its own rules.
-- **CI** already runs on pull requests to any branch. The integration branch needs adding to the `push` trigger (`.github/workflows/ci.yml:26-30`).
+- **CI** runs on pull requests to any branch, and on pushes to `main` and the integration branch (`.github/workflows/ci.yml:26-30`).
 - **On a phone** both versions share one app ID, so only one can be installed. For everyday testing, integration builds get an ID of their own, without the default-browser entitlement, which Apple granted for the real ID only. The wallet import can only be tested under the real ID.
 - **At the end** the integration branch merges into `main` and ships as one new version. M1 holds no keys, so it could ship earlier if that turns out to be useful.
 
