@@ -246,7 +246,7 @@ Each needs its design amendment merged first, then the code. Every pull request 
 |---|---|---|---|
 | **C1** | new `0018: the engine on mobile`; amends 0001 | `fc-engine` crate; injected transport, key store and log; stop and recreate; `host.lifecycle`; macOS and Android CI jobs | no |
 | **C2** | 0004 | the core runs the whole Myotis name lookup. Today the host does part of it (`0004:119`, `desktop:ens/myotis-resolver.js:50-102`). Removes "no mobile driver" (`0004:36`) | **yes:** desktop deletes that file |
-| **C3** | 0005, 0003 | agreed contract errors count as verified; a named error when sources disagree on a block; removes "no mobile driver" (`0005:46`); second log source if [D6](#11-decisions) says so | **yes** |
+| **C3** | 0005, 0003 | agreed contract errors count as verified; a named error when sources disagree on a block; removes "no mobile driver" (`0005:46`) | **yes** |
 | **C4** | 0013 | Apple key store in Rust; password made by the core; the iCloud backup, with its exception to rule 4 in AGENTS.md; deleting a vault with Face ID (`vault.delete` needs a password today, `core:crates/freedom-cored/src/vault.rs:2779`); `grants.import`; hidden wallets and order | small additions |
 | **C5** | 0008, and rule 3 in AGENTS.md | in-process hand-over of the Bee and Radicle keys, Rust to Rust, never over the protocol | no |
 | **C6** | 0012 | a remote-signer session for OpenLV: never stored, never auto-approved; refuse a send whose `chainId` isn't the selected network | the refusal, **yes** |
@@ -331,7 +331,7 @@ C8, then EIP-1193 dispatch, grants, auto-approve, sends.
 | Named error when sources disagree on a block | **core** (C3) | a security signal |
 | Permission key for `tez://`, shared | **core** (C7) | it feeds key derivation |
 | Hidden wallets, order | **core** (C4) | a freed index would be handed out again (`core:crates/fc-wallet-state/src/vault_meta.rs:1322-1344`) |
-| Blockscout as a second log source | [D6](#11-decisions) | |
+| Blockscout as a second log source | **drop** | it has refused apps since 2026-11-06; desktop and the core removed it ([D6](#11-decisions)) |
 | iCloud backup of the wallet | **core** (C4), stored through freedom-mobile-ffi | the phrase must not pass through Swift |
 | `rad://` pages, error pages, trust icons | **iOS only** | display and node access |
 | Deleting one history row | **drop** | desktop only clears all (`0013:427`) |
@@ -350,10 +350,10 @@ In the order they block work.
 |---|---|---|
 | **D1** | Does iCloud Keychain stay as the wallet's backup? | **Decided 2026-12-23: yes, for now.** See [section 7](#the-icloud-backup-stays-d1-decided-2026-12-23) and [section 13](#13-later-secure-enclave-and-passkeys) |
 | **D2** | Accept the changed order: chain data and names first, then all keys in one release? | **Decided 2026-12-23: yes.** |
-| **D3** | Move nonce and broadcast (APR-6) into the core before iOS page sends? | Yes. Otherwise I'd port desktop's JavaScript to Swift and throw it away later |
+| **D3** | Move nonce and broadcast (APR-6) into the core before iOS page sends? | **Accepted 2026-12-23: yes.** Otherwise I'd port desktop's JavaScript to Swift and throw it away later |
 | **D4** | May Swarm and Radicle start before the first unlock, from keys sealed on the device? | Yes. Otherwise `bzz://` and `rad://` pages wait for Face ID after every app start. Bee already works this way on desktop; for Radicle it changes a decision recorded there (`0008:905-916`) |
-| **D5** | May the core take over the Myotis name lookup, changing desktop too? | Yes. Otherwise Swift keeps a second resolver |
-| **D6** | Keep Blockscout as a second check for the Swarm wallet scan? | Yes, as a source in the core. Without it one server's word is enough |
+| **D5** | May the core take over the Myotis name lookup, changing desktop too? | Yes. Otherwise Swift keeps a second resolver. On desktop, users see no difference: a step that runs in JavaScript today moves into the core, and `desktop:ens/myotis-resolver.js` is deleted |
+| **D6** | Keep Blockscout as a second check for the Swarm wallet scan? | **No** (corrected 2026-12-23; I first recommended keeping it). It answers apps with a bot challenge (HTTP 403, checked 2026-12-23). The core already has desktop's replacement: the quorum first, then one server for a span no quorum can serve (`0005:1228-1230`). Ant re-reads every batch and chequebook that server names, so it can hide one but not invent one |
 | **D7** | One account per site, chosen at connect, instead of all sites following the active wallet? | Yes, as on desktop |
 | **D8** | Allow the wallet on `ipfs://`, `ipns://` and `rad://` pages? | Yes, as on desktop. Plain `http://` stays refused on iOS until both apps decide together, because anyone on the network can change such a page |
 
