@@ -1,6 +1,6 @@
 # Moving the iOS app onto freedom-core
 
-**Status:** proposal, 2026-12-22, updated 2026-12-23. No migration code exists. Nothing starts until the [decisions](#11-decisions) are made. **Decided 2026-12-23:** iCloud Keychain stays as the wallet's backup (D1); the order in [section 9](#9-milestones) (D2); the Swarm and Radicle nodes keep starting without Face ID (D4); the core takes over the Myotis name lookup, on desktop too (D5); all work goes to an integration branch.
+**Status:** proposal, 2026-12-22, updated 2026-12-23. No migration code exists. Nothing starts until the [decisions](#11-decisions) are made. **Decided 2026-12-23:** iCloud Keychain stays as the wallet's backup (D1); the order in [section 9](#9-milestones) (D2); the Swarm and Radicle nodes keep starting without Face ID (D4); the core takes over the Myotis name lookup, on desktop too (D5); each site keeps the wallet it was connected with (D7); all work goes to an integration branch.
 
 **Summary.** The app should embed freedom-core's own engine, the code desktop runs as `freedom-cored`, inside the app process behind one entry point in freedom-mobile-ffi. I tested this against the code: the engine builds for iOS, runs in-process on a simulator, produces the right addresses, and stops and restarts cleanly. It needs one refactor first, because today the engine exists only as a program and not as a library. Chain data and names should move first, because they hold no keys and everything else depends on them. The vault, all signing, `window.swarm` and the node identities then move together in one release, because a key can't live in two places. Page requests, approvals and sends follow. The biggest risk is not the crypto, which already matches desktop exactly. It is the backup: today's wallet is backed up only by iCloud Keychain, and users were never shown their recovery phrase. iCloud Keychain stays, which needs a written exception to two of the core's key-storage rules.
 
@@ -144,7 +144,7 @@ Desktop is the reference. "Core" below means the app changes.
 | **Approval** | answer in Swift, side choices written by the sheet | one-time token bound to site, document, account and content (`0012:265-300`) | **Core** |
 | **Auto-approve** | transactions only, no expiry, no limits | 30 days, rate limits, fee check; also signatures (`0012:417-438`) | **Core.** Existing rules are not imported; sites ask once more, as on desktop (`0012:424`) |
 | **Nodes at launch** | Swarm and Radicle start without Face ID | Bee starts; Radicle waits for the unlock (`0008:905-916`) | **iOS** ([D4](#11-decisions)) |
-| **Account per site** | all sites follow the active wallet | each site keeps the account chosen at connect | **Core** ([D7](#11-decisions)) |
+| **Account per site** | all sites follow the active wallet (`app:FreedomApp.swift:438-444`), also when a wallet is added | each site keeps the account chosen at connect | **Core** ([D7](#11-decisions), [what it means](#one-wallet-per-site-d7-decided-2026-12-23)) |
 | **Changing chain** | asks | doesn't ask; the send sheet names the chain | **Core** |
 | **Wallet on `ipfs://`, `ipns://`, `rad://`** | refused | allowed | [D8](#11-decisions) |
 | **Fees** | old-style, 25% headroom | EIP-1559, tip floor (`0005:723-849`) | **Core** |
@@ -153,6 +153,18 @@ Desktop is the reference. "Core" below means the app changes.
 | **Typed data** | web3.swift | the core's encoder, checked against 537 desktop vectors | **Core** |
 | **Idle lock** | none; locks after 5 minutes in the background | 15 minutes idle, counting sleep (`core:crates/freedom-cored/src/clock.rs:1-13`) | **both:** the core's idle rule plus the app's background rule |
 | **`publishFiles` with a text value** | read as base64 | refused | **Core.** A page-visible change; name it in the release notes |
+
+### One wallet per site (D7, decided 2026-12-23)
+
+Switching the active wallet no longer touches connected sites. It lands in M3, with the grants.
+
+- **Connect:** the sheet offers all visible wallets, with the active one selected (desktop: `src/renderer/approvals/approvals-kinds.js:255-265`).
+- **Changing a site's wallet:** disconnect it in Connected sites, then connect again. Desktop has no other way either. The core allows no direct change on purpose: a site's account comes only from the core's own connect prompt (`core:crates/freedom-cored/src/approvals.rs:2609-2613`). A picker in Connected sites would need a core change first.
+- **Sign and send sheets name the wallet.** Today they don't (`app:Wallet/UI/ApproveSignSheet.swift`, `app:Wallet/UI/ApproveTxSheet.swift`). It matters now, because a site's wallet can differ from the active one. The core supplies the account with each prompt.
+- **On update,** each connected site keeps the wallet it has at that moment, which is the active one. The import turns the stored address into the core's account number; an address that belongs to none of the user's wallets is not imported, and that site asks again.
+- **Hiding a wallet** disconnects its sites, as deleting one does on desktop, where the core does it with `accounts.remove` (`desktop:identity-manager.js:1878-1884`). Hiding is the only kind of delete iOS has.
+- **Deleted:** `reassignAllGrants` and what calls it. Its comment says desktop does the same; it doesn't.
+- **Not covered:** the phone as signer for a desktop (OpenLV). It refuses a request for a wallet that isn't the active one (`app:Wallet/OpenLV/OpenLVWalletSession.swift:202-212`). C6 decides that.
 
 ---
 
@@ -167,7 +179,7 @@ Desktop is the reference. "Core" below means the app changes.
 | **RPC configuration** | Swift sends endpoints as references, never addresses, with a number per provider and a chain-ID check first (`0005:295-326`) |
 | **Clock, randomness** | the core's own: they work on iOS as they are |
 | **Page context** | origin, frame, a per-app document counter and a per-document value. All available from WKWebView; three are new in the app |
-| **Approval sheets** | today's sheets, plus: an account picker, a typed-data hash with chain warnings, a fee warning to confirm, a "no estimate" state, and "Always allow" for signatures |
+| **Approval sheets** | today's sheets, plus: an account picker when connecting, the wallet's name when signing and sending, a typed-data hash with chain warnings, a fee warning to confirm, a "no estimate" state, and "Always allow" for signatures |
 
 ---
 
@@ -357,10 +369,10 @@ In the order they block work.
 | **D4** | May Swarm and Radicle start before the first unlock, from keys sealed on the device? | **Decided 2026-12-23: yes, as today.** Otherwise `bzz://` and `rad://` pages would wait for Face ID after every app start. The two node keys are stored for this phone only and open without a prompt; wallet keys still need Face ID. Desktop's Bee already works this way. For Radicle, desktop's rule (`0008:905-916`) stays on desktop, and the design gets an exception for phones (C5) |
 | **D5** | May the core take over the Myotis name lookup, changing desktop too? | **Decided 2026-12-23: yes.** Otherwise Swift keeps a second resolver. On desktop, users see no difference: a step that runs in JavaScript today moves into the core, and `desktop:ens/myotis-resolver.js` is deleted |
 | **D6** | Keep Blockscout as a second check for the Swarm wallet scan? | **No** (corrected 2026-12-23; I first recommended keeping it). It answers apps with a bot challenge (HTTP 403, checked 2026-12-23). The core already has desktop's replacement: the quorum first, then one server for a span no quorum can serve (`0005:1228-1230`). Ant re-reads every batch and chequebook that server names, so it can hide one but not invent one |
-| **D7** | One account per site, chosen at connect, instead of all sites following the active wallet? | Yes, as on desktop |
-| **D8** | Allow the wallet on `ipfs://`, `ipns://` and `rad://` pages? | Yes, as on desktop. Plain `http://` stays refused on iOS until both apps decide together, because anyone on the network can change such a page |
+| **D7** | One account per site, chosen at connect, instead of all sites following the active wallet? | **Decided 2026-12-23: yes, as on desktop.** Otherwise every connected site learns the new address and can link the two wallets. See [section 4](#one-wallet-per-site-d7-decided-2026-12-23) |
+| **D8** | Allow the wallet on `ipfs://`, `ipns://` and `rad://` pages opened by their raw address? Pages opened by name (`.eth`, `.tez`) and `bzz://` pages already have it. The same check decides about `window.radicle` | Yes, as on desktop. The user still approves each site. Plain `http://` stays refused on iOS until both apps decide together, because anyone on the network can change such a page |
 
-**Defaults I'll use unless you object:** auto-approve rules aren't imported; no prompt for changing chain; the 5-minute background lock stays; hidden wallets and order move into the core; phones without a passcode keep working without a prompt, as today, with a warning; new and existing users get an optional reminder to write down the recovery phrase.
+**Defaults I'll use unless you object:** auto-approve rules aren't imported; no prompt for changing chain; the 5-minute background lock stays; hidden wallets and order move into the core; hiding a wallet disconnects its sites; phones without a passcode keep working without a prompt, as today, with a warning; new and existing users get an optional reminder to write down the recovery phrase.
 
 ---
 
