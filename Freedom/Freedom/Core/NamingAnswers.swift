@@ -98,17 +98,22 @@ nonisolated enum Wire {
     }
 }
 
-nonisolated extension ENSTrust {
-    init(_ trust: Wire.Trust, host: (Wire.Server) -> String) {
-        let level: ENSTrustLevel = switch trust.level {
+nonisolated extension ENSTrustLevel {
+    init(_ trust: Wire.Trust) {
+        self = switch trust.level {
         case "verified": .verified
         case "user-configured": .userConfigured
         case "conflict": .conflict
         // Whatever a newer engine may call it, it isn't known to be sure.
         default: .unverified
         }
+    }
+}
+
+nonisolated extension ENSTrust {
+    init(_ trust: Wire.Trust, host: (Wire.Server) -> String) {
+        let level = ENSTrustLevel(trust)
         let k = trust.quorum?.k ?? trust.k ?? 1
-        let agreed = (trust.agreed ?? []).map(host)
         self.init(
             level: level,
             system: NameSystem(rawValue: trust.system) ?? .ens,
@@ -116,9 +121,9 @@ nonisolated extension ENSTrust {
                 : level == .userConfigured ? .userConfigured
                 : k > 1 ? .quorum : .direct,
             block: trust.block?.block,
-            agreed: agreed,
+            agreed: (trust.agreed ?? []).map(host),
             dissented: (trust.dissented ?? []).map(host),
-            queried: trust.queried?.map(host) ?? agreed,
+            queried: (trust.queried ?? []).map(host),
             k: k,
             m: trust.quorum?.m ?? trust.m ?? 1
         )

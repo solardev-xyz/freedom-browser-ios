@@ -151,6 +151,28 @@ final class CoreAdaptersTests: XCTestCase {
         await assertRefuses(.network) { _ = try await StubHTTP.client { _, _ in nil }.rpc(self.server, "") }
     }
 
+    /// One can be over before anyone waits for it. It ends all the same.
+    func testARequestEndedAtAnyMomentEnds() async throws {
+        let http = StubHTTP.client { _, _ in .init(200, "now") }
+        let count = 300
+        let ended = expectation(description: "every request ended")
+        ended.expectedFulfillmentCount = count
+        for number in 0..<count {
+            let request = Task.detached { [server] in
+                defer { ended.fulfill() }
+                do {
+                    let reply = try await http.rpc(server, "")
+                    XCTAssertEqual(reply.body, Data("now".utf8))
+                } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+            }
+            Task.detached {
+                try? await Task.sleep(for: .microseconds(number * 5))
+                request.cancel()
+            }
+        }
+        await fulfillment(of: [ended], timeout: 20)
+    }
+
     func testATezosNode() async throws {
         let http = StubHTTP.client { request, body in
             switch request.url!.path() {
@@ -226,6 +248,39 @@ final class CoreAdaptersTests: XCTestCase {
         }
     }
 
+    /// What the engine wanted before a change isn't done after it, even if
+    /// it would be possible.
+    func testWorkFromBeforeAChangeIsNotStarted() async throws {
+        let stack = try ChainStackBundle()
+        let light = ScriptedLightClient()
+        let shell = shell(light, stack) { _, _, _ in (200, Data()) }
+        let endpoints = CoreEndpoints()
+        endpoints.allow([server], for: .names)
+        endpoints.allow([server], for: .tezos)
+        endpoints.adopt(.init(ens: 2, tezos: 5, lifecycle: 3))
+        endpoints.adopt(.init(ens: 1, lifecycle: 4))
+        XCTAssertEqual(endpoints.generations, .init(ens: 2, tezos: 5, lifecycle: 4), "none goes back")
+
+        let endpoint = #""endpoint":"\#(endpoints.reference(to: server))""#
+        func ask(_ method: String, _ params: String, _ generations: String) async throws -> String {
+            try await self.ask(shell, method, "{\(params),\"generations\":\(generations)}", endpoints)
+        }
+        for (method, params, old, new) in [
+            ("shell.rpc", #"\#(endpoint),"body":"""#, #"{"ens":1}"#, #"{"ens":2}"#),
+            ("shell.gateway", #""url":"https://gw.example/","method":"GET""#, #"{"ens":1}"#, #"{"ens":3}"#),
+            ("shell.tezos", #"\#(endpoint),"method":"GET","path":"/""#, #"{"tezos":4}"#, #"{"tezos":5}"#),
+        ] {
+            await assertRefuses(.staleGeneration, method) { _ = try await ask(method, params, old) }
+            _ = try await ask(method, params, new)
+        }
+        let call = #""myotis":"call","to":"0x01","data":"0x02""#
+        let old = try await ask("shell.verified", call, #"{"lifecycle":3}"#)
+        XCTAssertEqual(old, #"{"failure":"lifecycle"}"#)
+        XCTAssertEqual(light.asked, [])
+        let new = try await ask("shell.verified", call, #"{"lifecycle":4}"#)
+        XCTAssertTrue(new.contains("result_hex"), new)
+    }
+
     func testNoGatewayIsAskedAgainstTheUsersWill() async throws {
         let stack = try ChainStackBundle()
         let asked = Mutex<[String]>([])
@@ -238,7 +293,6 @@ final class CoreAdaptersTests: XCTestCase {
             _ = try await self.ask(shell, "shell.gateway", #"{"url":"https://gw.example/","method":"GET"}"#)
         }
         XCTAssertEqual(asked.withLock(\.self), [])
-        XCTAssertEqual(shell.refusedGateways, 1)
 
         stack.settings.enableCcipRead = true
         _ = try await ask(shell, "shell.gateway", #"{"url":"https://gw.example/1","method":"GET"}"#)
@@ -256,10 +310,9 @@ final class CoreAdaptersTests: XCTestCase {
         }
         func failure(_ why: String) -> JSONValue { .object(["failure": .string(why)]) }
 
-        var seen = try await prove(.ok(resultHex: "0xAb"))
+        var seen = try await prove(.ok(resultHex: "0xAb", block: 7))
         XCTAssertEqual(seen, .object(["result_hex": .string("0xAb"), "optimistic_block_number": .number(7)]))
         XCTAssertEqual(light.asked, ["1 0x01 0x02"])
-        light.head = nil
         seen = try await prove(.ok(resultHex: "0x"))
         XCTAssertEqual(seen, .object(["result_hex": .string("0x"), "optimistic_block_number": .null]))
         seen = try await prove(.revert(dataHex: "0x"))
@@ -317,15 +370,14 @@ final class CoreAdaptersTests: XCTestCase {
             starts += 1
             throw CoreEnd.storage
         }
+        var ends: [CoreEnd?] = []
         for _ in 0..<5 {
             do {
                 _ = try await runtime.run()
                 XCTFail("it runs")
-            } catch let end as CoreEnd {
-                XCTAssertEqual(end, starts < 3 || end == .storage ? .storage : .failed)
-            }
-            try await Task.sleep(for: .milliseconds(20))
+            } catch { ends.append(error as? CoreEnd) }
         }
+        XCTAssertEqual(ends, [.storage, .storage, .storage, .failed, .failed])
         XCTAssertEqual(starts, 3)
     }
 
@@ -342,7 +394,6 @@ final class CoreAdaptersTests: XCTestCase {
             } catch let end as CoreEnd {
                 XCTAssertEqual(end, .hung)
             }
-            try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertEqual(starts, 1)
     }
@@ -356,10 +407,13 @@ final class CoreAdaptersTests: XCTestCase {
         async let two = runtime.run()
         let (first, second) = try await (one, two)
         XCTAssertTrue(first === second, "whoever comes while it starts gets the same")
-        await first.session.close()
-        try await Task.sleep(for: .milliseconds(20))
-        let third = try await runtime.run()
+        async let end = first.session.close()
+        async let three = runtime.run()
+        async let four = runtime.run()
+        let (third, fourth) = try await (three, four)
+        _ = await end
         XCTAssertFalse(third === first)
+        XCTAssertTrue(third === fourth, "one that ended is followed by one")
         await third.session.close()
     }
 

@@ -301,7 +301,11 @@ final class BrowserTab {
     /// transitions on `BrowserTab` itself.
     private(set) var activeIpfsTopLevelPath: String?
 
-    @ObservationIgnored private let ensResolver: any ENSResolving
+    /// What the page was opened by. The scheme handlers serve the page from
+    /// the same answer `currentTrust` is about.
+    @ObservationIgnored fileprivate let pageName: PageName
+    /// Back or Forward is on its way to a page opened by its name.
+    @ObservationIgnored private var isComingBack = false
     @ObservationIgnored private let settings: SettingsStore
     @ObservationIgnored private let adblock: AdblockService
     @ObservationIgnored private let ipfs: IPFSNode
@@ -373,7 +377,7 @@ final class BrowserTab {
         self.recordID = recordID
         self.isPrivate = isPrivate
         self.sitePermissions = isPrivate ? SitePermissionStore(ephemeral: true) : .shared
-        self.ensResolver = ensResolver
+        self.pageName = PageName(resolver: ensResolver)
         self.settings = settings
         self.adblock = adblock
         self.ipfs = ipfs
@@ -466,6 +470,7 @@ final class BrowserTab {
         // navigation delegate's `.backForward` path, so ENS names are
         // re-verified exactly as with the buttons.
         self.webView.allowsBackForwardNavigationGestures = true
+        pageName.show(in: self.webView)
         self.webView.navigationDelegate = navDelegate
         navDelegate.owner = self
         self.webView.uiDelegate = uiDelegate
@@ -733,9 +738,11 @@ final class BrowserTab {
     /// - conflict / anchor disagreement → the red gate, no bypass;
     /// - resolution failure → no verdict (shield withheld), page stays;
     ///   the address bar keeps the entry, nothing claims verification.
-    /// Nothing here changes the history stack.
+    /// Nothing here changes the history stack. A page whose name leads to
+    /// other content now is loaded again (`reloadIfAnother`).
     func reverifyTrust(name: String, restored url: URL) {
         hasNavigated = true
+        isComingBack = true
         activeResolveTask?.cancel()
         // The old verdict must not survive the traversal, even for the
         // seconds the re-check takes.
@@ -746,7 +753,10 @@ final class BrowserTab {
             guard let self else { return }
             let result: ENSResolvedContent
             do {
-                result = try await ensResolver.resolveContent(name)
+                // A name that publishes a website elsewhere now says nothing
+                // about the page that is shown.
+                guard case .content(let content) = try await pageName.open(name) else { return }
+                result = content
             } catch ENSResolutionError.conflict(let groups, let trust) {
                 if Task.isCancelled { return }
                 pendingGate = .conflict(groups: groups, trust: trust)
@@ -766,7 +776,22 @@ final class BrowserTab {
                 return
             }
             currentTrust = result.trust
+            reloadIfAnother()
         }
+    }
+
+    fileprivate func namedPageDidCommit() {
+        pageName.note(webView, isNewPage: true)
+        isComingBack = false
+        reloadIfAnother()
+    }
+
+    /// WebKit can bring a page back as it was left, and its name may lead
+    /// elsewhere now. The shield is about the new answer, so that is what
+    /// has to be shown.
+    private func reloadIfAnother() {
+        guard !isComingBack, currentTrust != nil, pageName.mustLoadAgain(in: webView) else { return }
+        webView.reload()
     }
 
     func navigate(to browserURL: BrowserURL) {
@@ -1052,8 +1077,20 @@ final class BrowserTab {
     }
 
     private func loadInWebView(_ url: URL) {
+        isLoadingItself = true
         adblock.updateURL(url, for: contentController)
         webView.load(URLRequest(url: url))
+    }
+
+    /// Set from the tab's own `load` until WebKit asks about it.
+    @ObservationIgnored private var isLoadingItself = false
+
+    /// Whether a page, by script, is sending the tab to a name nobody has
+    /// looked up: `location = "bzz://other.eth"`, or a new pop-up's first
+    /// page. The tab's own loads and the open page's have an answer.
+    fileprivate func isSent(to url: URL) -> Bool {
+        defer { isLoadingItself = false }
+        return !isLoadingItself && !expectingErrorPageLoad && !pageName.contains(url)
     }
 
     /// Kicks off a Rust-side preload for `ipfs://` / `ipns://`
@@ -1161,6 +1198,7 @@ final class BrowserTab {
     }
 
     private func resetENSState() {
+        pageName.leave()
         ensStatus = .idle
         currentTrust = nil
         currentOnchain = nil
@@ -1179,7 +1217,7 @@ final class BrowserTab {
             // A gate raised by a history re-verification sits over the
             // restored page, which is already showing: reloading it would
             // push a duplicate history entry. Only load what isn't there.
-            if webView.url != url { loadInWebView(url) }
+            if webView.url != url { loadInWebView(url) } else { reloadIfAnother() }
         case .unverifiedOnchain(let document, let url):
             // Remembered for this chain + contract + exact hash for the
             // rest of the process; different bytes warn again.
@@ -1212,6 +1250,7 @@ final class BrowserTab {
         pendingGate = nil
         ensStatus = .idle
         currentTrust = nil
+        pageName.leave()
         if webView.canGoBack {
             webView.goBack()
         } else {
@@ -1367,7 +1406,7 @@ final class BrowserTab {
 
         let result: ENSResolvedContent
         do {
-            switch try await ensResolver.resolveName(name) {
+            switch try await pageName.open(name) {
             case .content(let content):
                 result = content
             case .web(let target, _):
@@ -1480,6 +1519,7 @@ final class BrowserTab {
             MainActor.assumeIsolated {
                 guard let self, self.url != wv.url else { return }
                 self.url = wv.url
+                self.pageName.note(wv, isNewPage: false)
                 // Redundant for `loadInWebView`-initiated loads (host already
                 // matches and updateURL early-returns); required for
                 // redirects, anchor clicks, and pushState.
@@ -1491,6 +1531,10 @@ final class BrowserTab {
                     self.currentOnchain = nil
                     self.currentTrust = nil
                     self.chainPin.chainID = nil
+                }
+                // Likewise for a page opened by its name.
+                if self.currentOnchain == nil, self.currentTrust != nil, !self.pageName.contains(wv.url) {
+                    self.currentTrust = nil
                 }
             }
         })
@@ -1977,10 +2021,11 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
         }
         if let url = navigationAction.request.url,
            navigationAction.targetFrame?.isMainFrame == true,
-           Self.shouldInterceptForENS(navigationAction.navigationType),
            !Self.isSameDocumentFragmentNav(target: url, current: webView.url),
            let browserURL = BrowserURL.classify(url),
-           browserURL.isName
+           browserURL.isName,
+           Self.shouldInterceptForENS(navigationAction.navigationType)
+           || navigationAction.navigationType == .other && MainActor.assumeIsolated({ owner?.isSent(to: url) == true })
         {
             decisionHandler(.cancel)
             MainActor.assumeIsolated { owner?.navigate(to: browserURL) }
@@ -2035,7 +2080,8 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
     /// True for navigations that originated outside `BrowserTab` and
     /// should be re-routed through the ENS pipeline. `.other` covers
     /// our own `loadInWebView` (the resolved URL coming back through
-    /// the policy hook) — re-intercepting it would loop. `.reload`
+    /// the policy hook) — re-intercepting it would loop, so
+    /// `BrowserTab.isSent(to:)` tells those from a script's. `.reload`
     /// has its own ENS-aware path in `BrowserTab.reload()`; `.backForward`
     /// restores an already-loaded entry and must not be re-navigated (that
     /// would grow the history stack) — its verdict is refreshed in place
@@ -2107,6 +2153,7 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
         // The page's look (theme color, bottom chrome mode) changes at
         // commit, when the next page replaces this one (`didCommit`).
         MainActor.assumeIsolated {
+            owner?.pageName.expectPage()
             owner?.noteNavigationStarted()
             // A page that navigates (or is navigated away) no longer waits for its dialog.
             owner?.cancelDialog()
@@ -2134,6 +2181,7 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
             // that never commits (a download, a cancel) leaves the page.
             owner?.swarmBridge?.documentDidCommit()
             owner?.applySurfaceForCommittedPage()
+            owner?.namedPageDidCommit()
         }
     }
 

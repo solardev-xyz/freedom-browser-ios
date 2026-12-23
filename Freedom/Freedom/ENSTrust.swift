@@ -66,16 +66,23 @@ struct ENSTrust: Equatable {
     let block: ENSBlock?
     let agreed: [String]
     let dissented: [String]
+    /// Every server asked, where the answer says.
     let queried: [String]
+    /// How many servers were to be asked, and how many had to agree. For a
+    /// Tezos name, how many answered and how many of those agree.
     let k: Int
     let m: Int
 }
 
-/// Outcome of an address → primary-name reverse lookup.
-enum ENSReverseResolution: Equatable, Sendable {
+/// A name shown with an address, and what connects the two.
+enum AddressName: Equatable, Sendable {
     case none
-    case verified(name: String)
-    /// The address claims this name, but the name doesn't lead back to it,
-    /// or only one server says so. Nil when the name itself could mislead.
-    case unverified(claimedName: String?)
+    /// The address goes by this name, and the name leads back to it.
+    case primary(String, ENSTrustLevel)
+    /// The user entered this name, and it leads to the address. The address
+    /// may go by another.
+    case entered(String, ENSTrustLevel)
+    /// The address claims a name that doesn't lead back to it. Nil when the
+    /// name itself could mislead.
+    case claimed(String?)
 }

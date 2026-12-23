@@ -146,6 +146,7 @@ final class SwarmBridgeTestFixture {
     let recorder: RecordingBridgeReplies
     let stubs: SwarmBridgeStubs
     let subscriptionRegistry: SwarmSubscriptionRegistry
+    let services: SwarmServices
     let bridge: SwarmBridge
 
     init() async throws {
@@ -339,6 +340,7 @@ final class SwarmBridgeTestFixture {
             ),
             storageClaims: storageClaims
         )
+        self.services = services
 
         let router = SwarmRouter(
             isConnected: { [permissionStore] in permissionStore.isConnected($0) },

@@ -111,7 +111,7 @@ nonisolated struct CoreHTTP: Sendable {
         task.delegate = exchange
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { answer in
-                exchange.answer = answer
+                exchange.wait(answer)
                 task.resume()
             }
         } onCancel: {
@@ -119,19 +119,43 @@ nonisolated struct CoreHTTP: Sendable {
         }
     }
 
-    /// Collects one answer. Its state changes in the session's calls only,
-    /// which come one after another, and before the first of them.
-    private final class Exchange: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    /// Collects one answer. A task that is cancelled early can be over
+    /// before anyone waits for it, so the end is kept until then.
+    private final class Exchange: NSObject, URLSessionDataDelegate, Sendable {
+        private struct State {
+            var answer: CheckedContinuation<Answer, Error>?
+            var end: Result<Answer, Error>?
+            var response: HTTPURLResponse?
+            var body = Data()
+            var held = Held()
+        }
+
         private let limit: Int
         private let wantsBody: @Sendable (Int) -> Bool
-        var answer: CheckedContinuation<Answer, Error>?
-        private var response: HTTPURLResponse?
-        private var body = Data()
-        private var held = Held()
+        private let state = Mutex(State())
 
         init(limit: Int, wantsBody: @escaping @Sendable (Int) -> Bool) {
             self.limit = limit
             self.wantsBody = wantsBody
+        }
+
+        func wait(_ answer: CheckedContinuation<Answer, Error>) {
+            let end = state.withLock { state in
+                if state.end == nil { state.answer = answer }
+                return state.end
+            }
+            if let end { answer.resume(with: end) }
+        }
+
+        /// The first end counts.
+        private func finish(_ end: Result<Answer, Error>) {
+            let answer = state.withLock { state -> CheckedContinuation<Answer, Error>? in
+                guard state.end == nil else { return nil }
+                let answer = state.answer
+                state = State(end: end)
+                return answer
+            }
+            answer?.resume(with: end)
         }
 
         func urlSession(
@@ -149,7 +173,7 @@ nonisolated struct CoreHTTP: Sendable {
                 finish(.failure(CoreRefusal.network))
                 return completionHandler(.cancel)
             }
-            self.response = response
+            state.withLock { $0.response = response }
             if !wantsBody(response.statusCode) {
                 finish(.success(Answer(status: response.statusCode, body: Data(), held: nil, response: response)))
                 completionHandler(.cancel)
@@ -162,16 +186,16 @@ nonisolated struct CoreHTTP: Sendable {
         }
 
         func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            guard answer != nil else { return }
-            guard body.count + data.count <= limit else {
-                finish(.failure(CoreRefusal.tooLarge))
-                return dataTask.cancel()
+            let refusal = state.withLock { state -> CoreRefusal? in
+                guard state.end == nil else { return nil }
+                guard state.body.count + data.count <= limit else { return .tooLarge }
+                guard state.held.take(data.count) else { return .busy }
+                state.body.append(data)
+                return nil
             }
-            guard held.take(data.count) else {
-                finish(.failure(CoreRefusal.busy))
-                return dataTask.cancel()
-            }
-            body.append(data)
+            guard let refusal else { return }
+            finish(.failure(refusal))
+            dataTask.cancel()
         }
 
         func urlSession(_: URLSession, task _: URLSessionTask, didCompleteWithError error: Error?) {
@@ -182,26 +206,23 @@ nonisolated struct CoreHTTP: Sendable {
                 default: CoreRefusal.network
                 }
                 finish(.failure(reason))
-            } else if let response {
-                finish(.success(Answer(status: response.statusCode, body: body, held: held, response: response)))
             } else {
-                finish(.failure(CoreRefusal.network))
+                let answer = state.withLock { state in
+                    state.response.map {
+                        Answer(status: $0.statusCode, body: state.body, held: state.held, response: $0)
+                    }
+                }
+                finish(answer.map(Result.success) ?? .failure(CoreRefusal.network))
             }
-        }
-
-        private func finish(_ result: Result<Answer, Error>) {
-            answer?.resume(with: result)
-            answer = nil
-            body = Data()
-            held = Held()
         }
     }
 
     // MARK: - Memory
 
     /// Counts the bytes of answers in memory, from when they arrive until
-    /// the reply to the engine is written. A server may send as much as it
-    /// likes, and many are asked at once.
+    /// they are part of a reply to the engine. From then on the session
+    /// counts them. A server may send as much as it likes, and many are
+    /// asked at once.
     final class Held: Sendable {
         static let limit = 64 << 20
         private static let all = Mutex(0)

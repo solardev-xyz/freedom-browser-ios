@@ -90,10 +90,12 @@ struct FreedomApp: App {
             // freedom-core's engine, opened by the first name.
             let coreShell = CoreShell(settings: settings, myotis: myotisInstance)
             let nameResolver = NameResolver(
-                runtime: CoreRuntime(shell: coreShell), shell: coreShell,
+                runtime: CoreRuntime(shell: coreShell),
                 settings: settings, chains: chainStore, myotis: myotisInstance
             )
-            myotisInstance.onAvailabilityChange = { [weak nameResolver] _, _ in nameResolver?.lightClientChanged() }
+            myotisInstance.onAvailabilityChange = { [weak nameResolver] chain, _ in
+                nameResolver?.lightClientChanged(chainId: chain)
+            }
             let favicons = FaviconStore(context: container.mainContext, ensResolver: nameResolver)
             self._historyStore = State(wrappedValue: history)
             self._bookmarkStore = State(wrappedValue: bookmarks)

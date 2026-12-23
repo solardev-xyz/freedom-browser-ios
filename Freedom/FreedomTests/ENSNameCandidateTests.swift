@@ -89,6 +89,16 @@ final class ENSNameCandidateTests: XCTestCase {
         XCTAssertNil(BrowserURL.parse("ens://"))
     }
 
+    /// What WebKit asks a scheme handler for, and Back and Forward go to.
+    func testAnEmojiNameSurvivesItsURL() {
+        var page = URLComponents()
+        (page.scheme, page.host) = ("bzz", "🦇.eth")
+        XCTAssertEqual(page.url?.ensName, "🦇.eth")
+        XCTAssertEqual(URL(string: "ipfs://xn--9s9h.eth/a")?.ensName, "🦊.eth")
+        XCTAssertEqual(URL(string: "bzz://xn--bcher-kva.example/")?.ensName, "bücher.example")
+        XCTAssertEqual(URL(string: "https://xn--bcher-kva.eth/")?.ensName, "bücher.eth")
+    }
+
     func testBareUnicodeEthNameWithPathRoutesToENS() {
         guard case .ens(let name, let path, _) = BrowserURL.parse("🦇.eth/blog") else {
             return XCTFail("expected .ens")

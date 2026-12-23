@@ -96,10 +96,26 @@ final class ENSResolutionOrderTests: XCTestCase {
         XCTAssertEqual(relaunch.ensEnabledResolutionMethods, [.quorum], "the old switch counts once")
     }
 
+    /// The quorum with its switch off was one server alone.
+    func testOneServerInsteadOfSeveralStaysOne() async {
+        defaults.set("quorum", forKey: "ensResolutionMethod")
+        defaults.set(true, forKey: "ensResolutionMethodMigrated")
+        defaults.set(false, forKey: "enableEnsQuorum")
+        for launch in 1...2 {
+            let store = SettingsStore(defaults: defaults)
+            XCTAssertEqual(store.ensResolutionOrder, [.myotis, .quorum, .direct], "launch \(launch)")
+            XCTAssertEqual(store.ensEnabledResolutionMethods, [.myotis, .direct], "launch \(launch)")
+        }
+    }
+
     func testAnyOtherOldChoiceBecomesTheDefault() async {
         defaults.set("colibri", forKey: "ensResolutionMethod")
         defaults.set(true, forKey: "ensResolutionMethodMigrated")
-        let store = SettingsStore(defaults: defaults)
-        XCTAssertEqual(store.ensEnabledResolutionMethods, [.myotis, .quorum])
+        XCTAssertEqual(SettingsStore(defaults: defaults).ensEnabledResolutionMethods, [.myotis, .quorum])
+
+        defaults = UserDefaults(suiteName: "ENSOrder-\(UUID().uuidString)")!
+        defaults.set("quorum", forKey: "ensResolutionMethod")
+        defaults.set(true, forKey: "ensResolutionMethodMigrated")
+        XCTAssertEqual(SettingsStore(defaults: defaults).ensEnabledResolutionMethods, [.myotis, .quorum])
     }
 }

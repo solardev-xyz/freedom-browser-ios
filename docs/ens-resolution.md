@@ -19,22 +19,23 @@ NameResolver.resolveName / resolveAddress / reverseResolve      ENSResolving, fo
           ← shell.rpc, shell.tezos     CoreHTTP                 one exchange with a configured server
           ← shell.gateway              CoreGateway              one exchange with a CCIP-Read gateway
           ← shell.verified             MyotisNode               one proven eth_call
- → ENSResolvedContent / ResolvedAddress / ENSReverseResolution  or an ENSResolutionError
+ → ENSResolvedContent / ResolvedAddress / AddressName          or an ENSResolutionError
 ```
 
 - **Order.** The core walks the user's methods: Myotis (when it can serve), RPC quorum, Direct RPC. A method's own failure falls through to the next; a definite answer (data, a proven "nothing there", a conflict) ends the walk. Colibri answers no names. It stays a source for chain data (`docs/chain-data-router.md`).
 - **Quorum.** At least three *providers* are needed, not three addresses: two endpoints of one provider count once (`CoreEndpoints.providers`). With fewer, one server answers and the result is unverified.
 - **Myotis** has 5 s in a lookup, then the next method is asked. Its call can't be cancelled, so at most eight run at once.
-- **A change overtakes an answer.** Each configuration, and each time the light client comes or goes, raises a counter in the core. An answer from before the last change is asked for again, three times at most.
+- **A change overtakes an answer.** Each configuration, and each time the light client comes or goes, raises a counter in the core. An answer from before the last change is asked for again, three times at most. Work the core asked for before the change isn't started any more (`CoreEndpoints.isCurrent`).
 - **Caches** are the core's. `NameResolver.invalidate()` (Done in Settings) has it forget names and quarantined servers.
-- A lookup ends after 120 s whatever happens.
+- A lookup ends after 120 s whatever happens, with starting the engine and telling it of changes included.
 
 ## What the app must do right
 
 - **Servers are named by references.** The core gets `CoreEndpoints.reference(to:)`, a keyed hash that changes with every run of the engine, not the URL, which may hold an API key. A reference is only turned back into a URL while the current settings contain that server for that purpose.
 - **`CoreHTTP`** sends no cookies or credentials and keeps no cache. A redirect is followed on the same host only, never from https to http; for Tezos, none is. An answer is at most 720 KiB, and all answers in memory together at most 64 MiB. Cancelling closes the connection.
-- **`CoreGateway`** (in `CoreKit`) asks the URLs a *contract* names, so it goes through the Rust gateway client: https only, no redirects, and no address in the local network, even if DNS leads there. With CCIP-Read switched off none is asked, and the lookup fails with `.ccipDisabled`.
-- **`Proven`** passes on a result with the head's block number, or a revert's bytes. A malformed revert is a failure of the light client, not a name without a record.
+- **`CoreGateway`** (in `CoreKit`) asks the URLs a *contract* names, so it goes through the Rust gateway client: https only, no redirects, and no address in the local network, even if DNS leads there. With CCIP-Read switched off none is asked, and a lookup that needs one fails with `.ccipDisabled`. Turning the switch has the core forget what it knew.
+- **`Proven`** passes on a result with the number of the block it was read at, or a revert's bytes. A malformed revert is a failure of the light client, not a name without a record.
+- **A page and its shield rest on one answer** (`PageName`). The tab looks the name up, and the scheme handlers take the answer from the tab for the page and all it loads under its own name. A script that sends the tab to another name goes through the tab as well, and the shield goes when the page does. Back and Forward look the name up again. WebKit may bring the page back as it was left, so if the name leads elsewhere now, the tab loads it again.
 - **Pages load at their name** (`ipfs://vitalik.eth`, `bzz://foo.eth`), not at the hash, so their storage and permissions outlast a new version of the site. The exception is an IPNS record on a DNS name, which loads by its key, as `ipns://example.com` already means DNSLink.
 
 ## Trust
@@ -49,6 +50,8 @@ NameResolver.resolveName / resolveAddress / reverseResolve      ENSResolving, fo
 | `conflict` | providers that disagree |
 
 A Myotis answer is at the *optimistic* head: attested by the sync committee, not final yet. The trust sheet says so.
+
+In the wallet (`AddressName`, `AddressNameLabel`) the green seal is for a verified answer only. A name from the user's own server has a blue shield, one from a single public server an orange mark, and a name an address merely claims an orange warning.
 
 ## Settings
 
@@ -97,12 +100,14 @@ Freedom/Freedom/Core/
 ├── NameResolver.swift    the app's settings in, the app's types out
 ├── NamingAnswers.swift   the core's answers, and ENSTrust from them
 ├── CoreNaming.swift      configuration, availability, asking again
+├── CoreTelling.swift     telling the core of changes, one at a time
 ├── CoreRuntime.swift     one engine; three starts a minute at most
 ├── CoreShell.swift       what the core asks for
 ├── CoreHTTP.swift        exchanges with configured servers
 └── CoreEndpoints.swift   references, and which servers are one provider
 Freedom/Freedom/
 ├── NameSystem.swift      which strings are names
+├── PageName.swift        one answer for a page, what it loads and its shield
 ├── ENSResolving.swift    the protocol, and what consumers get
 ├── ENSResult.swift       content, errors, conflict groups
 ├── ENSTrust.swift        levels, methods, block
@@ -116,5 +121,6 @@ Packages/SwarmKit/Sources/CoreKit/   the engine's Swift client, and CoreGateway
 - `NamingReplayTests` plays the lookups recorded for freedom-core (`Vectors/naming-replay.json`, an exact copy of `vectors/naming-replay.json` there) through the app and the real engine: the settings go in, the recorded servers, gateways and light client answer, and what the app shows is compared. Longer scenarios and those with special limits are the core's own. The few whose outcome differs on purpose are listed in the test.
 - `NameResolverTests`: settings no recording has, such as only an own server, one provider, or none.
 - `CoreAdaptersTests`: servers, HTTP rules, gateways, proofs, restarts.
+- `PageNameTests`, `NamedPageTabTests`: one answer per page, in a real tab, with names that lead elsewhere each time.
 - `ENSResolutionOrderTests`, `ENSNameCandidateTests`, `TezosDomainsTests`, `NameSystemTests`: settings and names.
 - `ENSv2ReadinessLiveTests`: the [ENSv2 readiness guide](https://docs.ens.domains/web/ensv2-readiness/)'s names on the real network, opt-in (`docs/audits/ensv2-readiness.md`).

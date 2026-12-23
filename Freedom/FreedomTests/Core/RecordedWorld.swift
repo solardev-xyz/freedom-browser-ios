@@ -41,9 +41,14 @@ nonisolated final class RecordedWorld: Sendable {
         var step = 0
         /// How much slower than recorded everything goes.
         var pace = 1.0
-        /// Who plays whom.
+        /// Who plays whom, and who has been cast in this step. The engine
+        /// picks its servers at random, so each step has its own cast. A
+        /// server keeps its part if the step still has it: it may be known
+        /// for having failed.
         var roles: [String: String] = [:]
         var parts: [String] = []
+        var cast: Set<String> = []
+        var configured: Set<String> = []
         var asks: [Ask] = []
         var misses: [String] = []
     }
@@ -54,18 +59,27 @@ nonisolated final class RecordedWorld: Sendable {
 
     func begin(_ scenario: Recording.Scenario, pace: Double) {
         let exchanges = Self.seen(scenario.io)
-        var parts: [String] = []
-        for exchange in exchanges where exchange.kind == "tezos" || exchange.method == "eth_call" {
-            if let host = exchange.host, !parts.contains(host), scenario.isConfigured(host) { parts.append(host) }
-        }
         state.withLock {
             // One it isn't done with would never end.
             for ask in $0.asks { ask.waiting?.resume(returning: nil) }
-            $0 = State(exchanges: exchanges, pace: pace, parts: parts)
+            $0 = State(
+                exchanges: exchanges, pace: pace,
+                configured: Set(exchanges.compactMap(\.host).filter(scenario.isConfigured))
+            )
         }
     }
 
-    func begin(step: Int) { state.withLock { $0.step = step } }
+    func begin(step: Int) {
+        state.withLock { state in
+            state.step = step
+            (state.cast, state.parts) = ([], [])
+            for exchange in state.exchanges where exchange.step == step {
+                guard exchange.kind == "tezos" || exchange.method == "eth_call", let host = exchange.host,
+                      state.configured.contains(host), !state.parts.contains(host) else { continue }
+                state.parts.append(host)
+            }
+        }
+    }
 
     /// What was asked for that nobody had recorded.
     var misses: [String] { state.withLock(\.misses) }
@@ -236,13 +250,13 @@ nonisolated final class RecordedWorld: Sendable {
         return (Int(answer["status"]?.number ?? 0), Data((answer["body"]?.string ?? "").utf8))
     }
 
-    func prove(_ to: String, _ data: String) async -> (MyotisCallOutcome, head: UInt64?) {
-        guard let answer = await exchange(.call(to: to, data: data))?.answer else { return (.error("?"), nil) }
+    func prove(_ to: String, _ data: String) async -> MyotisCallOutcome {
+        guard let answer = await exchange(.call(to: to, data: data))?.answer else { return .error("?") }
         let result = answer["data"]?.string ?? answer["result"]?["resultHex"]?.string
-        let head = answer["result"]?["optimisticBlockNumber"]?.number.map(UInt64.init)
-        if let result { return (.ok(resultHex: result), head) }
-        if let revert = answer["revert"]?.string { return (.revert(dataHex: revert), nil) }
-        return (answer["failure"] == .string("unavailable") ? .unavailable(reason: "") : .error(""), nil)
+        let block = answer["result"]?["optimisticBlockNumber"]?.number.map(UInt64.init)
+        if let result { return .ok(resultHex: result, block: block) }
+        if let revert = answer["revert"]?.string { return .revert(dataHex: revert) }
+        return answer["failure"] == .string("unavailable") ? .unavailable(reason: "") : .error("")
     }
 
     // MARK: - Reading a recording
@@ -274,14 +288,17 @@ nonisolated private extension RecordedWorld.State {
     ) -> Int? {
         let all = exchanges.indices.filter { exchanges[$0].step == step && fits(exchanges[$0]) }
         let unused = all.filter { !used.contains($0) }
-        let found = unused.first { preferred(exchanges[$0]) } ?? unused.first ?? all.first { preferred(exchanges[$0]) } ?? all.first
+        let found = unused.first { preferred(exchanges[$0]) } ?? unused.first
         if let found { used.insert(found) }
         return found
     }
 
     mutating func role(for host: String) -> String {
-        if let role = roles[host] { return role }
-        let role = parts.isEmpty ? host : parts.removeFirst()
+        if cast.contains(host), let role = roles[host] { return role }
+        let spoken = Set(roles.filter { $0.key != host && !cast.contains($0.key) }.values)
+        let role = parts.first { $0 == roles[host] } ?? parts.first { !spoken.contains($0) } ?? parts.first ?? roles[host] ?? host
+        parts.removeAll { $0 == role }
+        cast.insert(host)
         roles[host] = role
         return role
     }
@@ -329,19 +346,12 @@ nonisolated private extension Recording.Scenario {
 @MainActor
 final class RecordedLightClient: LightClient {
     var isReady = false
-    private var head: UInt64?
     private let world: RecordedWorld
 
     init(_ world: RecordedWorld) { self.world = world }
 
     func isReady(chainId _: UInt64) -> Bool { isReady }
-    func head(chainId _: UInt64) -> UInt64? { head }
-
-    func prove(chainId _: UInt64, to: String, data: String) async -> MyotisCallOutcome {
-        let (outcome, head) = await world.prove(to, data)
-        self.head = head
-        return outcome
-    }
+    func prove(chainId _: UInt64, to: String, data: String) async -> MyotisCallOutcome { await world.prove(to, data) }
 }
 
 /// The real engine's link, with the world listening.

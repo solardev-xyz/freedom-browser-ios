@@ -29,9 +29,7 @@ final class NameResolverTests: XCTestCase {
             }
         )
         runtime = CoreRuntime(shell: shell, root: profile)
-        resolver = NameResolver(
-            runtime: runtime, shell: shell, settings: stack.settings, chains: stack.chainStore, myotis: light
-        )
+        resolver = NameResolver(runtime: runtime, settings: stack.settings, chains: stack.chainStore, myotis: light)
     }
 
     override func tearDown() async throws {
@@ -102,9 +100,84 @@ final class NameResolverTests: XCTestCase {
     func testServersTakenOutAreNotAskedAgain() async throws {
         use(["https://a.example"])
         _ = try await trust()
+        network.asked.withLock { $0 = [] }
         use(["https://b.example"])
         let trust = try await trust()
         XCTAssertEqual(trust.queried, ["b.example"])
+        XCTAssertEqual(network.asked.withLock(\.self), ["b.example"])
+    }
+
+    /// The engine can't be told now, so nobody knows what it knows. Told of
+    /// the old servers again, it must ask them.
+    func testAChangeThatDidNotArrive() async throws {
+        use(["https://a.example"])
+        let run = try await runtime.run()
+        let naming = naming { [stack] in
+            let configured = NameResolver.configuration(settings: stack!.settings, chains: stack!.chainStore, endpoints: $0)
+            // More of them than the engine takes.
+            return stack!.settings.ensQuorumK == 65 ? (configured.0.with(count: 65), [:]) : configured
+        }
+        _ = try await lookup("one.eth", naming)
+        let before = stack.settings.ensQuorumK
+        stack.settings.ensQuorumK = 65
+        do {
+            _ = try await lookup("two.eth", naming)
+            XCTFail("found")
+        } catch let failure as CoreNaming.Failure { XCTAssertFalse(failure.message.isEmpty) }
+        stack.settings.ensQuorumK = before
+        let after = try await lookup("three.eth", naming)
+        XCTAssertEqual(after.type, "ok")
+        let same = try await runtime.run()
+        XCTAssertTrue(same === run)
+    }
+
+    // MARK: - Where a page is
+
+    /// `ipns://example.com` already means what DNS says about it.
+    func testANameFromDNSWithAChangingSiteLoadsByItsKey() async throws {
+        use(["https://a.example"])
+        // The recorded content hash, as an IPNS key.
+        network.edit = { $0.replacing("e30101701220", with: "e50101721220") }
+        let key = try await resolver.resolveContent("example.com")
+        XCTAssertEqual(key.codec, .ipns)
+        XCTAssertEqual(key.uri.absoluteString, "ipns://\(key.contentRef)")
+        XCTAssertEqual(key.name, "example.com")
+        XCTAssertEqual(IpfsSchemeHandler.gatewayStylePath(for: key.uri), "/ipns/\(key.contentRef)/")
+        let name = try await resolver.resolveContent("vitalik.eth")
+        XCTAssertEqual(name.uri.absoluteString, "ipns://vitalik.eth")
+        XCTAssertEqual(name.contentRef, key.contentRef)
+    }
+
+    func testATezosNameKeepsItsPath() async throws {
+        network.scenario = "tezos-agree"
+        network.edit = { $0.replacing(/"bytes":"2269706673[0-9a-f]*"/, with: "\"bytes\":\"\(Data(#""ipns://docs.example/site""#.utf8).hexString)\"") }
+        let site = try await resolver.resolveContent("Alice.tez")
+        XCTAssertEqual(site.codec, .ipns)
+        XCTAssertEqual(site.uri.absoluteString, "ipns://alice.tez/")
+        XCTAssertEqual(site.contentRef, "docs.example")
+        XCTAssertEqual(site.basePath, "/site")
+        XCTAssertEqual(site.trust.system, .tezos)
+        XCTAssertEqual(site.trust.level, .verified)
+        XCTAssertEqual([site.trust.k, site.trust.m, site.trust.agreed.count], [3, 3, 3])
+        XCTAssertEqual(
+            IpfsSchemeHandler.gatewayStylePath(for: site.uri, resolvedTo: site.contentRef, basePath: site.basePath),
+            "/ipns/docs.example/site/"
+        )
+    }
+
+    /// ENS has records for as many networks as 31 bits count.
+    func testTheLastNetwork() async throws {
+        use(["https://a.example"])
+        for (chain, isKnown) in [(0, false), (Int(Int32.max), true), (Int(Int32.max) + 1, false)] {
+            for lookup in [
+                { _ = try await self.resolver.resolveAddress("vitalik.eth", chainID: chain) },
+                { _ = try await self.resolver.reverseResolve(address: .init("0x" + String(repeating: "11", count: 20)), chainID: chain) },
+            ] {
+                network.asked.withLock { $0 = [] }
+                do { try await lookup() } catch ENSResolutionError.unsupportedChain { XCTAssertFalse(isKnown) } catch {}
+                XCTAssertEqual(!network.asked.withLock(\.isEmpty), isKnown, "\(chain)")
+            }
+        }
     }
 
     // MARK: - Gateways
@@ -115,13 +188,26 @@ final class NameResolverTests: XCTestCase {
         _ = try await trust()
         XCTAssertEqual(network.gateways.withLock(\.count), 1)
 
+        // An answer that came through one isn't used any more either.
         stack.settings.enableCcipRead = false
-        resolver.invalidate()
         do {
             _ = try await resolver.resolveContent("vitalik.eth")
             XCTFail("found")
         } catch ENSResolutionError.notFound(.ccipDisabled) {}
         XCTAssertEqual(network.gateways.withLock(\.count), 1)
+
+        // Another failure keeps its own reason.
+        network.scenario = "none"
+        resolver.invalidate()
+        do {
+            _ = try await resolver.resolveContent("vitalik.eth")
+            XCTFail("found")
+        } catch ENSResolutionError.failed {}
+
+        stack.settings.enableCcipRead = true
+        network.scenario = "ccip-fast-gateway"
+        _ = try await trust()
+        XCTAssertEqual(network.gateways.withLock(\.count), 2)
     }
 
     // MARK: - Time
@@ -130,32 +216,65 @@ final class NameResolverTests: XCTestCase {
         network.isSilent = true
         stack.settings.ensQuorumTimeoutMs = 1000
         use(["https://a.example"])
-        let naming = CoreNaming(
-            runtime: runtime,
-            configure: { [stack] in
-                NameResolver.configuration(settings: stack!.settings, chains: stack!.chainStore, endpoints: $0)
-            },
-            availability: { .init(ready: false, enabled: false) }, deadline: .milliseconds(300)
-        )
-        nonisolated struct Name: Encodable { let name: String }
+        let naming = naming(deadline: .milliseconds(300)) { [stack] in
+            NameResolver.configuration(settings: stack!.settings, chains: stack!.chainStore, endpoints: $0)
+        }
         let start = ContinuousClock.now
         do {
-            let _: CoreNaming.Answer<Wire.Content> = try await naming.lookup(
-                "naming.resolve_content", Name(name: "vitalik.eth"), in: .ens
-            )
+            _ = try await lookup("vitalik.eth", naming)
             XCTFail("found")
-        } catch let failure as CoreNaming.Failure {
-            XCTAssertFalse(failure.message.isEmpty)
-        }
+        } catch let failure as CoreNaming.Failure { XCTAssertFalse(failure.message.isEmpty) }
         XCTAssertLessThan(ContinuousClock.now - start, .seconds(3))
         await fulfillment(of: [network.ended], timeout: 5)
     }
 
+    /// Settings that never come to rest would have it telling the engine
+    /// for ever.
+    func testItEndsWhileTheSettingsKeepChanging() async throws {
+        use(["https://a.example"])
+        var changes = 0
+        let naming = naming(deadline: .milliseconds(500)) { [stack] in
+            changes += 1
+            stack!.settings.ensQuorumTimeoutMs = 1000 + changes
+            return NameResolver.configuration(settings: stack!.settings, chains: stack!.chainStore, endpoints: $0)
+        }
+        let start = ContinuousClock.now
+        do {
+            _ = try await lookup("vitalik.eth", naming)
+            XCTFail("found")
+        } catch let failure as CoreNaming.Failure { XCTAssertEqual(failure.message, CoreNaming.Failure.tookTooLong.message) }
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(3))
+        XCTAssertGreaterThan(changes, 1)
+
+        let given = Task { try await self.lookup("vitalik.eth", self.naming(configure: naming.configure)) }
+        try await Task.sleep(for: .milliseconds(50))
+        given.cancel()
+        do {
+            _ = try await given.value
+            XCTFail("found")
+        } catch is CancellationError {}
+    }
+
+    private func naming(
+        deadline: Duration = .seconds(20), configure: @escaping CoreNaming.Configure
+    ) -> CoreNaming {
+        CoreNaming(
+            runtime: runtime, configure: configure, availability: { .init(ready: false, enabled: false) }, deadline: deadline
+        )
+    }
+
+    private func lookup(_ name: String, _ naming: CoreNaming) async throws -> Wire.Content {
+        nonisolated struct Name: Encodable { let name: String }
+        let answer: CoreNaming.Answer<Wire.Content> = try await naming.lookup(
+            "naming.resolve_content", Name(name: name), in: .ens
+        )
+        return answer.result
+    }
+
     func testAnEngineThatCannotStart() async throws {
         let runtime = CoreRuntime { _ in throw CoreEnd.storage }
-        let shell = CoreShell(settings: stack.settings, myotis: light)
         let resolver = NameResolver(
-            runtime: runtime, shell: shell, settings: stack.settings, chains: stack.chainStore, myotis: light
+            runtime: runtime, settings: stack.settings, chains: stack.chainStore, myotis: light
         )
         do {
             _ = try await resolver.resolveContent("vitalik.eth")
@@ -166,11 +285,22 @@ final class NameResolverTests: XCTestCase {
     }
 }
 
+private extension NamingConfiguration {
+    func with(count: Int) -> Self {
+        Self(
+            rpc: (0..<count).map { .init(endpoint: "e\($0)", provider: $0) }, direct: direct, policy: policy, quorum: quorum,
+            myotis_enabled: myotis_enabled, tezos: tezos, asksGateways: asksGateways
+        )
+    }
+}
+
 /// Servers that all say what one did in a recorded lookup.
 nonisolated private final class Network: @unchecked Sendable {
     private static let recording = try! Recording.named("naming-replay")
     var scenario = "quorum-agree"
     var isSilent = false
+    /// What is different in the answers.
+    var edit: (String) -> String = { $0 }
     let asked = Mutex<Set<String>>([])
     let gateways = Mutex<[String]>([])
     let ended = {
@@ -186,16 +316,19 @@ nonisolated private final class Network: @unchecked Sendable {
             if Task.isCancelled { ended.fulfill() }
             return nil
         }
-        guard let ask = JSONValue(text: String(decoding: body, as: UTF8.self)),
-              let scenario = Self.recording.scenarios.first(where: { $0.id == scenario })
-        else { return nil }
-        let call = ask["params"]?.array?.first?["data"]
-        let first = scenario.io.first { exchange in
-            exchange.method == ask["method"]?.string
-                && (exchange.method != "eth_call" || exchange.params?.array?.first?["data"] == call)
+        guard let scenario = Self.recording.scenarios.first(where: { $0.id == scenario }) else { return nil }
+        if scenario.system == "tezos" {
+            let path = request.url!.path()
+            let first = scenario.io.first { exchange in exchange.path.map(path.hasSuffix) == true }
+            return first?.answer?["body"]?.string.map { .init(200, edit($0)) }
         }
+        guard let ask = JSONValue(text: String(decoding: body, as: UTF8.self)) else { return nil }
+        let call = ask["params"]?.array?.first?["data"]
+        let alike = scenario.io.filter { $0.method == ask["method"]?.string }
+        // Another name than was recorded gets the same answer.
+        let first = alike.first { $0.method != "eth_call" || $0.params?.array?.first?["data"] == call } ?? alike.first
         return first?.answer?["body"]?.string.map { body in
-            .init(200, body.replacing(/"id":\d+/, with: "\"id\":\(Int(ask["id"]?.number ?? 0))"))
+            .init(200, edit(body.replacing(/"id":\d+/, with: "\"id\":\(Int(ask["id"]?.number ?? 0))")))
         }
     }
 }

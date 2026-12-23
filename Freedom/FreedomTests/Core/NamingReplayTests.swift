@@ -46,7 +46,7 @@ final class NamingReplayTests: XCTestCase {
             }
         }
         resolver = NameResolver(
-            runtime: runtime, shell: shell, settings: stack.settings, chains: stack.chainStore, myotis: light
+            runtime: runtime, settings: stack.settings, chains: stack.chainStore, myotis: light
         )
     }
 
@@ -75,6 +75,7 @@ final class NamingReplayTests: XCTestCase {
         }
         XCTAssertGreaterThan(scenarios.count, 150)
         let only = ProcessInfo.processInfo.environment["NAMING_REPLAY"]
+        XCTAssertTrue(only == nil || scenarios.contains { $0.id == only }, "no such lookup")
         let answers = Task.detached { [world] in await world!.answer() }
         defer { answers.cancel() }
         for scenario in scenarios where only == nil || scenario.id == only {
@@ -106,7 +107,7 @@ final class NamingReplayTests: XCTestCase {
                 Task { [light, resolver] in
                     try? await Task.sleep(for: .milliseconds((event["at"]?.number ?? 0) * pace))
                     light!.isReady = event["myotis"]?["ready"]?.isTrue == true
-                    resolver!.lightClientChanged()
+                    resolver!.lightClientChanged(chainId: MyotisNetwork.mainnet.chainId)
                 }
             }
             let calls = step.calls ?? step.call.map { [$0] } ?? []
@@ -116,6 +117,7 @@ final class NamingReplayTests: XCTestCase {
                     return await self.outcome(of: call)
                 }
             }
+            XCTAssertEqual(calls.count, step.results.count, scenario.id)
             for (call, (lookup, result)) in zip(calls, zip(lookups, step.results)) {
                 let seen = await lookup.value
                 if let expected = Outcome(recorded: result, of: call) {
@@ -177,8 +179,9 @@ final class NamingReplayTests: XCTestCase {
             case "resolveEnsReverse":
                 switch try await resolver.reverseResolve(address: .init(subject), chainID: chain) {
                 case .none: return Outcome("no name")
-                case .verified(let name): return Outcome("name \(name)")
-                case .unverified(let name): return Outcome("unverified name \(name ?? "?")")
+                case .primary(let name, let level): return Outcome("name \(name), \(level)")
+                case .claimed(let name): return Outcome("claims \(name ?? "?")")
+                case .entered: return Outcome("?")
                 }
             default:
                 resolver.invalidate()
@@ -277,7 +280,8 @@ private struct Outcome: Equatable, CustomStringConvertible {
         case ("not_found", _): self.init("nothing: \(Self.reasons[reason] ?? reason)")
         case ("unsupported", _):
             if let bytes = value["contentHash"]?.string { self.init("unsupported \(bytes)", trust) } else { self.init("unsupported: \(reason)") }
-        case ("conflict", _), (nil, false) where reason == "CONFLICT" && value["name"] != nil:
+        case ("conflict", _),
+             (nil, false) where reason == "CONFLICT" && value["name"] != nil:
             self.init("conflict", trust, groups: groups)
         case ("error", _): self.init("failed: \(error)")
         case (nil, true):
@@ -285,8 +289,7 @@ private struct Outcome: Equatable, CustomStringConvertible {
                 let isFallback = value["record"]?.string == "ethereum"
                 self.init("address \(address.lowercased())\(isFallback ? ", its Ethereum one" : "")", trust)
             } else {
-                let isSure = value["trust"]?["level"]?.string != "unverified"
-                self.init("\(isSure ? "" : "unverified ")name \(value["name"]?.string ?? "")")
+                self.init("name \(value["name"]?.string ?? ""), \(trust?.level ?? "unverified")")
             }
         default:
             switch reason {
@@ -295,7 +298,7 @@ private struct Outcome: Equatable, CustomStringConvertible {
             case "NO_REVERSE", "CONFLICT": self.init("no name")
             case "UNVERIFIED":
                 let isMisleading = value["unverifiedCause"]?.string == "unnormalized"
-                self.init("unverified name \(isMisleading ? "?" : value["claimedName"]?.string ?? "?")")
+                self.init("claims \(isMisleading ? "?" : value["claimedName"]?.string ?? "?")")
             default:
                 if error.contains("version=6.") { return nil }
                 self.init("failed: \(error)")
@@ -308,24 +311,25 @@ private struct Outcome: Equatable, CustomStringConvertible {
     ]
 }
 
-private struct TrustOutcome: Equatable, CustomStringConvertible {
-    let level, method, block: String
+nonisolated private struct TrustOutcome: Equatable, CustomStringConvertible {
+    let level, method, system, block: String
     let agreed, dissented, queried: [String]
     let quorum: String
 
-    var description: String { "\(level) by \(method) at \(block), \(agreed) not \(dissented) of \(queried), \(quorum)" }
+    var description: String { "\(level) by \(method) of \(system) at \(block), \(agreed) not \(dissented) of \(queried), \(quorum)" }
 
     /// Of servers with the same answer, those that were first agree. Which
     /// they are says nothing.
     static func == (a: Self, b: Self) -> Bool {
-        a.level == b.level && a.method == b.method && a.block == b.block && a.quorum == b.quorum
-            && a.queried.count == b.queried.count && a.dissented == b.dissented && a.agreed.count == b.agreed.count
-            && Set(a.agreed).isSubset(of: a.queried)
+        a.level == b.level && a.method == b.method && a.system == b.system && a.block == b.block && a.quorum == b.quorum
+            && a.queried == b.queried && a.dissented == b.dissented && a.agreed.count == b.agreed.count
+            && (a.queried.isEmpty || Set(a.agreed).isSubset(of: a.queried))
     }
 
     init(_ trust: ENSTrust, _ host: (String) -> String) {
         level = "\(trust.level)"
         method = trust.method.rawValue
+        system = trust.system.rawValue
         block = trust.block.map { "\($0.number) \($0.hash)" } ?? "?"
         agreed = trust.agreed.map(host).sorted()
         dissented = trust.dissented.map(host).sorted()
@@ -337,6 +341,7 @@ private struct TrustOutcome: Equatable, CustomStringConvertible {
         let level = trust["level"]?.string ?? ""
         let (k, m) = (trust["quorum"]?["k"]?.number ?? trust["k"]?.number ?? 1, trust["quorum"]?["m"]?.number ?? trust["m"]?.number ?? 1)
         self.level = level == "user-configured" ? "userConfigured" : level
+        system = trust["system"]?.string ?? "?"
         method = trust["method"]?.string == "myotis" ? "myotis"
             : level == "user-configured" ? level : k > 1 ? "quorum" : "direct"
         block = switch trust["block"] {
@@ -349,7 +354,7 @@ private struct TrustOutcome: Equatable, CustomStringConvertible {
         }
         agreed = hosts("agreed") ?? []
         dissented = hosts("dissented") ?? []
-        queried = hosts("queried") ?? agreed
+        queried = hosts("queried") ?? []
         quorum = "\(Int(m)) of \(Int(k))"
     }
 }

@@ -117,11 +117,9 @@ func makeWalletServices(
 /// A resolver for tests that look up no name.
 @MainActor
 func nameResolver(_ bundle: ChainStackBundle) -> NameResolver {
-    let myotis = MyotisNode()
-    return NameResolver(
+    NameResolver(
         runtime: CoreRuntime { _ in throw CoreEnd.failed },
-        shell: CoreShell(settings: bundle.settings, myotis: myotis),
-        settings: bundle.settings, chains: bundle.chainStore, myotis: myotis
+        settings: bundle.settings, chains: bundle.chainStore, myotis: MyotisNode()
     )
 }
 

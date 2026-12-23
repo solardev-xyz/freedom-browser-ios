@@ -47,24 +47,28 @@ final class CoreRuntime {
 
     /// The engine that runs, or a new one.
     func run() async throws -> Run {
-        if let current { return try await current.value }
+        while let current {
+            let run = try await current.value
+            guard let end = await run.session.endIfOver() else { return run }
+            // One that hangs still runs, and there can't be two.
+            if end == .hung { throw end }
+            // Whoever else waited may have started the next one already.
+            if self.current == current { self.current = nil }
+        }
         let now = ContinuousClock.now
         starts.removeAll { now - $0 > Self.window }
         guard starts.count < Self.maxStarts else { throw CoreEnd.failed }
         starts.append(now)
         let task = Task {
             let endpoints = CoreEndpoints()
-            return Run(session: try await open(endpoints), endpoints: endpoints)
+            do {
+                return Run(session: try await open(endpoints), endpoints: endpoints)
+            } catch {
+                if error as? CoreEnd != .hung { current = nil }
+                throw error
+            }
         }
         current = task
-        Task { [weak self] in
-            let end: CoreEnd? = switch await task.result {
-            case .success(let run): await run.session.ended()
-            case .failure(let error): error as? CoreEnd
-            }
-            // One that hangs still runs, and there can't be two.
-            if end != .hung { self?.current = nil }
-        }
         return try await task.value
     }
 }

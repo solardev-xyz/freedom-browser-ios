@@ -90,7 +90,7 @@ struct SendTransactionDetails {
     let data: Data
     let quote: TransactionService.Quote
     let chain: Chain
-    var recipientName: ENSReverseResolution = .none
+    var recipientName: AddressName = .none
     var autoApproveOffer: AutoApproveOffer? = nil
 }
 

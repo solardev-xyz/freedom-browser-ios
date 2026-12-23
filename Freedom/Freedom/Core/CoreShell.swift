@@ -6,17 +6,11 @@ import MyotisKit
 @MainActor
 protocol LightClient: AnyObject {
     func isReady(chainId: UInt64) -> Bool
-    /// The newest block it has a head for.
-    func head(chainId: UInt64) -> UInt64?
     /// Runs a call on proven state. It can't be cancelled.
     func prove(chainId: UInt64, to: String, data: String) async -> MyotisCallOutcome
 }
 
 extension MyotisNode: LightClient {
-    func head(chainId: UInt64) -> UInt64? {
-        chainStatus[chainId].flatMap { $0.executionBlockNumber > 0 ? UInt64($0.executionBlockNumber) : nil }
-    }
-
     func prove(chainId: UInt64, to: String, data: String) async -> MyotisCallOutcome {
         await ethCall(chainId: chainId, to: to, data: data)
     }
@@ -37,9 +31,6 @@ final class CoreShell {
     private var provenCalls = 0
     private static let maxProvenCalls = 8
 
-    /// Gateways not asked because the user doesn't want any asked.
-    private(set) var refusedGateways = 0
-
     init(
         settings: SettingsStore, myotis: any LightClient, http: CoreHTTP = CoreHTTP(),
         gateway: @escaping Gateway = { try await CoreGateway.fetch($0, post: $1, upTo: $2) }
@@ -54,72 +45,93 @@ final class CoreShell {
         [
             "shell.rpc": { [http] request in
                 let ask: RPCAsk = try request.params()
-                guard let server = endpoints.url(ask.endpoint, for: .names) else { throw CoreRefusal.staleGeneration }
+                guard endpoints.isCurrent(ask.generations), let server = endpoints.url(ask.endpoint, for: .names) else {
+                    throw CoreRefusal.staleGeneration
+                }
                 return try await http.rpc(server, ask.body)
             },
             "shell.tezos": { [http] request in
                 let ask: TezosAsk = try request.params()
-                guard let server = endpoints.url(ask.endpoint, for: .tezos) else { throw CoreRefusal.staleGeneration }
+                guard endpoints.isCurrent(ask.generations), let server = endpoints.url(ask.endpoint, for: .tezos) else {
+                    throw CoreRefusal.staleGeneration
+                }
                 return try await http.tezos(server, path: ask.path, post: ask.method == "POST" ? ask.body ?? "" : nil)
             },
             "shell.gateway": { [weak self, gateway] request in
                 let ask: GatewayAsk = try request.params()
-                guard await self?.mayAskGateway() == true else { throw CoreRefusal.refused }
+                guard endpoints.isCurrent(ask.generations) else { throw CoreRefusal.staleGeneration }
+                guard await self?.settings.enableCcipRead == true else { throw CoreRefusal.refused }
                 let answer = try await gateway(
                     ask.url, ask.method == "POST" ? Data((ask.body ?? "").utf8) : nil, CoreHTTP.maxNameAnswer
                 )
-                return CoreHTTP.Reply(status: answer.status, body: answer.body)
+                let held = CoreHTTP.Held()
+                guard held.take(answer.body.count) else { throw CoreRefusal.busy }
+                return CoreHTTP.Reply(status: answer.status, body: answer.body, held: held)
             },
             "shell.verified": { [weak self] request in
                 let ask: ProvenAsk = try request.params()
                 guard ask.myotis == "call", let self else { return Proven.failure("invalid_argument") }
-                return await self.prove(ask)
+                return await self.prove(ask, for: endpoints)
             },
             // Only a head start for a page's content. The app has none.
             "shell.prefetch": { _ in CoreSession.Nothing() },
         ]
     }
 
-    private func mayAskGateway() -> Bool {
-        if !settings.enableCcipRead { refusedGateways += 1 }
-        return settings.enableCcipRead
-    }
-
-    private func prove(_ ask: ProvenAsk) async -> Proven {
+    private func prove(_ ask: ProvenAsk, for endpoints: CoreEndpoints) async -> Proven {
         let chain = MyotisNetwork.mainnet.chainId
+        guard endpoints.isCurrent(ask.generations) else { return .failure("lifecycle") }
         guard myotis.isReady(chainId: chain), provenCalls < Self.maxProvenCalls else { return .failure("unavailable") }
         provenCalls += 1
         defer { provenCalls -= 1 }
         let outcome = await myotis.prove(chainId: chain, to: ask.to, data: ask.data)
         guard myotis.isReady(chainId: chain) else { return .failure("lifecycle") }
-        return Proven(outcome, head: myotis.head(chainId: chain))
+        return Proven(outcome)
     }
 }
 
 // MARK: - What it asks and is told
 
-nonisolated private struct RPCAsk: Decodable { let endpoint, body: String }
-nonisolated private struct TezosAsk: Decodable { let endpoint, method, path: String; let body: String? }
-nonisolated private struct GatewayAsk: Decodable { let url, method: String; let body: String? }
-nonisolated private struct ProvenAsk: Decodable { let myotis: String?; let to, data: String }
+nonisolated private struct RPCAsk: Decodable {
+    let endpoint, body: String
+    let generations: NamingGenerations?
+}
+
+nonisolated private struct TezosAsk: Decodable {
+    let endpoint, method, path: String
+    let body: String?
+    let generations: NamingGenerations?
+}
+
+nonisolated private struct GatewayAsk: Decodable {
+    let url, method: String
+    let body: String?
+    let generations: NamingGenerations?
+}
+
+nonisolated private struct ProvenAsk: Decodable {
+    let myotis: String?
+    let to, data: String
+    let generations: NamingGenerations?
+}
 
 /// A call the light client proved, or one of the engine's words for why
 /// not. A revert is an answer too: the engine learns from it that a name has
 /// no resolver, or that a gateway must be asked.
 nonisolated enum Proven: Encodable, Equatable, Sendable {
-    case result(String, head: UInt64?)
+    case result(String, block: UInt64?)
     case revert(String)
     case failure(String)
 
     /// What fits one frame, with room for the rest of the message.
     private static let maxHex = (1 << 20) - 1024
 
-    init(_ outcome: MyotisCallOutcome, head: UInt64?) {
-        let isRevert: Bool
+    init(_ outcome: MyotisCallOutcome) {
         let hex: String
+        let proven: Self
         switch outcome {
-        case .ok(let result): (isRevert, hex) = (false, result)
-        case .revert(let data): (isRevert, hex) = (true, data)
+        case .ok(let result, let block): (hex, proven) = (result, .result(result, block: block))
+        case .revert(let data): (hex, proven) = (data, .revert(data))
         case .unavailable: self = .failure("unavailable"); return
         case .error: self = .failure("error"); return
         }
@@ -128,7 +140,7 @@ nonisolated enum Proven: Encodable, Equatable, Sendable {
         } else if !hex.isHexData {
             self = .failure("invalid_argument")
         } else {
-            self = isRevert ? .revert(hex) : .result(hex, head: head)
+            self = proven
         }
     }
 
@@ -137,9 +149,9 @@ nonisolated enum Proven: Encodable, Equatable, Sendable {
     func encode(to encoder: Encoder) throws {
         var members = encoder.container(keyedBy: Keys.self)
         switch self {
-        case .result(let hex, let head):
+        case .result(let hex, let block):
             try members.encode(hex, forKey: .result_hex)
-            try members.encode(head, forKey: .optimistic_block_number)
+            try members.encode(block, forKey: .optimistic_block_number)
         case .revert(let hex): try members.encode(hex, forKey: .revert)
         case .failure(let why): try members.encode(why, forKey: .failure)
         }

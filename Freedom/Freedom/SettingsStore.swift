@@ -356,8 +356,8 @@ final class SettingsStore {
     }
 
     /// The saved order, or the one an install from before there was an
-    /// order gets: Myotis, the quorum, and the user's own server alone where
-    /// they had chosen that, with nothing public after it.
+    /// order gets: Myotis and the quorum. Where the user had chosen their own
+    /// server, or one server instead of several, that one and nothing after.
     ///
     /// Colibri was a method until freedom-core took over names. Its proofs
     /// don't cover the contract code a lookup runs, so a false answer could
@@ -379,11 +379,15 @@ final class SettingsStore {
                 return known.contains(.myotis) ? [.myotis, .quorum] : [.quorum]
             })
         } else {
-            let hadOwnServer = defaults.bool(forKey: Keys.ensResolutionMethodMigrated)
-                ? defaults.string(forKey: Keys.ensResolutionMethod) == NameMethod.direct.rawValue
-                : defaults.bool(forKey: Keys.enableEnsCustomRpc)
+            let method = defaults.bool(forKey: Keys.ensResolutionMethodMigrated)
+                ? defaults.string(forKey: Keys.ensResolutionMethod)
+                : defaults.bool(forKey: Keys.enableEnsCustomRpc) ? NameMethod.direct.rawValue : nil
+            let hadOwnServer = method == NameMethod.direct.rawValue
+            // The quorum with its switch off was one server, asked alone.
+            let hadOneServer = method == NameMethod.quorum.rawValue
+                && defaults.object(forKey: Keys.enableEnsQuorum) as? Bool == false
             order = hadOwnServer ? [.myotis, .direct, .quorum] : [.myotis, .quorum, .direct]
-            enabled = hadOwnServer ? [.myotis, .direct] : defaultResolutionEnabled
+            enabled = hadOwnServer || hadOneServer ? [.myotis, .direct] : defaultResolutionEnabled
         }
         defaults.set(order.map(\.rawValue), forKey: Keys.ensResolutionOrder)
         defaults.set(enabled.map(\.rawValue).sorted(), forKey: Keys.ensResolutionEnabled)
@@ -413,6 +417,7 @@ final class SettingsStore {
 
     private enum Keys {
         static let enableEnsCustomRpc = "enableEnsCustomRpc"
+        static let enableEnsQuorum = "enableEnsQuorum"
         static let ensRpcUrl = "ensRpcUrl"
         static let searchProvider = "searchProvider"
         static let customSearchName = "customSearchName"

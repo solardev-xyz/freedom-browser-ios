@@ -173,8 +173,9 @@ public struct MyotisChainStatus: Sendable, Equatable {
 /// `{"status":"ok","resultHex"}` | `{"status":"revert","dataHex"}` |
 /// `{"status":"unavailable","reason"}` | `{"error":"..."}`.
 public enum MyotisCallOutcome: Sendable, Equatable {
-    /// Executed over verified state; `resultHex` is the return data.
-    case ok(resultHex: String)
+    /// Executed over verified state; `resultHex` is the return data, and
+    /// `block` the one it ran at.
+    case ok(resultHex: String, block: UInt64? = nil)
     /// Executed over verified state and REVERTED — a *verified chain
     /// answer* (CCIP-Read, "no resolver", …), not a failure.
     case revert(dataHex: String)
@@ -190,6 +191,7 @@ public enum MyotisCallOutcome: Sendable, Equatable {
         struct Raw: Decodable {
             var status: String?
             var resultHex: String?
+            var blockNumber: UInt64?
             var dataHex: String?
             var reason: String?
             var error: String?
@@ -199,7 +201,7 @@ public enum MyotisCallOutcome: Sendable, Equatable {
         }
         if let error = raw.error { return .error(error) }
         switch raw.status {
-        case "ok": return .ok(resultHex: raw.resultHex ?? "0x")
+        case "ok": return .ok(resultHex: raw.resultHex ?? "0x", block: raw.blockNumber)
         case "revert": return .revert(dataHex: raw.dataHex ?? "0x")
         case "unavailable": return .unavailable(reason: raw.reason ?? "unavailable")
         default: return .error("unexpected engine response: \(json)")

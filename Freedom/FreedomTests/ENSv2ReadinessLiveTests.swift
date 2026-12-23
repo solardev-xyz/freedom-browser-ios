@@ -59,7 +59,7 @@ final class ENSv2ReadinessLiveTests: XCTestCase {
         let shell = CoreShell(settings: stack.settings, myotis: light)
         runtime = CoreRuntime(shell: shell, root: profile)
         return NameResolver(
-            runtime: runtime, shell: shell, settings: stack.settings, chains: stack.chainStore, myotis: light
+            runtime: runtime, settings: stack.settings, chains: stack.chainStore, myotis: light
         )
     }
 
@@ -105,6 +105,6 @@ final class ENSv2ReadinessLiveTests: XCTestCase {
             address: EthereumAddress("0x7d3a48269416507E6d207a9449E7800971823Ffa"), chainID: 8453
         )
         print("[ensv2] reverse 0x7d3a…3Ffa@8453 → \(onBase)")
-        if case .unverified = onBase { XCTFail("Base reverse must not surface a mismatch: \(onBase)") }
+        if case .claimed = onBase { XCTFail("Base reverse must not surface a mismatch: \(onBase)") }
     }
 }

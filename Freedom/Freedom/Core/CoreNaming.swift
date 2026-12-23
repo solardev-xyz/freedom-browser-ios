@@ -4,6 +4,8 @@ import Foundation
 /// What the engine is told about names: which servers and methods to use,
 /// and how (freedom-core design 0004, Configuration).
 nonisolated struct NamingConfiguration: Encodable, Equatable, Sendable {
+    private enum CodingKeys: CodingKey { case rpc, direct, policy, quorum, myotis_enabled, myotis_timeout_ms, tezos }
+
     struct Endpoint: Encodable, Equatable { let endpoint: String; let provider: Int }
     struct Direct: Encodable, Equatable { let endpoint: String; let user_configured: Bool }
     struct Policy: Encodable, Equatable { let order: [String]; let prefer_verified: Bool }
@@ -18,6 +20,10 @@ nonisolated struct NamingConfiguration: Encodable, Equatable, Sendable {
     /// method is asked. While it catches up, it can take minutes.
     let myotis_timeout_ms = 5000
     let tezos: [String]
+    /// Whether gateways may be asked. The app refuses the engine's requests
+    /// itself, but an answer that came through one mustn't outlast the
+    /// user's choice.
+    let asksGateways: Bool
 
     /// The engine takes no more.
     static let maxEndpoints = 64
@@ -39,6 +45,7 @@ final class CoreNaming {
         var disagreement: Disagreement?
 
         static let keptChanging = Failure(message: "the light client or the settings kept changing")
+        static let tookTooLong = Failure(message: "it took too long")
     }
 
     struct Answer<Result: Decodable & Sendable>: Sendable {
@@ -59,7 +66,7 @@ final class CoreNaming {
     typealias Configure = @MainActor (CoreEndpoints) -> (NamingConfiguration, NamingConfiguration.Servers)
 
     private let runtime: CoreRuntime
-    private let configure: Configure
+    let configure: Configure
     private let availability: @MainActor () -> Availability
 
     /// What one run of the engine has been told.
@@ -67,9 +74,7 @@ final class CoreNaming {
         let run: CoreRuntime.Run
         var configuration: NamingConfiguration?
         var availability: Availability?
-        var generations = Generations()
-        /// The word it is being given. One goes at a time.
-        var telling: Task<Void, Error>?
+        let telling = CoreTelling()
 
         init(_ run: CoreRuntime.Run) { self.run = run }
     }
@@ -111,7 +116,7 @@ final class CoreNaming {
     /// it; later ones ask for it themselves.
     private func tell() {
         guard let told else { return }
-        Task { try? await settle(told) }
+        Task { try? await told.telling.settle { due(for: told) } }
     }
 
     private func told(for run: CoreRuntime.Run) -> Told {
@@ -121,34 +126,21 @@ final class CoreNaming {
         return new
     }
 
-    /// Returns once the engine knows everything as it is now.
-    private func settle(_ told: Told) async throws {
-        while true {
-            if let telling = told.telling {
-                try await telling.value
-                continue
-            }
-            guard let next = due(for: told) else { return }
-            told.telling = Task {
-                defer { told.telling = nil }
-                try await next()
-            }
-        }
-    }
-
-    private func due(for told: Told) -> (@MainActor () async throws -> Void)? {
-        let session = told.run.session
-        let (configuration, servers) = configure(told.run.endpoints)
+    private func due(for told: Told) -> CoreTelling.Word? {
+        let (session, endpoints) = (told.run.session, told.run.endpoints)
+        let (configuration, servers) = configure(endpoints)
         if configuration != told.configuration || owesReset {
             return { [self] in
-                let reset = owesReset
+                let known = told.configuration
+                let reset = owesReset || (known != nil && known?.asksGateways != configuration.asksGateways)
                 owesReset = false
-                for (purpose, urls) in servers { told.run.endpoints.allow(urls, for: purpose) }
+                // From here on it isn't sure what the engine knows.
+                told.configuration = nil
+                for (purpose, urls) in servers { endpoints.allow(urls, for: purpose) }
                 do {
-                    let generations: Generations = try await session.request(
+                    endpoints.adopt(try await session.request(
                         "naming.configure", ConfigureParams(configuration, reset: reset), as: .shell, deadline: .immediate
-                    )
-                    told.generations.adopt(generations)
+                    ))
                     told.configuration = configuration
                 } catch {
                     owesReset = owesReset || reset
@@ -162,10 +154,9 @@ final class CoreNaming {
             // It may change while it is on its way.
             told.availability = availability
             do {
-                let generations: Generations = try await session.request(
+                endpoints.adopt(try await session.request(
                     "naming.availability", availability, as: .shell, deadline: .immediate
-                )
-                told.generations.adopt(generations)
+                ))
             } catch {
                 told.availability = nil
                 throw error
@@ -181,14 +172,26 @@ final class CoreNaming {
     func lookup<Result: Decodable & Sendable>(
         _ method: String, _ subject: some Encodable & Sendable, in system: System
     ) async throws -> Answer<Result> {
-        let start = ContinuousClock.now
-        let run = try await runtime.run()
+        do {
+            return try await answer(method, subject, in: system, by: .now + deadline)
+        } catch is CoreTimeout {
+            throw Failure.tookTooLong
+        } catch let error as CoreError {
+            // It couldn't be told, or asked.
+            throw Failure(message: error.message)
+        }
+    }
+
+    private func answer<Result: Decodable & Sendable>(
+        _ method: String, _ subject: some Encodable & Sendable, in system: System, by end: ContinuousClock.Instant
+    ) async throws -> Answer<Result> {
+        let run = try await Task { try await runtime.run() }.value(by: end)
         let told = told(for: run)
         var attempts = 0
         while true {
-            try await settle(told)
-            let left = deadline - (ContinuousClock.now - start)
-            guard left > .zero else { throw Failure(message: "it took too long") }
+            try await told.telling.settle(by: end) { due(for: told) }
+            let left = ContinuousClock.now.duration(to: end)
+            guard left > .zero else { throw CoreTimeout() }
             let milliseconds = max(1, Int(left / .milliseconds(1)))
             let params = LookupParams(
                 subject: subject, deadline_ms: milliseconds, attempts_used: attempts > 0 ? attempts : nil
@@ -206,8 +209,8 @@ final class CoreNaming {
                 basis = details?.basis
             }
             // A change made meanwhile may have been too late for it.
-            try await settle(told)
-            guard told.generations.isNewer(than: basis?.generations, in: system) else {
+            try await told.telling.settle(by: end) { due(for: told) }
+            guard run.endpoints.generations.isNewer(than: basis?.generations(for: system)) else {
                 let endpoints = run.endpoints
                 return Answer(result: try result.get()) { server in
                     switch server {
@@ -223,30 +226,6 @@ final class CoreNaming {
 }
 
 // MARK: - On the wire
-
-/// Counters the engine raises with every change it is told.
-nonisolated private struct Generations: Decodable, Sendable {
-    var ens: Int?
-    var tezos: Int?
-    var lifecycle: Int?
-
-    mutating func adopt(_ newer: Generations) {
-        ens = [ens, newer.ens].compactMap(\.self).max()
-        tezos = [tezos, newer.tezos].compactMap(\.self).max()
-        lifecycle = [lifecycle, newer.lifecycle].compactMap(\.self).max()
-    }
-
-    func isNewer(than other: Generations?, in system: CoreNaming.System) -> Bool {
-        func isNewer(_ part: KeyPath<Generations, Int?>) -> Bool {
-            guard let mine = self[keyPath: part], let theirs = other?[keyPath: part] else { return false }
-            return mine > theirs
-        }
-        return switch system {
-        case .ens: isNewer(\.ens) || isNewer(\.lifecycle)
-        case .tezos: isNewer(\.tezos)
-        }
-    }
-}
 
 nonisolated private struct ConfigureParams: Encodable, Sendable {
     private enum Keys: CodingKey { case reset }
@@ -286,8 +265,18 @@ nonisolated private struct LookupParams<Subject: Encodable & Sendable>: Encodabl
 /// What the engine knew when it answered, and how often it has started
 /// again because of a change.
 nonisolated private struct Basis: Decodable, Sendable {
-    let generations: Generations?
+    let generations: NamingGenerations?
     let attempts: Int?
+
+    /// Those an answer about `system` rests on.
+    func generations(for system: CoreNaming.System) -> NamingGenerations? {
+        generations.map {
+            switch system {
+            case .ens: .init(ens: $0.ens, lifecycle: $0.lifecycle)
+            case .tezos: .init(tezos: $0.tezos)
+            }
+        }
+    }
 }
 
 nonisolated private struct Reply<Result: Decodable & Sendable>: Decodable, Sendable {

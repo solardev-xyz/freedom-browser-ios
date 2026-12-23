@@ -13,14 +13,14 @@ struct ReceiveView: View {
     @Environment(NameResolver.self) private var nameResolver
 
     @State private var address: String?
-    @State private var primaryName: ENSReverseResolution = .none
+    @State private var primaryName: AddressName = .none
     @State private var qrImage: UIImage?
     @State private var didCopy = false
 
     var body: some View {
         ScrollView {
             VStack(spacing: 20) {
-                ENSNameLabel(resolution: primaryName)
+                AddressNameLabel(name: primaryName)
                     .padding(.top, 8)
                 qrCard
                 if let address {

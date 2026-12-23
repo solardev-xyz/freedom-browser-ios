@@ -20,17 +20,16 @@ struct ResolvedAddress: Equatable {
 final class NameResolver: ENSResolving {
     @ObservationIgnored private let naming: CoreNaming
     @ObservationIgnored private let settings: SettingsStore
-    @ObservationIgnored private let shell: CoreShell
 
     static let tezosServers = [
         "https://tezos-mainnet.octez.io", "https://rpc.tzkt.io/mainnet", "https://rpc.tzbeta.net",
     ].compactMap(URL.init(string:))
 
     init(
-        runtime: CoreRuntime, shell: CoreShell, settings: SettingsStore, chains: ChainStore, myotis: any LightClient
+        runtime: CoreRuntime, settings: SettingsStore, chains: ChainStore, myotis: any LightClient,
+        deadline: Duration = .seconds(120)
     ) {
         self.settings = settings
-        self.shell = shell
         naming = CoreNaming(
             runtime: runtime,
             configure: { Self.configuration(settings: settings, chains: chains, endpoints: $0) },
@@ -39,16 +38,20 @@ final class NameResolver: ENSResolving {
                     ready: myotis.isReady(chainId: MyotisNetwork.mainnet.chainId),
                     enabled: settings.isMyotisEnabled(chainID: Chain.mainnetID)
                 )
-            }
+            },
+            deadline: deadline
         )
     }
 
     /// Forgets every answer: after the settings were edited.
     func invalidate() { naming.reset() }
 
-    /// The light client became ready, or stopped being it. Answers from
-    /// other sources give way to its own, and its own to theirs.
-    func lightClientChanged() { naming.lightClientChanged() }
+    /// The light client became ready for a chain, or stopped being it.
+    /// Answers from other sources give way to its own, and its own to
+    /// theirs. Names are on Ethereum, so no other chain changes any.
+    func lightClientChanged(chainId: UInt64) {
+        if chainId == MyotisNetwork.mainnet.chainId { naming.lightClientChanged() }
+    }
 
     static func configuration(
         settings: SettingsStore, chains: ChainStore, endpoints: CoreEndpoints
@@ -82,7 +85,8 @@ final class NameResolver: ENSResolving {
                 anchor: settings.ensBlockAnchor.rawValue, anchor_ttl_ms: settings.ensBlockAnchorTtlMs
             ),
             myotis_enabled: settings.isMyotisEnabled(chainID: Chain.mainnetID),
-            tezos: tezosServers.map(endpoints.reference(to:))
+            tezos: tezosServers.map(endpoints.reference(to:)),
+            asksGateways: settings.enableCcipRead
         )
         return (configuration, [.names: servers + (direct.map { [$0] } ?? []), .tezos: tezosServers])
     }
@@ -116,7 +120,7 @@ final class NameResolver: ENSResolving {
             return .content(ENSResolvedContent(name: name, uri: page, contentRef: content, codec: codec, trust: trust))
         case "not_found":
             guard let reason = result.reason.flatMap(ENSNotFoundReason.init(wire:)) else {
-                throw ENSResolutionError.failed(result.error ?? "nothing was found")
+                throw failed(result.error ?? "nothing was found")
             }
             throw ENSResolutionError.notFound(reason)
         case "conflict":
@@ -124,7 +128,7 @@ final class NameResolver: ENSResolving {
         case "unsupported":
             throw ENSResolutionError.unsupportedCodec(rawBytes: result.contentHash?.web3.hexData ?? Data(), trust: trust)
         default:
-            throw ENSResolutionError.failed(result.error ?? "the answer can't be read")
+            throw failed(result.error)
         }
     }
 
@@ -176,7 +180,7 @@ final class NameResolver: ENSResolving {
     /// The address `name` leads to on `chainID`: the network's own record,
     /// the one for every network, or the Ethereum address.
     func resolveAddress(_ name: String, chainID: Int = Chain.mainnetID) async throws -> ResolvedAddress {
-        guard (1..<Int(Int32.max)).contains(chainID) else { throw ENSResolutionError.unsupportedChain(chainID: chainID) }
+        guard Self.chainIDs.contains(chainID) else { throw ENSResolutionError.unsupportedChain(chainID: chainID) }
         let answer: CoreNaming.Answer<Wire.Address> = try await lookup(
             "naming.resolve_address", AddressParams(name: name, chain_id: chainID), in: .ens
         )
@@ -195,27 +199,30 @@ final class NameResolver: ENSResolving {
         case "CONFLICT":
             throw conflict(result.groups, try trust(of: answer, result.trust), answer.host)
         default:
-            throw ENSResolutionError.failed(result.error ?? "the answer can't be read")
+            throw failed(result.error)
         }
     }
 
-    /// The name an address goes by on `chainID`. One that doesn't lead back
-    /// to the address, or that only one server vouches for, is unverified.
-    func reverseResolve(address: EthereumAddress, chainID: Int = Chain.mainnetID) async throws -> ENSReverseResolution {
-        guard (1..<Int(Int32.max)).contains(chainID) else { throw ENSResolutionError.unsupportedChain(chainID: chainID) }
+    /// The networks ENS has records for: their coin types fit 32 bits, with
+    /// the highest one set.
+    private static let chainIDs = 1...Int(Int32.max)
+
+    /// The name an address goes by on `chainID`.
+    func reverseResolve(address: EthereumAddress, chainID: Int = Chain.mainnetID) async throws -> AddressName {
+        guard Self.chainIDs.contains(chainID) else { throw ENSResolutionError.unsupportedChain(chainID: chainID) }
         let answer: CoreNaming.Answer<Wire.Reverse> = try await lookup(
             "naming.resolve_reverse", ReverseParams(address: address.asString(), chain_id: chainID), in: .ens
         )
         let result = answer.result
         if result.success, let name = result.name {
-            return result.trust?.level == "unverified" ? .unverified(claimedName: name) : .verified(name: name)
+            return .primary(name, result.trust.map(ENSTrustLevel.init) ?? .unverified)
         }
         switch result.reason {
         case "NO_REVERSE", "CONFLICT": return .none
         // Its letters may only look like the name they claim to be.
-        case "UNVERIFIED" where result.unverifiedCause == "unnormalized": return .unverified(claimedName: nil)
-        case "UNVERIFIED": return .unverified(claimedName: result.claimedName)
-        default: throw ENSResolutionError.failed(result.error ?? "the answer can't be read")
+        case "UNVERIFIED" where result.unverifiedCause == "unnormalized": return .claimed(nil)
+        case "UNVERIFIED": return .claimed(result.claimedName)
+        default: throw failed(result.error)
         }
     }
 
@@ -224,7 +231,6 @@ final class NameResolver: ENSResolving {
     private func lookup<Result: Decodable & Sendable>(
         _ method: String, _ params: some Encodable & Sendable, in system: CoreNaming.System
     ) async throws -> CoreNaming.Answer<Result> {
-        let refusedBefore = shell.refusedGateways
         do {
             return try await naming.lookup(method, params, in: system)
         } catch let failure as CoreNaming.Failure {
@@ -233,13 +239,19 @@ final class NameResolver: ENSResolving {
                     largestBucketSize: split.largest, total: split.answered, threshold: split.needed
                 )
             }
-            if shell.refusedGateways > refusedBefore, !settings.enableCcipRead {
-                throw ENSResolutionError.notFound(.ccipDisabled)
-            }
-            throw ENSResolutionError.failed(failure.message)
+            throw failed(failure.message)
         } catch let end as CoreEnd {
             throw ENSResolutionError.engineEnded(end)
         }
+    }
+
+    /// The engine's own words for why there is no answer.
+    private func failed(_ message: String?) -> ENSResolutionError {
+        let message = message ?? "the answer can't be read"
+        // It only knows that no gateway answered, not that the user doesn't
+        // want any asked.
+        if !settings.enableCcipRead, message.contains("CCIP gateways") { return .notFound(.ccipDisabled) }
+        return .failed(message)
     }
 
     /// Every answer that is used says how sure it is.

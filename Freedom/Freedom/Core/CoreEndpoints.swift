@@ -2,8 +2,30 @@ import CryptoKit
 import Foundation
 import Synchronization
 
-/// The servers one run of the engine may ask for. The engine knows each by
-/// a reference only: what it logs or reports names no server.
+/// Counters the engine raises with every change it is told about names
+/// (freedom-core design 0004, Generations).
+nonisolated struct NamingGenerations: Decodable, Equatable, Sendable {
+    var ens: Int?
+    var tezos: Int?
+    var lifecycle: Int?
+
+    mutating func adopt(_ newer: Self) {
+        func later(_ part: KeyPath<Self, Int?>) -> Int? { [self[keyPath: part], newer[keyPath: part]].compactMap(\.self).max() }
+        self = Self(ens: later(\.ens), tezos: later(\.tezos), lifecycle: later(\.lifecycle))
+    }
+
+    /// Whether a change came after `other`, in what `other` rests on.
+    func isNewer(than other: Self?) -> Bool {
+        [\Self.ens, \.tezos, \.lifecycle].contains { part in
+            guard let mine = self[keyPath: part], let theirs = other?[keyPath: part] else { return false }
+            return mine > theirs
+        }
+    }
+}
+
+/// The servers one run of the engine may ask for, and how recent its
+/// requests must be. The engine knows each server by a reference only: what
+/// it logs or reports names none.
 nonisolated final class CoreEndpoints: Sendable {
     enum Purpose: Sendable {
         case names
@@ -12,6 +34,7 @@ nonisolated final class CoreEndpoints: Sendable {
 
     private let key = SymmetricKey(size: .bits256)
     private let known = Mutex<[Purpose: [String: URL]]>([:])
+    private let latest = Mutex(NamingGenerations())
 
     /// The same URL has the same reference for as long as the engine runs,
     /// and no other.
@@ -37,6 +60,17 @@ nonisolated final class CoreEndpoints: Sendable {
         guard let url, let host = url.host() else { return "a server" }
         return url.port.map { "\(host):\($0)" } ?? host
     }
+
+    // MARK: - Generations
+
+    var generations: NamingGenerations { latest.withLock(\.self) }
+
+    /// What the engine said when it was told of a change.
+    func adopt(_ generations: NamingGenerations) { latest.withLock { $0.adopt(generations) } }
+
+    /// Whether the engine still wants what it asked for then. It asks for
+    /// nothing twice, but a request may have waited here.
+    func isCurrent(_ generations: NamingGenerations?) -> Bool { !self.generations.isNewer(than: generations) }
 
     // MARK: - Providers
 
