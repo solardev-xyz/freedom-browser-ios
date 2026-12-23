@@ -22,6 +22,7 @@ let package = Package(
         .library(name: "IPFSKit", targets: ["IPFSKit"]),
         .library(name: "MyotisKit", targets: ["MyotisKit"]),
         .library(name: "RadicleKit", targets: ["RadicleKit"]),
+        .library(name: "CoreKit", targets: ["CoreKit"]),
     ],
     targets: [
         // Combined Swarm + IPFS + Myotis Rust staticlib from
@@ -72,6 +73,9 @@ let package = Package(
                 .linkedFramework("CoreFoundation"),
             ]
         ),
+        // freedom-core's engine: the wallet, approvals, names and chain data
+        // that desktop runs as `freedom-cored`, in the app's own process.
+        .target(name: "CoreKit", dependencies: ["FreedomMobile"]),
         // Radicle (libradicle-uniffi member). Unlike the C-ABI members,
         // the Swift API in Generated/ is produced by uniffi-bindgen at
         // xcframework build time (freedom-mobile-ffi's
