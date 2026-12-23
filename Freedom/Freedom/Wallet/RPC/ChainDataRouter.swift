@@ -43,16 +43,17 @@ final class ChainDataRouter {
         /// useful failure across tiers and ends early on `.request`.
         var rankError: (@Sendable (Swift.Error) -> ErrorRank)? = nil
         /// Restricts the policy's read order to these tiers, in the
-        /// policy's sequence (Ant's log scans: the RPC quorum only).
+        /// policy's sequence (Ant's log scans: `AntChainBridge.logScanOptions`).
         var sources: Set<ChainSource>? = nil
         /// Widens the quorum tier's budget for background work; never
         /// narrows it below the policy's timeout (desktop `quorumTimeoutMs`).
         var quorumTimeout: TimeInterval? = nil
         /// The block-range cap an endpoint names when it refuses a log
         /// query. With `rankError`, it makes an `eth_getLogs` over a
-        /// numeric block range a range-capped scan: the quorum learns each
-        /// endpoint's cap and asks only endpoints that can serve the span
-        /// (see `LogRangeMemory`).
+        /// numeric block range a range-capped scan: the router learns each
+        /// endpoint's cap, asks only endpoints that can serve the span, and
+        /// keeps a span a quorum has served from the direct tier (see
+        /// `LogRangeMemory`).
         var rangeCapOf: (@Sendable (Swift.Error) -> Int?)? = nil
 
         static let standard = Options()
@@ -129,9 +130,6 @@ final class ChainDataRouter {
     let adaptive: AdaptiveRouting
     let admission: SourceAdmission
     let logRanges: LogRangeMemory
-    /// The indexer that verifies a wallet scan no RPC quorum can serve;
-    /// nil when the user removed it.
-    var transferIndex: BlockscoutTransferIndex?
 
     init(
         registry: ChainRegistry,
@@ -199,11 +197,11 @@ final class ChainDataRouter {
         /// endpoints the quorum already asked.
         var directFallback: DirectFallback?
         var directAttempted: [URL] = []
-        var keeper = ErrorKeeper(rank: options.rankError)
         let logRange: LogScanRange? = {
             guard let capOf = options.rangeCapOf, let rank = options.rankError else { return nil }
             return LogScanRange(method: method, params: params, capOf: capOf, rank: rank)
         }()
+        var keeper = ErrorKeeper(rank: logRange.map { range in { range.rankOfEndpoint($0) } } ?? options.rankError)
 
         let order = options.sources.map { sources in policy.readOrder.filter(sources.contains) } ?? policy.readOrder
         for (index, source) in order.enumerated() {
@@ -234,7 +232,7 @@ final class ChainDataRouter {
                     if let logRange {
                         outcome = await requestLogScanQuorum(
                             chainID: chainID, method: method, params: params, policy: policy, options: options,
-                            wait: wait, range: logRange, verifyWithIndex: true
+                            wait: wait, range: logRange, allowDirectFallback: next == .direct
                         )
                     } else {
                         outcome = await requestQuorum(
@@ -262,7 +260,7 @@ final class ChainDataRouter {
                 case .direct:
                     answer = try await requestDirect(
                         chainID: chainID, method: method, params: params, policy: policy, options: options,
-                        fallback: directFallback, attempted: directAttempted, priorErrors: directErrors
+                        fallback: directFallback, attempted: directAttempted, priorErrors: directErrors, logRange: logRange
                     )
                 }
                 adaptive.recordSuccess(routeKey)
@@ -292,6 +290,7 @@ final class ChainDataRouter {
                 sourceFailures.append(error)
                 if let final = keeper.offer([error]) { throw WalletRPC.Error.allProvidersFailed([final]) }
                 Self.logFailure(method: method, chainID: chainID, source: source, error: error, elapsed: started.duration(to: .now))
+                if source == .quorum, let logRange, quorumOwns(logRange, chainID: chainID, policy: policy) { break }
             }
         }
 
@@ -667,7 +666,8 @@ final class ChainDataRouter {
         options: Options,
         fallback: DirectFallback? = nil,
         attempted: [URL] = [],
-        priorErrors: [Swift.Error] = []
+        priorErrors: [Swift.Error] = [],
+        logRange: LogScanRange? = nil
     ) async throws -> ChainDataResult {
         let urls = registry.rpcURLs(forChainID: chainID)
         guard !urls.isEmpty else { throw WalletRPC.Error.noProviders }
@@ -693,9 +693,11 @@ final class ChainDataRouter {
         let skip = Set(attempted)
         var errors: [Swift.Error] = []
         for url in urls where !skip.contains(url) {
+            if let logRange, logRanges.servableSpan(chainID: chainID, url: url) < logRange.span { continue }
             try Task.checkCancellation()
             switch await callEndpoint(
-                url, body: body, timeout: options.directTimeout ?? policy.sourceTimeout, chainID: chainID, rejectNull: options.rejectNull
+                url, body: body, timeout: options.directTimeout ?? policy.sourceTimeout, chainID: chainID,
+                rejectNull: options.rejectNull, logRange: logRange
             ) {
             case .answer(.value(let value)):
                 return ChainDataResult(
@@ -710,13 +712,40 @@ final class ChainDataRouter {
                 // A failure that depends on the query, not the endpoint
                 // (a log-scan range limit), ends the walk here: asking
                 // the next endpoint could only hide it (desktop keeper).
-                if let rank = options.rankError, rank(error) == .request {
+                if (logRange?.rankOfEndpoint(error) ?? options.rankError?(error)) == .request {
                     throw WalletRPC.Error.allProvidersFailed([error])
                 }
                 errors.append(error)
             }
         }
+        // No endpoint serves the span: name the widest one that can be.
+        if let logRange {
+            let widest = logRanges.widestSpan(chainID: chainID, urls: registry.rpcURLs(forChainID: chainID))
+            if widest > 0, widest < logRange.span { throw LogRangeRefusal.error(span: widest) }
+        }
         throw WalletRPC.Error.allProvidersFailed(errors.isEmpty ? priorErrors : errors)
+    }
+
+    /// `callEndpoint` for a range-capped log scan: each reply teaches what
+    /// the endpoint can serve. A refusal that names a range cap is never an
+    /// answer, whatever its code (publicnode sends `-32602`).
+    private func callEndpoint(
+        _ url: URL, body: Data, timeout: TimeInterval, chainID: Int, rejectNull: Bool, logRange: LogScanRange?
+    ) async -> QuorumLegResult {
+        var result = await callEndpoint(url, body: body, timeout: timeout, chainID: chainID, rejectNull: rejectNull)
+        guard let logRange else { return result }
+        if case .answer(.deterministic(let refusal)) = result, logRange.capOf(refusal) != nil {
+            result = .error(refusal, kind: nil)
+        }
+        switch result {
+        case .answer(.value):
+            logRanges.noteAnswer(chainID: chainID, url: url, span: logRange.span)
+        case .error(let error, _) where !(error is CancellationError):
+            logRanges.noteFailure(chainID: chainID, url: url, range: logRange, error: error)
+        default:
+            break
+        }
+        return result
     }
 
     /// One endpoint, one request: transport and malformed failures
@@ -795,18 +824,9 @@ final class ChainDataRouter {
         let memory = logRanges
         var cut: Swift.Error?
         let outcome = await run.run(timeout: timeout, leg: { [self] url in
-            let result = await self.callEndpoint(url, body: body, timeout: endpointTimeout, chainID: chainID, rejectNull: rejectNull)
-            if let logRange {
-                switch result {
-                case .answer(.value):
-                    memory.noteAnswer(chainID: chainID, url: url, span: logRange.span)
-                case .error(let error, _) where !(error is CancellationError):
-                    memory.noteFailure(chainID: chainID, url: url, range: logRange, error: error)
-                default:
-                    break
-                }
-            }
-            return result
+            await self.callEndpoint(
+                url, body: body, timeout: endpointTimeout, chainID: chainID, rejectNull: rejectNull, logRange: logRange
+            )
         }, onCut: { unanswered in
             guard let logRange, !unanswered.isEmpty else { return }
             let deadline = ChainSourceDeadline(source: .quorum, seconds: timeout)
@@ -836,12 +856,12 @@ final class ChainDataRouter {
     /// A range-capped log scan asks the first k endpoints able to serve
     /// its span. A round whose members failed has just taken them out
     /// (capped or cooling); if another quorum can serve the same span, it
-    /// is asked straight away. A span no quorum can serve is verified
-    /// against the transfer index when the request is the node's wallet
-    /// scan; otherwise, or when that check fails, the caller is told the
-    /// widest span a quorum can still verify, so it narrows to it. Only
-    /// when no quorum can serve any span does it get no quorum.
-    /// Desktop `requestQuorum` with `logRange` (freedom-browser #493).
+    /// is asked straight away. When none can, a span no quorum is known to
+    /// serve goes on to the direct tier if that follows, with the answer a
+    /// member gave. Everything else stays the quorum's: the caller is told
+    /// the widest span a quorum can still verify, so it narrows to it, and
+    /// gets no quorum only when none can serve any span.
+    /// Desktop `requestQuorum` with `logRange` (freedom-browser #493, #1148).
     private func requestLogScanQuorum(
         chainID: Int,
         method: String,
@@ -850,163 +870,43 @@ final class ChainDataRouter {
         options: Options,
         wait: TimeInterval,
         range: LogScanRange,
-        verifyWithIndex: Bool
+        allowDirectFallback: Bool
     ) async -> QuorumOutcome {
         let k = policy.effectiveQuorumK
         let m = policy.effectiveQuorumM
         let endpoints = registry.rpcURLs(forChainID: chainID)
-        var asked: Set<URL>?
-        var last: QuorumOutcome?
+        var asked: [URL] = []
+        var fallback: DirectFallback?
+        var failure: (reason: String, kind: ChainSourceFailureKind?, errors: [Swift.Error])?
         for _ in 0..<LogRangeMemory.quorumRounds {
             let urls = Array(endpoints.filter { logRanges.servableSpan(chainID: chainID, url: $0) >= range.span }.prefix(k))
-            if urls.count < m { break }
-            if let asked, urls.allSatisfy(asked.contains) { break }
+            if urls.count < m || urls.allSatisfy(asked.contains) { break }
             let outcome = await requestQuorum(
                 chainID: chainID, method: method, params: params, policy: policy, options: options,
-                wait: wait, allowDirectFallback: false, urls: urls, logRange: range
+                wait: wait, allowDirectFallback: allowDirectFallback, urls: urls, logRange: range
             )
-            if case .agreed = outcome { return outcome }
-            asked = Set(urls)
-            last = outcome
+            guard case .failed(let reason, let kind, let answer, _, let errors) = outcome else { return outcome }
+            asked += urls.filter { !asked.contains($0) }
+            fallback = answer ?? fallback
+            failure = (reason, kind, errors)
         }
-        let noQuorum = last ?? .failed(
-            reason: "No RPC quorum available for \(method)", kind: nil, fallback: nil, attempted: [], errors: []
-        )
+        let handsOff = allowDirectFallback && !quorumOwns(range, chainID: chainID, policy: policy)
         let servable = logRanges.quorumSpan(chainID: chainID, urls: registry.rpcURLs(forChainID: chainID), m: m)
-        // Spans a quorum can serve never reach the index.
-        guard servable < range.span else { return noQuorum }
-        if verifyWithIndex, let index = transferIndex, index.isEnabled(),
-           let sender = BlockscoutTransferIndex.eligibleSender(chainID: chainID, params: params),
-           let verified = await verifyWithTransferIndex(
-               index, sender: sender, chainID: chainID, method: method, params: params, policy: policy,
-               options: options, wait: wait, range: range
-           ) {
-            return verified
-        }
-        return servable > 0 ? .refused(LogRangeRefusal.error(span: servable)) : noQuorum
+        if !handsOff, servable > 0, servable < range.span { return .refused(LogRangeRefusal.error(span: servable)) }
+        return .failed(
+            reason: failure?.reason ?? "No RPC quorum available for \(method)", kind: failure?.kind,
+            fallback: handsOff ? fallback : nil, attempted: asked, errors: failure?.errors ?? []
+        )
     }
 
-    /// One capable endpoint's logs for `[from, H]` must match the
-    /// index's transfers exactly (H: the index's height less a reorg
-    /// margin); the tail above H goes through the quorum. Ant gets the
-    /// endpoint's own log objects, never ones built from the index. Nil
-    /// when anything is missing or disagrees.
-    private func verifyWithTransferIndex(
-        _ index: BlockscoutTransferIndex,
-        sender: String,
-        chainID: Int,
-        method: String,
-        params: [Any],
-        policy: ChainAccessPolicy,
-        options: Options,
-        wait: TimeInterval,
-        range: LogScanRange
-    ) async -> QuorumOutcome? {
-        let started = ContinuousClock.now
-        let height: Int
-        do {
-            height = try await index.indexedHeight()
-        } catch {
-            log.warning("[chain-data] \(method, privacy: .public) chain=\(chainID) Blockscout unavailable: \(Self.safeErrorMessage(error), privacy: .public)")
-            return nil
-        }
-        let indexedTo = min(range.toBlock, height - BlockscoutTransferIndex.reorgMargin)
-        guard indexedTo >= range.fromBlock else {
-            log.warning("[chain-data] \(method, privacy: .public) chain=\(chainID) Blockscout is indexed only to \(height)")
-            return nil
-        }
-        let headSpan = indexedTo - range.fromBlock + 1
-        let indexRead = Task { @MainActor in
-            try await index.transfers(from: sender, fromBlock: range.fromBlock, toBlock: indexedTo)
-        }
-        defer { indexRead.cancel() }
-
-        guard let (rpcHost, rpcLogs) = await capableLogs(
-            chainID: chainID, params: params, policy: policy, options: options, wait: wait,
-            range: range, upTo: indexedTo, span: headSpan
-        ) else {
-            log.warning("[chain-data] \(method, privacy: .public) chain=\(chainID) no endpoint served \(headSpan) blocks to check against Blockscout")
-            return nil
-        }
-        let indexed: [BlockscoutTransferIndex.TransferKey]
-        do {
-            indexed = try await indexRead.value
-        } catch {
-            log.warning("[chain-data] \(method, privacy: .public) chain=\(chainID) Blockscout unavailable: \(Self.safeErrorMessage(error), privacy: .public)")
-            return nil
-        }
-        let keys = rpcLogs.map { BlockscoutTransferIndex.key(rpcLog: $0, sender: sender) }
-        let rpcKeys = keys.compactMap { $0 }
-        guard rpcKeys.count == keys.count,
-              rpcKeys.allSatisfy({ $0.block >= range.fromBlock && $0.block <= indexedTo }),
-              rpcKeys.map(\.description).sorted() == indexed.map(\.description).sorted() else {
-            log.warning(
-                "[chain-data] \(method, privacy: .public) chain=\(chainID) \(rpcHost, privacy: .public) and Blockscout disagree: \(rpcLogs.count) logs vs \(indexed.count) transfers"
-            )
-            return nil
-        }
-
-        var logs = rpcLogs
-        let verifiedCount = rpcLogs.count
-        if indexedTo < range.toBlock {
-            var filter = (params.first as? [String: Any]) ?? [:]
-            filter["fromBlock"] = LogScanRange.hex(indexedTo + 1)
-            let tailParams: [Any] = [filter]
-            guard let tailRange = LogScanRange(method: method, params: tailParams, capOf: range.capOf, rank: range.rank) else { return nil }
-            let tail = await requestLogScanQuorum(
-                chainID: chainID, method: method, params: tailParams, policy: policy, options: options,
-                wait: wait, range: tailRange, verifyWithIndex: false
-            )
-            guard case .agreed(.value(let value), _) = tail, let tailLogs = value as? [Any] else {
-                log.warning("[chain-data] \(method, privacy: .public) chain=\(chainID) no quorum for the \(tailRange.span) blocks above Blockscout's index")
-                return nil
-            }
-            logs += tailLogs
-        }
-        log.info(
-            "[chain-data] \(method, privacy: .public) chain=\(chainID) \(range.span) blocks verified by \(rpcHost, privacy: .public) + Blockscout (\(verifiedCount) logs, indexed to \(indexedTo)) \(Self.millis(started.duration(to: .now)))ms"
+    /// A span a quorum has verified is never settled by one endpoint's
+    /// word. Counts the whole pool: a member quarantined for being down
+    /// does not make its span anyone's.
+    private func quorumOwns(_ range: LogScanRange, chainID: Int, policy: ChainAccessPolicy) -> Bool {
+        logRanges.quorumHasServed(
+            chainID: chainID, urls: registry.configuredRPCURLs(forChainID: chainID),
+            m: policy.effectiveQuorumM, span: range.span
         )
-        let trust = ENSTrust(
-            level: .verified,
-            method: .quorum,
-            block: ENSBlock(number: 0, hash: ""),
-            agreed: [rpcHost, BlockscoutTransferIndex.label], dissented: [],
-            queried: [rpcHost, BlockscoutTransferIndex.label],
-            k: 2, m: 2
-        )
-        return .agreed(.value(logs), trust: trust)
-    }
-
-    /// The logs for `[from, upTo]` from the first endpoint whose cap
-    /// covers it. A quorum round's lone full answer is not reused: the
-    /// capped members refuse first and end the round before it arrives.
-    private func capableLogs(
-        chainID: Int,
-        params: [Any],
-        policy: ChainAccessPolicy,
-        options: Options,
-        wait: TimeInterval,
-        range: LogScanRange,
-        upTo: Int,
-        span: Int
-    ) async -> (host: String, logs: [Any])? {
-        var filter = (params.first as? [String: Any]) ?? [:]
-        filter["toBlock"] = LogScanRange.hex(upTo)
-        guard let body = try? Self.encodeRequest(method: "eth_getLogs", params: [filter]) else { return nil }
-        let timeout = quorumBudget(policy: policy, options: options, wait: wait) ?? policy.sourceTimeout
-        for url in registry.rpcURLs(forChainID: chainID) where logRanges.servableSpan(chainID: chainID, url: url) >= span {
-            switch await callEndpoint(url, body: body, timeout: timeout, chainID: chainID, rejectNull: true) {
-            case .answer(.value(let value)):
-                logRanges.noteAnswer(chainID: chainID, url: url, span: span)
-                if let logs = value as? [Any] { return (url.hostOrAbsolute, logs) }
-            case .error(let error, _):
-                if error is CancellationError { return nil }
-                logRanges.noteFailure(chainID: chainID, url: url, range: range, error: error)
-            case .answer(.deterministic):
-                continue
-            }
-        }
-        return nil
     }
 
     static func directTrust(endpoint: URL, userConfigured: Bool) -> ENSTrust {

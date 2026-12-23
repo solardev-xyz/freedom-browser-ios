@@ -1,17 +1,17 @@
 import XCTest
 @testable import Freedom
 
-/// The Swarm node's wallet scans through the bridge: range-capped quorum
-/// rounds (desktop freedom-browser #493) and the Blockscout check for a
-/// span no quorum can serve (#484).
+/// The Swarm node's log scans through the bridge: range-capped quorum
+/// rounds (desktop freedom-browser #493), and one endpoint's answer for a
+/// wallet scan no quorum can serve (desktop #1148).
 @MainActor
 final class LogScanRoutingTests: XCTestCase {
     private var bundle: ChainStackBundle!
     private var transport: ScanTransport!
     private var router: ChainDataRouter!
     private var bridge: AntChainBridge!
-    private var indexer: IndexStub!
     private var now = Date(timeIntervalSince1970: 1_800_000_000)
+    private var seen = 0
 
     private let gnosis = AntChainBridge.chainID
     private let sender = "0x00000000000000000000000000000000000000aa"
@@ -45,39 +45,13 @@ final class LogScanRoutingTests: XCTestCase {
         func hits(_ host: String) -> Int { lock.withLock { hits.filter { $0.host == host }.count } }
     }
 
-    final class IndexStub: @unchecked Sendable {
-        var height: Int?
-        var finishedIndexingBlocks: Any = true
-        var pages: [[String: Any]] = []
-        private(set) var requests: [URL] = []
-
-        var fetch: BlockscoutTransferIndex.Fetch {
-            { [self] url, _ in
-                if url.path.hasSuffix("main-page/indexing-status") {
-                    return try JSONSerialization.data(withJSONObject: ["finished_indexing_blocks": finishedIndexingBlocks, "indexed_blocks_ratio": "1.00"])
-                }
-                requests.append(url)
-                if url.path.hasSuffix("main-page/blocks") {
-                    guard let height else { throw URLError(.badServerResponse) }
-                    return try JSONSerialization.data(withJSONObject: [["height": height], ["height": height - 1]])
-                }
-                let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-                let page = Int(query.first { $0.name == "page" }?.value ?? "0") ?? 0
-                guard page < pages.count else { throw URLError(.badServerResponse) }
-                return try JSONSerialization.data(withJSONObject: pages[page])
-            }
-        }
-    }
-
     override func setUp() async throws {
         try await super.setUp()
         bundle = try ChainStackBundle(clock: { [unowned self] in now }, orderer: { $0 })
-        bundle.chainStore.updateRPCURLs(forChainID: gnosis, ["https://full.example", "https://capped50k.example", "https://capped10k.example"])
+        bundle.chainStore.updateRPCURLs(forChainID: gnosis, ["https://full.example", "https://capped.example", "https://free.example"])
         bundle.registry.policyOverrides[gnosis] = ChainAccessPolicy.default(forChainID: gnosis)
         transport = ScanTransport()
         router = ChainDataRouter(registry: bundle.registry, transport: transport.closure, clock: { [unowned self] in now })
-        indexer = IndexStub()
-        router.transferIndex = BlockscoutTransferIndex(fetch: indexer.fetch)
         bridge = AntChainBridge(router: router)
     }
 
@@ -87,10 +61,15 @@ final class LogScanRoutingTests: XCTestCase {
         "0x" + String(repeating: "0", count: 24) + address.dropFirst(2)
     }
 
-    private func scanRequest(from: Int, to: Int, topics: [Any]? = nil) -> String {
+    private let xbzz = "0xdBF3Ea6F5beE45c02255B2c26a16F300502F68da"
+    private let transferTopic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    private let batchCreatedTopic = "0x9b088e2c89b322a3c1d81515e1c88db3d386d022926f0e2d0b9b5813b7413d58"
+
+    /// The wallet scan unless told otherwise.
+    private func scanRequest(from: Int, to: Int, address: String? = nil, topics: [Any]? = nil) -> String {
         let filter: [String: Any] = [
-            "address": "0xdBF3Ea6F5beE45c02255B2c26a16F300502F68da",
-            "topics": topics ?? [BlockscoutTransferIndex.transferTopic, padded(sender)],
+            "address": address ?? xbzz,
+            "topics": topics ?? [transferTopic, padded(sender)],
             "fromBlock": LogScanRange.hex(from),
             "toBlock": LogScanRange.hex(to),
         ]
@@ -113,26 +92,13 @@ final class LogScanRoutingTests: XCTestCase {
 
     private func rpcLog(_ t: Transfer) -> [String: Any] {
         [
-            "address": BlockscoutTransferIndex.token,
-            "topics": [BlockscoutTransferIndex.transferTopic, padded(sender), padded(t.to)],
+            "address": xbzz,
+            "topics": [transferTopic, padded(sender), padded(t.to)],
             "data": "0x" + String(repeating: "0", count: 64 - String(t.value, radix: 16).count) + String(t.value, radix: 16),
             "blockNumber": LogScanRange.hex(t.block),
             "transactionHash": t.tx,
             "logIndex": LogScanRange.hex(t.logIndex),
             "removed": false,
-        ]
-    }
-
-    private func indexItem(_ t: Transfer) -> [String: Any] {
-        [
-            "block_number": t.block,
-            "transaction_hash": t.tx.uppercased().replacingOccurrences(of: "0X", with: "0x"),
-            "log_index": t.logIndex,
-            "from": ["hash": sender],
-            "to": ["hash": t.to.uppercased().replacingOccurrences(of: "0X", with: "0x")],
-            "token": ["address_hash": "0xdBF3Ea6F5beE45c02255B2c26a16F300502F68da", "type": "ERC-20"],
-            "total": ["decimals": "16", "value": String(t.value)],
-            "type": "token_transfer",
         ]
     }
 
@@ -144,19 +110,31 @@ final class LogScanRoutingTests: XCTestCase {
         try! JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1, "error": ["code": code, "message": message]])
     }
 
-    /// Today's public Gnosis RPCs: one full-history backend, two capped.
-    private func publicEndpoints(logs: [Transfer]) {
+    /// The app's three Gnosis RPCs as measured on 2026-12-23:
+    /// `rpc.gnosischain.com` serves the whole history, publicnode 10,000
+    /// blocks (its gateway refuses above 50,000, the node behind it above
+    /// 10,000 and with another code), dRPC's free plan 100 (as HTTP 400).
+    private func publicEndpoints(logs: [Transfer], down: Set<String> = []) {
         transport.respond = { [unowned self] host, from, to in
             let span = to - from + 1
+            if down.contains(host) { return .failure(URLError(.cannotConnectToHost)) }
             switch host {
-            case "capped50k.example" where span > 50_000:
+            case "capped.example" where span > 50_000:
                 return .success(rpcError(-32701, "exceed maximum block range: 50000"))
-            case "capped10k.example" where span > 10_000:
-                return .success(rpcError(35, "ranges over 10000 blocks are not supported on free plan"))
+            case "capped.example" where span > 10_000:
+                return .success(rpcError(-32602, "Logs request reads \(span) blocks without the log index, over the maximum of 10000 per request. Use a narrower fromBlock/toBlock range or increase Receipt.MaxBlockDepth."))
+            case "free.example" where span > 100:
+                return .failure(RPCError.httpStatus(400))
             default:
                 return .success(result(logs.filter { $0.block >= from && $0.block <= to }.map(rpcLog)))
             }
         }
+    }
+
+    /// Hosts asked since the last call, in order.
+    private func asked() -> [String] {
+        defer { seen = transport.hits.count }
+        return transport.hits.dropFirst(seen).map { $0.host.replacingOccurrences(of: ".example", with: "") }.sorted()
     }
 
     private func serve(_ raw: String) async throws -> [String: Any] {
@@ -164,43 +142,182 @@ final class LogScanRoutingTests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try XCTUnwrap(served).utf8)) as? [String: Any])
     }
 
+    /// The tier that answers a scan, or nil when none does.
+    private func source(_ raw: String) async -> ChainSource? {
+        let request = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        let params = request?["params"] as? [Any] ?? []
+        return try? await router.request(
+            chainID: gnosis, method: "eth_getLogs", params: params,
+            options: AntChainBridge.logScanOptions(params: params)
+        ).source
+    }
+
     private func refusal(_ response: [String: Any]) -> (code: Int, message: String)? {
         guard let error = response["error"] as? [String: Any], let code = error["code"] as? Int else { return nil }
         return (code, error["message"] as? String ?? "")
     }
 
-    // MARK: - Range-capped quorum
+    // MARK: - The wallet scan
 
-    func testCapsAreLearnedAndAntIsToldTheWidestVerifiableSpan() async throws {
-        router.transferIndex = nil
+    func testFirstWalletScanIsOneAnswerFromTheEndpointThatServesIt() async throws {
         publicEndpoints(logs: transfers)
-        let wide = try await serve(scanRequest(from: deployBlock, to: head))
-        let reply = try XCTUnwrap(refusal(wide))
-        XCTAssertEqual(reply.code, -32005)
-        XCTAssertTrue(reply.message.contains("query exceeds max block range 50000"), reply.message)
-        XCTAssertEqual(transport.hits.count, 3, "one round; the second has no quorum left for the span")
+        let response = try await serve(scanRequest(from: deployBlock, to: head))
+        let logs = try XCTUnwrap(response["result"] as? [[String: Any]], "\(response)")
+        XCTAssertEqual(logs.map { $0["transactionHash"] as? String }, transfers.map(\.tx))
+        XCTAssertEqual(asked(), ["capped", "free", "full"], "the quorum round's answer is reused")
 
-        // Ant narrows to it: answered by the two endpoints whose caps cover it.
-        let narrow = try await serve(scanRequest(from: 20_000_000 - 100, to: 20_000_000 - 100 + 49_999))
-        XCTAssertEqual((narrow["result"] as? [Any])?.count, 1)
-        XCTAssertEqual(transport.hits(_: "capped10k.example"), 1, "a learned cap keeps the endpoint out of wider spans")
+        // Caps are known now: no quorum round for a span none can serve.
+        let again = try await serve(scanRequest(from: deployBlock, to: head))
+        XCTAssertEqual((again["result"] as? [Any])?.count, 2, "\(again)")
+        XCTAssertEqual(asked(), ["full"])
+        let tier = await source(scanRequest(from: deployBlock, to: head))
+        XCTAssertEqual(tier, .direct, "one endpoint's word is never labelled verified")
     }
 
-    func testRefusalIsAnsweredWithoutAskingAnyoneOnceCapsAreKnown() async throws {
-        router.transferIndex = nil
-        publicEndpoints(logs: [])
+    /// More than 10,000 blocks (14 hours of Gnosis) offline.
+    func testCatchUpWiderThanTheQuorumServes() async throws {
+        publicEndpoints(logs: transfers)
+        let from = transfers[1].block - 100
+        let response = try await serve(scanRequest(from: from, to: from + 39_999))
+        XCTAssertEqual((response["result"] as? [Any])?.count, 1, "\(response)")
+    }
+
+    func testSpanAQuorumServesIsVerified() async throws {
+        publicEndpoints(logs: transfers)
+        let from = transfers[1].block - 100
+        let response = try await serve(scanRequest(from: from, to: from + 4_999))
+        XCTAssertEqual((response["result"] as? [Any])?.count, 1, "\(response)")
+        XCTAssertTrue(Set(asked()).isSuperset(of: ["capped", "full"]))
+        let tier = await source(scanRequest(from: from, to: from + 4_999))
+        XCTAssertEqual(tier, .quorum)
+    }
+
+    /// One endpoint leaves a transfer out, the other lists it.
+    func testDisagreementIsNeverSettledByOneEndpoint() async throws {
+        let from = transfers[1].block - 100
+        transport.respond = { [unowned self] host, _, _ in
+            switch host {
+            case "full.example": .success(result([Any]()))
+            case "capped.example": .success(result([rpcLog(transfers[1])]))
+            default: .failure(RPCError.httpStatus(400))
+            }
+        }
+        for _ in 0..<2 {
+            let response = try await serve(scanRequest(from: from, to: from + 4_999))
+            XCTAssertNil(response["result"], "\(response)")
+        }
+    }
+
+    /// The lone endpoint left must not settle a span two have served,
+    /// also while the failed one is quarantined and out of the pool.
+    func testVerifiableSpanStaysVerifiedWhileAMemberIsDown() async throws {
+        publicEndpoints(logs: transfers)
+        let from = transfers[1].block - 100
+        let verified = try await serve(scanRequest(from: from, to: from + 4_999))
+        XCTAssertNotNil(verified["result"], "\(verified)")
+        publicEndpoints(logs: [], down: ["capped.example"])
+        for _ in 0..<2 {
+            let response = try await serve(scanRequest(from: from, to: from + 4_999))
+            XCTAssertNil(response["result"], "\(response)")
+        }
+        // A wider span was never the quorum's.
+        let wide = try await serve(scanRequest(from: deployBlock, to: head))
+        XCTAssertNotNil(wide["result"], "\(wide)")
+    }
+
+    /// A span the quorum served once, before a provider lowered its limit.
+    func testLoweredLimitGivesUpTheSpan() async throws {
+        transport.respond = { [unowned self] host, from, to in
+            host == "free.example" ? .failure(RPCError.httpStatus(400))
+                : .success(result(transfers.filter { $0.block >= from && $0.block <= to }.map(rpcLog)))
+        }
+        let from = transfers[1].block - 100
+        let before = await source(scanRequest(from: from, to: from + 39_999))
+        XCTAssertEqual(before, .quorum)
+        publicEndpoints(logs: transfers)
+        let after = await source(scanRequest(from: from, to: from + 39_999))
+        XCTAssertEqual(after, .direct)
+    }
+
+    func testFullHistoryEndpointDownNarrowsToWhatOneEndpointServes() async throws {
+        publicEndpoints(logs: transfers, down: ["full.example"])
         _ = try await serve(scanRequest(from: deployBlock, to: head))
-        let asked = transport.hits.count
-        let again = try await serve(scanRequest(from: deployBlock, to: head))
-        XCTAssertEqual(refusal(again)?.code, -32005)
-        XCTAssertEqual(transport.hits.count, asked, "no endpoint is asked for a span no quorum can serve")
+        let from = transfers[1].block - 100
+        let middle = try await serve(scanRequest(from: from, to: from + 39_999))
+        let reply = try XCTUnwrap(refusal(middle), "\(middle)")
+        XCTAssertEqual(reply.code, -32005)
+        XCTAssertTrue(reply.message.contains("query exceeds max block range 10000"), reply.message)
+        let narrow = try await serve(scanRequest(from: from, to: from + 9_999))
+        XCTAssertEqual((narrow["result"] as? [Any])?.count, 1, "\(narrow)")
+    }
+
+    func testEveryEndpointDownIsNoRangeLimit() async throws {
+        publicEndpoints(logs: transfers, down: ["full.example", "capped.example", "free.example"])
+        let response = try await serve(scanRequest(from: deployBlock, to: head))
+        let reply = try XCTUnwrap(refusal(response), "\(response)")
+        XCTAssertFalse(AntLogScanErrors.antShrinksOn(reply.message), reply.message)
+    }
+
+    // MARK: - Scans only a quorum may answer
+
+    /// The postage contract's logs, or the wallet scan where the user took
+    /// "one server" out of Gnosis's read order.
+    func testOtherScansNeverTakeOneEndpointsWord() async throws {
+        publicEndpoints(logs: transfers)
+        let batches = scanRequest(from: deployBlock, to: head, address: postage, topics: [batchCreatedTopic])
+        let response = try await serve(batches)
+        XCTAssertEqual(refusal(response)?.code, -32005, "\(response)")
+
+        bundle.registry.policyOverrides[gnosis]?.readOrder = [.quorum]
+        let wallet = try await serve(scanRequest(from: deployBlock, to: head))
+        XCTAssertEqual(refusal(wallet)?.code, -32005, "\(wallet)")
+    }
+
+    func testOnlyOneWalletsTransfersAreAWalletScan() {
+        let base: [String: Any] = ["address": xbzz, "topics": [transferTopic, padded(sender)], "fromBlock": "0x1", "toBlock": "0x2"]
+        func matches(_ change: (inout [String: Any]) -> Void) -> Bool {
+            var filter = base
+            change(&filter)
+            return AntChainBridge.isWalletScan([filter])
+        }
+        XCTAssertTrue(matches { _ in })
+        XCTAssertFalse(matches { $0["address"] = postage })
+        XCTAssertFalse(matches { $0["address"] = [xbzz] })
+        XCTAssertFalse(matches { $0["topics"] = [transferTopic] })
+        XCTAssertFalse(matches { $0["topics"] = [transferTopic, NSNull()] })
+        XCTAssertFalse(matches { $0["topics"] = [transferTopic, NSNull(), padded(sender)] })
+        XCTAssertFalse(matches { $0["topics"] = [batchCreatedTopic, padded(sender)] })
+        XCTAssertFalse(matches { $0["topics"] = [transferTopic, "0x" + String(repeating: "f", count: 64)] })
+        XCTAssertFalse(matches { $0["toBlock"] = "latest" })
+        XCTAssertFalse(matches { $0["fromBlock"] = nil })
+        XCTAssertFalse(AntChainBridge.isWalletScan([]))
+    }
+
+    func testCapsAreLearnedAndAntIsToldTheWidestVerifiableSpan() async throws {
+        bundle.registry.policyOverrides[gnosis]?.readOrder = [.quorum]
+        publicEndpoints(logs: transfers)
+        let wide = try await serve(scanRequest(from: deployBlock, to: head))
+        XCTAssertTrue(refusal(wide)?.message.contains("query exceeds max block range 50000") == true, "\(wide)")
+        XCTAssertEqual(asked(), ["capped", "free", "full"])
+
+        // The node behind the gateway names its own, smaller cap.
+        let from = transfers[0].block - 100
+        let middle = try await serve(scanRequest(from: from, to: from + 49_999))
+        XCTAssertTrue(refusal(middle)?.message.contains("query exceeds max block range 10000") == true, "\(middle)")
+        _ = asked()
+
+        let refused = try await serve(scanRequest(from: from, to: from + 24_999))
+        XCTAssertEqual(refusal(refused)?.code, -32005)
+        XCTAssertEqual(asked(), [], "no endpoint is asked for a span no quorum can serve")
+
+        let narrow = try await serve(scanRequest(from: from, to: from + 9_999))
+        XCTAssertEqual((narrow["result"] as? [Any])?.count, 1, "\(narrow)")
     }
 
     func testLearnedCapExpires() async throws {
-        router.transferIndex = nil
         publicEndpoints(logs: [])
         _ = try await serve(scanRequest(from: deployBlock, to: head))
-        let capped = try XCTUnwrap(URL(string: "https://capped50k.example"))
+        let capped = try XCTUnwrap(URL(string: "https://capped.example"))
         XCTAssertEqual(router.logRanges.servableSpan(chainID: gnosis, url: capped), 50_000)
         now += LogRangeMemory.capTTL + 1
         XCTAssertEqual(router.logRanges.servableSpan(chainID: gnosis, url: capped), .max)
@@ -221,129 +338,5 @@ final class LogScanRoutingTests: XCTestCase {
         XCTAssertEqual(memory.servableSpan(chainID: gnosis, url: url), .max)
         memory.noteFailure(chainID: gnosis, url: url, range: range, error: WalletRPC.Error.rpc(code: -32005, message: "limit exceeded"))
         XCTAssertNil(memory.entry(chainID: gnosis, url: url)?.refusedFrom, "a reply that may be a throttle is not learned from")
-    }
-
-    // MARK: - Blockscout
-
-    func testIndexVerifiesTheWideScanInOneRequest() async throws {
-        publicEndpoints(logs: transfers)
-        indexer.height = head + 64
-        indexer.pages = [["items": transfers.map(indexItem), "next_page_params": NSNull()]]
-        let response = try await serve(scanRequest(from: deployBlock, to: head))
-        let logs = try XCTUnwrap(response["result"] as? [[String: Any]], "\(response)")
-        XCTAssertEqual(logs.map { $0["transactionHash"] as? String }, transfers.map(\.tx))
-        let full = transport.hits.filter { $0.host == "full.example" }
-        XCTAssertEqual(full.map(\.to), [head, head], "the quorum round, then the check up to Blockscout's height")
-    }
-
-    func testIndexReadsEveryPage() async throws {
-        publicEndpoints(logs: transfers)
-        indexer.height = head + 64
-        indexer.pages = [
-            ["items": [indexItem(transfers[1])], "next_page_params": ["page": 1, "block_number": transfers[1].block]],
-            ["items": [indexItem(transfers[0])], "next_page_params": NSNull()],
-        ]
-        let response = try await serve(scanRequest(from: deployBlock, to: head))
-        XCTAssertEqual((response["result"] as? [Any])?.count, 2, "\(response)")
-        XCTAssertEqual(indexer.requests.count, 3)
-    }
-
-    func testDisagreementRefusesTheWideSpan() async throws {
-        publicEndpoints(logs: transfers)
-        indexer.height = head + 64
-        indexer.pages = [["items": [indexItem(transfers[0])], "next_page_params": NSNull()]]
-        let response = try await serve(scanRequest(from: deployBlock, to: head))
-        XCTAssertNil(response["result"])
-        XCTAssertTrue(refusal(response)?.message.contains("query exceeds max block range 50000") == true, "\(response)")
-    }
-
-    func testAnAmountMismatchIsADisagreement() async throws {
-        publicEndpoints(logs: transfers)
-        indexer.height = head + 64
-        var wrong = indexItem(transfers[0])
-        wrong["total"] = ["decimals": "16", "value": "999"]
-        indexer.pages = [["items": [wrong, indexItem(transfers[1])], "next_page_params": NSNull()]]
-        let response = try await serve(scanRequest(from: deployBlock, to: head))
-        XCTAssertEqual(refusal(response)?.code, -32005)
-    }
-
-    func testIndexDownRefusesAtOnce() async throws {
-        publicEndpoints(logs: transfers)
-        indexer.height = nil
-        let response = try await serve(scanRequest(from: deployBlock, to: head))
-        XCTAssertEqual(refusal(response)?.code, -32005)
-        XCTAssertTrue(refusal(response)?.message.contains("50000") == true)
-    }
-
-    func testIndexStillBackFillingIsUnavailable() async throws {
-        publicEndpoints(logs: transfers)
-        indexer.height = head + 64
-        indexer.pages = [["items": transfers.map(indexItem), "next_page_params": NSNull()]]
-        for state: Any in [false, "true", NSNull()] {
-            indexer.finishedIndexingBlocks = state
-            let response = try await serve(scanRequest(from: deployBlock, to: head))
-            XCTAssertEqual(refusal(response)?.code, -32005, "finished_indexing_blocks: \(state)")
-        }
-    }
-
-    func testIndexSwitchedOffIsNeverAsked() async throws {
-        publicEndpoints(logs: transfers)
-        indexer.height = head + 64
-        router.transferIndex?.isEnabled = { false }
-        let response = try await serve(scanRequest(from: deployBlock, to: head))
-        XCTAssertEqual(refusal(response)?.code, -32005)
-        XCTAssertTrue(indexer.requests.isEmpty)
-    }
-
-    func testTailAboveTheIndexGoesThroughTheQuorum() async throws {
-        let late = Transfer(block: head - 10, tx: "0x" + String(repeating: "3", count: 64), logIndex: 0, to: postage, value: 7)
-        publicEndpoints(logs: transfers + [late])
-        indexer.height = head - 20
-        // Blockscout has not indexed the late transfer yet.
-        indexer.pages = [["items": transfers.map(indexItem), "next_page_params": NSNull()]]
-        let response = try await serve(scanRequest(from: deployBlock, to: head))
-        let logs = try XCTUnwrap(response["result"] as? [[String: Any]], "\(response)")
-        XCTAssertEqual(logs.map { $0["transactionHash"] as? String }, (transfers + [late]).map(\.tx))
-        let tail = transport.hits.filter { $0.from == head - 20 - 64 + 1 }
-        XCTAssertGreaterThanOrEqual(tail.count, 2, "the tail is verified by a quorum")
-    }
-
-    func testAnotherSenderInTheIndexIsADisagreement() async throws {
-        publicEndpoints(logs: transfers)
-        indexer.height = head + 64
-        var foreign = indexItem(transfers[0])
-        foreign["from"] = ["hash": "0x00000000000000000000000000000000000000bb"]
-        indexer.pages = [["items": [foreign, indexItem(transfers[1])], "next_page_params": NSNull()]]
-        let response = try await serve(scanRequest(from: deployBlock, to: head))
-        XCTAssertEqual(refusal(response)?.code, -32005)
-    }
-
-    func testOnlyTheWalletScanShapeIsChecked() async throws {
-        publicEndpoints(logs: transfers)
-        indexer.height = head + 64
-        indexer.pages = [["items": transfers.map(indexItem), "next_page_params": NSNull()]]
-        let toTopic: [Any] = [BlockscoutTransferIndex.transferTopic, NSNull(), padded(sender)]
-        let response = try await serve(scanRequest(from: deployBlock, to: head, topics: toTopic))
-        XCTAssertEqual(refusal(response)?.code, -32005)
-        XCTAssertTrue(indexer.requests.isEmpty)
-    }
-
-    func testEligibility() {
-        let base: [String: Any] = [
-            "address": "0xdBF3Ea6F5beE45c02255B2c26a16F300502F68da",
-            "topics": [BlockscoutTransferIndex.transferTopic, padded(sender)],
-            "fromBlock": "0x1", "toBlock": "0x2",
-        ]
-        XCTAssertEqual(BlockscoutTransferIndex.eligibleSender(chainID: 100, params: [base]), sender)
-        XCTAssertNil(BlockscoutTransferIndex.eligibleSender(chainID: 1, params: [base]))
-        var other = base
-        other["address"] = ["0xdBF3Ea6F5beE45c02255B2c26a16F300502F68da"]
-        XCTAssertNil(BlockscoutTransferIndex.eligibleSender(chainID: 100, params: [other]), "an address list is not the scan")
-        other = base
-        other["blockHash"] = "0xabc"
-        XCTAssertNil(BlockscoutTransferIndex.eligibleSender(chainID: 100, params: [other]))
-        other = base
-        other["topics"] = [BlockscoutTransferIndex.transferTopic, "0x" + String(repeating: "f", count: 64)]
-        XCTAssertNil(BlockscoutTransferIndex.eligibleSender(chainID: 100, params: [other]), "not a left-padded address")
     }
 }
