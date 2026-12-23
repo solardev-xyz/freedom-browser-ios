@@ -304,8 +304,10 @@ final class BrowserTab {
     /// What the page was opened by. The scheme handlers serve the page from
     /// the same answer `currentTrust` is about.
     @ObservationIgnored fileprivate let pageName: PageName
-    /// Back or Forward is on its way to a page opened by its name.
-    @ObservationIgnored private var isComingBack = false
+    /// The visit `pendingGate` waits with: one to load if the user wants it,
+    /// or that of a page that came back, with the gate over it.
+    @ObservationIgnored private var gatedVisit: PageName.Visit?
+    private var isGateOverPage: Bool { gatedVisit != nil && gatedVisit === pageName.visit }
     @ObservationIgnored private let settings: SettingsStore
     @ObservationIgnored private let adblock: AdblockService
     @ObservationIgnored private let ipfs: IPFSNode
@@ -720,78 +722,104 @@ final class BrowserTab {
         return disposition.hasPrefix("attachment")
     }
 
-    /// The ENS name a history entry is backed by, or nil for a plain
-    /// web/hash entry: `bzz://name.eth/…`, `ipfs://name.eth/…`,
-    /// `ipns://name.eth/…` and the `ens://` form all classify as `.ens`.
-    static func ensNameToReverify(_ url: URL) -> String? {
-        BrowserURL.classify(url)?.name
+    /// WebKit is about to put another page in place of the one that is
+    /// shown, which isn't where Back or Forward lead.
+    fileprivate func pageGoes(to url: URL) {
+        if expectingErrorPageLoad { pageName.goesElsewhere() } else { pageName.goes(to: url) }
+        showVerdict()
     }
 
-    /// Desktop #86: Back/Forward restored an ENS-backed page. Re-run
-    /// resolution under the current verification settings (the resolver's
-    /// own cache applies — this is not a hard reload) and let the fresh
-    /// verdict drive the shield and the gates:
-    /// - verified / unverified-and-allowed → shield updated in place;
-    /// - unverified while "Block unverified" is on → the same interstitial
-    ///   a fresh visit gets, over the restored page; "Continue once"
-    ///   keeps the page and sets the shield;
-    /// - conflict / anchor disagreement → the red gate, no bypass;
-    /// - resolution failure → no verdict (shield withheld), page stays;
-    ///   the address bar keeps the entry, nothing claims verification.
-    /// Nothing here changes the history stack. A page whose name leads to
-    /// other content now is loaded again (`reloadIfAnother`).
-    func reverifyTrust(name: String, restored url: URL) {
-        hasNavigated = true
-        isComingBack = true
+    /// Back or Forward (desktop #86). A page that was opened by a name keeps
+    /// its place in the history, but not the verdict of the first visit: the
+    /// name is looked up again under the current settings, and once the page
+    /// and the answer are both there, `judgePage` says what follows.
+    fileprivate func pageGoesBack(to url: URL) {
         activeResolveTask?.cancel()
-        // The old verdict must not survive the traversal, even for the
-        // seconds the re-check takes.
         pendingGate = nil
-        currentTrust = nil
+        gatedVisit = nil
         ensStatus = .idle
-        activeResolveTask = Task { [weak self] in
-            guard let self else { return }
-            let result: ENSResolvedContent
-            do {
-                // A name that publishes a website elsewhere now says nothing
-                // about the page that is shown.
-                guard case .content(let content) = try await pageName.open(name) else { return }
-                result = content
-            } catch ENSResolutionError.conflict(let groups, let trust) {
-                if Task.isCancelled { return }
-                pendingGate = .conflict(groups: groups, trust: trust)
-                return
-            } catch ENSResolutionError.anchorDisagreement(let largest, let total, let threshold) {
-                if Task.isCancelled { return }
-                pendingGate = .anchorDisagreement(largestBucketSize: largest, total: total, threshold: threshold)
-                return
-            } catch {
-                if Task.isCancelled { return }
-                tabLog.notice("[ens] re-verify on history nav failed for \(name, privacy: .public): \(ENSErrorFormatting.describe(error), privacy: .public)")
-                return
-            }
-            if Task.isCancelled { return }
-            if result.trust.level == .unverified, settings.blockUnverifiedEns {
-                pendingGate = .unverifiedUntrusted(url: url, trust: result.trust)
-                return
-            }
-            currentTrust = result.trust
-            reloadIfAnother()
+        defer { showVerdict() }
+        guard let name = pageName.name(returningTo: url, in: webView) ?? BrowserURL.classify(url)?.name else {
+            return pageName.goesElsewhere()
+        }
+        hasNavigated = true
+        let visit = pageName.lookUp(name)
+        pageName.goesBack(to: visit, in: webView)
+        Task { [weak self] in
+            await visit.result()
+            self?.judgePage()
         }
     }
 
-    fileprivate func namedPageDidCommit() {
-        pageName.note(webView, isNewPage: true)
-        isComingBack = false
-        reloadIfAnother()
+    fileprivate func pageDidCommit() {
+        if isGateOverPage {
+            // That page is gone.
+            pendingGate = nil
+            gatedVisit = nil
+        }
+        pageName.arrives(in: webView)
+        judgePage()
+        showVerdict()
     }
 
-    /// WebKit can bring a page back as it was left, and its name may lead
-    /// elsewhere now. The shield is about the new answer, so that is what
-    /// has to be shown.
-    private func reloadIfAnother() {
-        guard !isComingBack, currentTrust != nil, pageName.mustLoadAgain(in: webView) else { return }
-        webView.reload()
+    fileprivate func pageDidFail(_ navigation: WKNavigation?) {
+        guard pageName.stays(after: navigation) else { return }
+        judgePage()
+        showVerdict()
+    }
+
+    /// The shield is about the page the address bar names. While a name is
+    /// looked up or a gate is up, that isn't the one that is shown.
+    private func showVerdict() {
+        guard currentOnchain == nil else { return }
+        currentTrust = pendingGate == nil && ensStatus == .idle ? pageName.verdict : nil
+    }
+
+    /// A page came back, and its name has been looked up again:
+    /// - the same content, verified or allowed → the shield says so;
+    /// - unverified while "Block unverified" is on → the same gate a fresh
+    ///   visit gets, over the page;
+    /// - other content → the page is loaded again, since WebKit may have
+    ///   brought it back as it was left;
+    /// - another transport → the gate a typed `bzz://name.eth` gets;
+    /// - conflict / anchor disagreement → the red gate, no bypass;
+    /// - no answer, or a website elsewhere → nothing says that it is
+    ///   verified, and the page stays.
+    /// Nothing here changes the history.
+    private func judgePage() {
+        guard !pageName.isLeaving, let url = webView.url,
+              let visit = pageName.visit, visit.verdict == nil, let outcome = visit.outcome else { return }
+        defer { showVerdict() }
+        func ask(_ gate: Gate) {
+            pendingGate = gate
+            gatedVisit = visit
+        }
+        switch outcome {
+        case .success(.web): break
+        case .failure(ENSResolutionError.conflict(let groups, let trust)):
+            ask(.conflict(groups: groups, trust: trust))
+        case .failure(ENSResolutionError.anchorDisagreement(let largest, let total, let threshold)):
+            ask(.anchorDisagreement(largestBucketSize: largest, total: total, threshold: threshold))
+        case .failure(let error):
+            tabLog.notice("[ens] re-verify on history nav failed for \(visit.name, privacy: .private): \(ENSErrorFormatting.describe(error), privacy: .private)")
+        case .success(.content(let content)):
+            guard visit.covers(url) else {
+                if url.nameHost == visit.name, let codec = BrowserURL.assertedCodec(url), codec != content.codec {
+                    ask(.codecMismatch(
+                        name: visit.name, path: BrowserURL.extractTail(url), requested: codec, resolved: content.codec
+                    ))
+                }
+                return
+            }
+            if content.trust.level == .unverified, settings.blockUnverifiedEns, !visit.isWanted {
+                ask(.unverifiedUntrusted(url: url, trust: content.trust))
+            } else if pageName.isCurrent {
+                visit.verdict = content.trust
+            } else if !visit.isLoadedAgain {
+                visit.isLoadedAgain = true
+                webView.reload()
+            }
+        }
     }
 
     func navigate(to browserURL: BrowserURL) {
@@ -1077,20 +1105,23 @@ final class BrowserTab {
     }
 
     private func loadInWebView(_ url: URL) {
-        isLoadingItself = true
         adblock.updateURL(url, for: contentController)
         webView.load(URLRequest(url: url))
     }
 
-    /// Set from the tab's own `load` until WebKit asks about it.
-    @ObservationIgnored private var isLoadingItself = false
+    /// Loads what a name leads to, which the user may see.
+    private func load(_ visit: PageName.Visit, at url: URL) {
+        visit.verdict = visit.content?.trust
+        pageName.bring(visit)
+        showVerdict()
+        loadInWebView(url)
+    }
 
     /// Whether a page, by script, is sending the tab to a name nobody has
     /// looked up: `location = "bzz://other.eth"`, or a new pop-up's first
     /// page. The tab's own loads and the open page's have an answer.
     fileprivate func isSent(to url: URL) -> Bool {
-        defer { isLoadingItself = false }
-        return !isLoadingItself && !expectingErrorPageLoad && !pageName.contains(url)
+        !expectingErrorPageLoad && !pageName.covers(url)
     }
 
     /// Kicks off a Rust-side preload for `ipfs://` / `ipns://`
@@ -1198,7 +1229,7 @@ final class BrowserTab {
     }
 
     private func resetENSState() {
-        pageName.leave()
+        gatedVisit = nil
         ensStatus = .idle
         currentTrust = nil
         currentOnchain = nil
@@ -1210,14 +1241,20 @@ final class BrowserTab {
     /// anchorDisagreement gates deliberately don't expose this.
     func continuePastGate() {
         switch pendingGate {
-        case .unverifiedUntrusted(let url, let trust):
+        case .unverifiedUntrusted(let url, _):
+            guard let visit = gatedVisit else { return }
+            // To load a page that came back like a new one would put it into
+            // the history twice.
+            let isShown = isGateOverPage
             pendingGate = nil
+            gatedVisit = nil
             ensStatus = .idle
-            currentTrust = trust
-            // A gate raised by a history re-verification sits over the
-            // restored page, which is already showing: reloading it would
-            // push a duplicate history entry. Only load what isn't there.
-            if webView.url != url { loadInWebView(url) } else { reloadIfAnother() }
+            if isShown {
+                visit.isWanted = true
+                judgePage()
+            } else {
+                load(visit, at: url)
+            }
         case .unverifiedOnchain(let document, let url):
             // Remembered for this chain + contract + exact hash for the
             // rest of the process; different bytes warn again.
@@ -1226,8 +1263,7 @@ final class BrowserTab {
             ensStatus = .idle
             loadOnchain(document, url: url)
         case .codecMismatch(let name, let path, _, _):
-            pendingGate = nil
-            navigate(to: .ens(name: name, path: path, codec: nil))
+            navigate(to: TezosDomains.isName(name) ? .tez(name: name, path: path) : .ens(name: name, path: path, codec: nil))
         case .conflict, .anchorDisagreement, .conflictOnchain, nil:
             return
         }
@@ -1243,14 +1279,16 @@ final class BrowserTab {
     }
 
     func dismissGate() {
-        // Gated ENS state belongs to the rejected navigation — clear it
-        // before restoring the prior page so the address bar reflects
-        // what's actually on screen (whether that's the prior webview
-        // content or the home page).
+        // The address bar goes back to what is on screen: the page the
+        // user was on, the one before a page that came back and is refused,
+        // or the home page.
+        let isOverPage = isGateOverPage
         pendingGate = nil
+        gatedVisit = nil
         ensStatus = .idle
-        currentTrust = nil
-        pageName.leave()
+        showVerdict()
+        // The page that is shown may be waiting for an answer of its own.
+        if !isOverPage, webView.backForwardList.currentItem != nil { return judgePage() }
         if webView.canGoBack {
             webView.goBack()
         } else {
@@ -1335,6 +1373,9 @@ final class BrowserTab {
         // scheme — to `.ens(name:, path:)` so the path survives the
         // re-resolve. Without `classify`, `bzz://vitalik.eth/blog`
         // would lose `/blog` on pull-to-refresh.
+        if let url, let name = pageName.name(behind: url) {
+            return navigate(to: .ens(name: name, path: BrowserURL.extractTail(url), codec: nil))
+        }
         switch url.flatMap(BrowserURL.classify) {
         case .ens(_, _, _)?, .tez(_, _)?, .onchain(_, _)?:
             // Onchain apps re-fetch `html()` too, so a redeployed
@@ -1405,8 +1446,9 @@ final class BrowserTab {
         defer { if !handedToWebView { endRefreshing() } }
 
         let result: ENSResolvedContent
+        let visit = pageName.lookUp(name)
         do {
-            switch try await pageName.open(name) {
+            switch try await visit.resolution() {
             case .content(let content):
                 result = content
             case .web(let target, _):
@@ -1414,7 +1456,6 @@ final class BrowserTab {
                 // directly, as desktop does; the page is ordinary web.
                 if Task.isCancelled { return }
                 ensStatus = .idle
-                currentTrust = nil
                 handedToWebView = true
                 loadInWebView(target)
                 return
@@ -1449,17 +1490,15 @@ final class BrowserTab {
         }
         let finalURL = Self.appendingPath(path, to: result.uri)
         if result.trust.level == .unverified, settings.blockUnverifiedEns {
-            // Withhold the webview load until the user opts in. Also
-            // withhold currentTrust — the shield shouldn't claim
-            // anything yet. continuePastGate sets it when the user proceeds.
+            // Withhold the load, and the shield, until the user opts in.
             ensStatus = .idle
+            gatedVisit = visit
             pendingGate = .unverifiedUntrusted(url: finalURL, trust: result.trust)
             return
         }
         ensStatus = .idle
-        currentTrust = result.trust
         handedToWebView = true
-        loadInWebView(finalURL)
+        load(visit, at: finalURL)
     }
 
     /// Reattach the source URL's path/query/fragment (captured by
@@ -1519,7 +1558,7 @@ final class BrowserTab {
             MainActor.assumeIsolated {
                 guard let self, self.url != wv.url else { return }
                 self.url = wv.url
-                self.pageName.note(wv, isNewPage: false)
+                self.pageName.moves(in: wv)
                 // Redundant for `loadInWebView`-initiated loads (host already
                 // matches and updateURL early-returns); required for
                 // redirects, anchor clicks, and pushState.
@@ -1529,12 +1568,8 @@ final class BrowserTab {
                 // shield claiming the new page was fetched from chain.
                 if wv.url?.scheme?.lowercased() != OnchainAppRef.scheme, self.currentOnchain != nil {
                     self.currentOnchain = nil
-                    self.currentTrust = nil
                     self.chainPin.chainID = nil
-                }
-                // Likewise for a page opened by its name.
-                if self.currentOnchain == nil, self.currentTrust != nil, !self.pageName.contains(wv.url) {
-                    self.currentTrust = nil
+                    self.showVerdict()
                 }
             }
         })
@@ -2019,29 +2054,29 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
             MainActor.assumeIsolated { owner?.requestExternalOpen(url) }
             return
         }
-        if let url = navigationAction.request.url,
-           navigationAction.targetFrame?.isMainFrame == true,
+        let type = navigationAction.navigationType
+        let page = navigationAction.targetFrame?.isMainFrame == true ? navigationAction.request.url : nil
+        if let url = page,
            !Self.isSameDocumentFragmentNav(target: url, current: webView.url),
            let browserURL = BrowserURL.classify(url),
            browserURL.isName,
-           Self.shouldInterceptForENS(navigationAction.navigationType)
-           || navigationAction.navigationType == .other && MainActor.assumeIsolated({ owner?.isSent(to: url) == true })
+           type == .linkActivated
+           || (type == .other || type == .reload) && MainActor.assumeIsolated({ owner?.isSent(to: url) == true })
         {
             decisionHandler(.cancel)
             MainActor.assumeIsolated { owner?.navigate(to: browserURL) }
             return
         }
-        // Back/Forward onto an ENS-backed entry (desktop #86): keep
-        // WebKit's history traversal — the entry is restored, not
-        // re-navigated — but never restore the verdict from the first
-        // visit. The name is re-verified under the current settings and
-        // the shield and gates follow the fresh result.
-        if let url = navigationAction.request.url,
-           navigationAction.targetFrame?.isMainFrame == true,
-           navigationAction.navigationType == .backForward,
-           let name = BrowserTab.ensNameToReverify(url)
-        {
-            MainActor.assumeIsolated { owner?.reverifyTrust(name: name, restored: url) }
+        if let url = page {
+            MainActor.assumeIsolated {
+                if type == .backForward {
+                    owner?.pageGoesBack(to: url)
+                } else if type == .reload
+                    || !Self.isSameDocumentFragmentNav(target: url, current: webView.backForwardList.currentItem?.url)
+                {
+                    owner?.pageGoes(to: url)
+                }
+            }
         }
         // Contract-hosted apps: any main-frame `web3:` load the tab
         // hasn't fetched and staged goes through `navigate(to:)` so it
@@ -2075,29 +2110,6 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
             }
         }
         decisionHandler(.allow)
-    }
-
-    /// True for navigations that originated outside `BrowserTab` and
-    /// should be re-routed through the ENS pipeline. `.other` covers
-    /// our own `loadInWebView` (the resolved URL coming back through
-    /// the policy hook) — re-intercepting it would loop, so
-    /// `BrowserTab.isSent(to:)` tells those from a script's. `.reload`
-    /// has its own ENS-aware path in `BrowserTab.reload()`; `.backForward`
-    /// restores an already-loaded entry and must not be re-navigated (that
-    /// would grow the history stack) — its verdict is refreshed in place
-    /// by `reverifyTrust` instead (desktop #86).
-    /// `.formSubmitted` / `.formResubmitted` are excluded because
-    /// re-issuing the navigation through `webView.load(URLRequest(url:))`
-    /// downgrades the POST to a GET and silently drops the form body —
-    /// preserving form semantics outweighs the trust-gate coverage for
-    /// the rare ENS-host POST.
-    private static func shouldInterceptForENS(_ type: WKNavigationType) -> Bool {
-        switch type {
-        case .linkActivated: return true
-        case .formSubmitted, .formResubmitted: return false
-        case .backForward, .reload, .other: return false
-        @unknown default: return false
-        }
     }
 
     /// True when `target` differs from `current` only in its fragment
@@ -2153,7 +2165,7 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
         // The page's look (theme color, bottom chrome mode) changes at
         // commit, when the next page replaces this one (`didCommit`).
         MainActor.assumeIsolated {
-            owner?.pageName.expectPage()
+            owner?.pageName.starts(navigation)
             owner?.noteNavigationStarted()
             // A page that navigates (or is navigated away) no longer waits for its dialog.
             owner?.cancelDialog()
@@ -2181,7 +2193,7 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
             // that never commits (a download, a cancel) leaves the page.
             owner?.swarmBridge?.documentDidCommit()
             owner?.applySurfaceForCommittedPage()
-            owner?.namedPageDidCommit()
+            owner?.pageDidCommit()
         }
     }
 
@@ -2216,6 +2228,7 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
     ) {
         MainActor.assumeIsolated {
             owner?.tearDownActiveIpfsNavigation()
+            owner?.pageDidFail(navigation)
             owner?.presentLoadFailure(error)
         }
     }

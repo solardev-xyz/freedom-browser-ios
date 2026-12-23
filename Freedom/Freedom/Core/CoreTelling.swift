@@ -48,4 +48,14 @@ nonisolated extension Task where Failure == any Error {
         for try await value in values { return value }
         throw Swift.CancellationError()
     }
+
+    /// The same for work nobody else waits for: it is cancelled when the
+    /// wait ends.
+    static func value(
+        by deadline: ContinuousClock.Instant, of work: @escaping @Sendable () async throws -> Success
+    ) async throws -> Success {
+        let task = Task { try await work() }
+        defer { task.cancel() }
+        return try await task.value(by: deadline)
+    }
 }

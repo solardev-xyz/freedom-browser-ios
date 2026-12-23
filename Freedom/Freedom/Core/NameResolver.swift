@@ -250,8 +250,10 @@ final class NameResolver: ENSResolving {
         let message = message ?? "the answer can't be read"
         // It only knows that no gateway answered, not that the user doesn't
         // want any asked.
-        if !settings.enableCcipRead, message.contains("CCIP gateways") { return .notFound(.ccipDisabled) }
-        return .failed(message)
+        guard !settings.enableCcipRead else { return .failed(message) }
+        if message.contains("CCIP gateways") { return .notFound(.ccipDisabled) }
+        // From one server alone, the engine doesn't even say that.
+        return .failed("\(message). It may need an offchain gateway (CCIP-Read), which is off in Settings → Advanced")
     }
 
     /// Every answer that is used says how sure it is.

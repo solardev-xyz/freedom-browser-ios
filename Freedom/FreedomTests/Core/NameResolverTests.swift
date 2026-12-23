@@ -115,7 +115,7 @@ final class NameResolverTests: XCTestCase {
         let naming = naming { [stack] in
             let configured = NameResolver.configuration(settings: stack!.settings, chains: stack!.chainStore, endpoints: $0)
             // More of them than the engine takes.
-            return stack!.settings.ensQuorumK == 65 ? (configured.0.with(count: 65), [:]) : configured
+            return stack!.settings.ensQuorumK == 65 ? (configured.0.with(count: 65), [.names: []]) : configured
         }
         _ = try await lookup("one.eth", naming)
         let before = stack.settings.ensQuorumK
@@ -129,6 +129,29 @@ final class NameResolverTests: XCTestCase {
         XCTAssertEqual(after.type, "ok")
         let same = try await runtime.run()
         XCTAssertTrue(same === run)
+    }
+
+    /// Neither may the engine keep what came through a gateway, because it
+    /// couldn't be told in between.
+    func testGatewaysAreForgottenThoughAChangeDidNotArrive() async throws {
+        network.scenario = "ccip-fast-gateway"
+        use(["https://a.example"])
+        let naming = naming { [stack] in
+            let configured = NameResolver.configuration(settings: stack!.settings, chains: stack!.chainStore, endpoints: $0)
+            return stack!.settings.ensQuorumK == 65 ? (configured.0.with(count: 65), [.names: []]) : configured
+        }
+        let first = try await lookup("vitalik.eth", naming)
+        XCTAssertEqual(first.type, "ok")
+        let before = stack.settings.ensQuorumK
+        stack.settings.ensQuorumK = 65
+        _ = try? await lookup("two.eth", naming)
+        stack.settings.ensQuorumK = before
+        stack.settings.enableCcipRead = false
+        network.asked.withLock { $0 = [] }
+        let second = try? await lookup("vitalik.eth", naming)
+        XCTAssertNotEqual(second?.type, "ok")
+        XCTAssertNotEqual(network.asked.withLock(\.self), [])
+        XCTAssertEqual(network.gateways.withLock(\.count), 1)
     }
 
     // MARK: - Where a page is
@@ -195,6 +218,15 @@ final class NameResolverTests: XCTestCase {
             XCTFail("found")
         } catch ENSResolutionError.notFound(.ccipDisabled) {}
         XCTAssertEqual(network.gateways.withLock(\.count), 1)
+
+        // From one server alone, the engine doesn't say what was missing.
+        use([], own: "https://own.example")
+        do {
+            _ = try await resolver.resolveContent("vitalik.eth")
+            XCTFail("found")
+        } catch ENSResolutionError.failed(let message) { XCTAssertTrue(message.contains("CCIP-Read"), message) }
+        XCTAssertEqual(network.gateways.withLock(\.count), 1)
+        use(["https://a.example"])
 
         // Another failure keeps its own reason.
         network.scenario = "none"

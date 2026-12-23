@@ -319,11 +319,11 @@ nonisolated private struct TrustOutcome: Equatable, CustomStringConvertible {
     var description: String { "\(level) by \(method) of \(system) at \(block), \(agreed) not \(dissented) of \(queried), \(quorum)" }
 
     /// Of servers with the same answer, those that were first agree. Which
-    /// they are says nothing.
+    /// they are says nothing where the answer names all that were asked.
     static func == (a: Self, b: Self) -> Bool {
         a.level == b.level && a.method == b.method && a.system == b.system && a.block == b.block && a.quorum == b.quorum
             && a.queried == b.queried && a.dissented == b.dissented && a.agreed.count == b.agreed.count
-            && (a.queried.isEmpty || Set(a.agreed).isSubset(of: a.queried))
+            && (a.queried.isEmpty ? a.agreed == b.agreed : Set(a.agreed).isSubset(of: a.queried))
     }
 
     init(_ trust: ENSTrust, _ host: (String) -> String) {

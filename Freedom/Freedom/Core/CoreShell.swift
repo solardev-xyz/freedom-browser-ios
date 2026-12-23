@@ -45,22 +45,26 @@ final class CoreShell {
         [
             "shell.rpc": { [http] request in
                 let ask: RPCAsk = try request.params()
-                guard endpoints.isCurrent(ask.generations), let server = endpoints.url(ask.endpoint, for: .names) else {
+                guard endpoints.isCurrent(ask.generations, in: \.ens),
+                      let server = endpoints.url(ask.endpoint, for: .names) else {
                     throw CoreRefusal.staleGeneration
                 }
                 return try await http.rpc(server, ask.body)
             },
             "shell.tezos": { [http] request in
                 let ask: TezosAsk = try request.params()
-                guard endpoints.isCurrent(ask.generations), let server = endpoints.url(ask.endpoint, for: .tezos) else {
+                guard endpoints.isCurrent(ask.generations, in: \.tezos),
+                      let server = endpoints.url(ask.endpoint, for: .tezos) else {
                     throw CoreRefusal.staleGeneration
                 }
                 return try await http.tezos(server, path: ask.path, post: ask.method == "POST" ? ask.body ?? "" : nil)
             },
             "shell.gateway": { [weak self, gateway] request in
                 let ask: GatewayAsk = try request.params()
-                guard endpoints.isCurrent(ask.generations) else { throw CoreRefusal.staleGeneration }
                 guard await self?.settings.enableCcipRead == true else { throw CoreRefusal.refused }
+                // Last, as the engine may have changed its mind meanwhile.
+                try Task.checkCancellation()
+                guard endpoints.isCurrent(ask.generations, in: \.ens) else { throw CoreRefusal.staleGeneration }
                 let answer = try await gateway(
                     ask.url, ask.method == "POST" ? Data((ask.body ?? "").utf8) : nil, CoreHTTP.maxNameAnswer
                 )
@@ -71,16 +75,16 @@ final class CoreShell {
             "shell.verified": { [weak self] request in
                 let ask: ProvenAsk = try request.params()
                 guard ask.myotis == "call", let self else { return Proven.failure("invalid_argument") }
-                return await self.prove(ask, for: endpoints)
+                return try await self.prove(ask, for: endpoints)
             },
             // Only a head start for a page's content. The app has none.
             "shell.prefetch": { _ in CoreSession.Nothing() },
         ]
     }
 
-    private func prove(_ ask: ProvenAsk, for endpoints: CoreEndpoints) async -> Proven {
+    private func prove(_ ask: ProvenAsk, for endpoints: CoreEndpoints) async throws -> Proven {
         let chain = MyotisNetwork.mainnet.chainId
-        guard endpoints.isCurrent(ask.generations) else { return .failure("lifecycle") }
+        guard endpoints.isCurrent(ask.generations, in: \.lifecycle) else { throw CoreRefusal.staleGeneration }
         guard myotis.isReady(chainId: chain), provenCalls < Self.maxProvenCalls else { return .failure("unavailable") }
         provenCalls += 1
         defer { provenCalls -= 1 }

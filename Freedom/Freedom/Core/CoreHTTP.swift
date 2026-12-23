@@ -219,10 +219,11 @@ nonisolated struct CoreHTTP: Sendable {
 
     // MARK: - Memory
 
-    /// Counts the bytes of answers in memory, from when they arrive until
-    /// they are part of a reply to the engine. From then on the session
-    /// counts them. A server may send as much as it likes, and many are
-    /// asked at once.
+    /// Counts the bytes of answers in memory: a server may send as much as
+    /// it likes, and many are asked at once. An answer counts until it is
+    /// written into a reply to the engine. The session has a limit of its own
+    /// for replies that wait to be sent. In between, a reply counts nowhere,
+    /// and a gateway's answer doesn't until all of it is there.
     final class Held: Sendable {
         static let limit = 64 << 20
         private static let all = Mutex(0)

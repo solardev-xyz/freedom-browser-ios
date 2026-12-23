@@ -238,13 +238,17 @@ final class CoreAdaptersTests: XCTestCase {
         let endpoints = CoreEndpoints()
         let reference = endpoints.reference(to: server)
         await assertRefuses(.staleGeneration) {
-            _ = try await self.ask(shell, "shell.rpc", #"{"endpoint":"\#(reference)","body":""}"#, endpoints)
+            _ = try await self.ask(shell, "shell.rpc", #"{"endpoint":"\#(reference)","body":"","generations":{"ens":1}}"#, endpoints)
         }
         endpoints.allow([server], for: .names)
-        let answer = try await ask(shell, "shell.rpc", #"{"endpoint":"\#(reference)","body":""}"#, endpoints)
+        let answer = try await ask(
+            shell, "shell.rpc", #"{"endpoint":"\#(reference)","body":"","generations":{"ens":1}}"#, endpoints
+        )
         XCTAssertTrue(answer.contains(#""status":200"#), answer)
         await assertRefuses(.staleGeneration) {
-            _ = try await self.ask(shell, "shell.tezos", #"{"endpoint":"\#(reference)","method":"GET","path":"/"}"#, endpoints)
+            _ = try await self.ask(
+                shell, "shell.tezos", #"{"endpoint":"\#(reference)","method":"GET","path":"/","generations":{"tezos":1}}"#, endpoints
+            )
         }
     }
 
@@ -270,12 +274,15 @@ final class CoreAdaptersTests: XCTestCase {
             ("shell.gateway", #""url":"https://gw.example/","method":"GET""#, #"{"ens":1}"#, #"{"ens":3}"#),
             ("shell.tezos", #"\#(endpoint),"method":"GET","path":"/""#, #"{"tezos":4}"#, #"{"tezos":5}"#),
         ] {
-            await assertRefuses(.staleGeneration, method) { _ = try await ask(method, params, old) }
+            for old in [old, #"{"lifecycle":9}"#, "null"] {
+                await assertRefuses(.staleGeneration, "\(method) \(old)") { _ = try await ask(method, params, old) }
+            }
             _ = try await ask(method, params, new)
         }
         let call = #""myotis":"call","to":"0x01","data":"0x02""#
-        let old = try await ask("shell.verified", call, #"{"lifecycle":3}"#)
-        XCTAssertEqual(old, #"{"failure":"lifecycle"}"#)
+        for old in [#"{"lifecycle":3}"#, #"{"ens":9}"#] {
+            await assertRefuses(.staleGeneration, old) { _ = try await ask("shell.verified", call, old) }
+        }
         XCTAssertEqual(light.asked, [])
         let new = try await ask("shell.verified", call, #"{"lifecycle":4}"#)
         XCTAssertTrue(new.contains("result_hex"), new)
@@ -290,15 +297,22 @@ final class CoreAdaptersTests: XCTestCase {
         }
         stack.settings.enableCcipRead = false
         await assertRefuses(.refused) {
-            _ = try await self.ask(shell, "shell.gateway", #"{"url":"https://gw.example/","method":"GET"}"#)
+            _ = try await self.ask(
+                shell, "shell.gateway", #"{"url":"https://gw.example/","method":"GET","generations":{"ens":1}}"#
+            )
         }
         XCTAssertEqual(asked.withLock(\.self), [])
 
         stack.settings.enableCcipRead = true
-        _ = try await ask(shell, "shell.gateway", #"{"url":"https://gw.example/1","method":"GET"}"#)
-        _ = try await ask(shell, "shell.gateway", #"{"url":"https://gw.example/2","method":"POST","body":"{}"}"#)
+        for ask in [
+            #""url":"https://gw.example/1","method":"GET""#, #""url":"https://gw.example/2","method":"POST","body":"{}""#,
+        ] {
+            _ = try await self.ask(shell, "shell.gateway", #"{\#(ask),"generations":{"ens":1}}"#)
+        }
         XCTAssertEqual(asked.withLock(\.self), ["https://gw.example/1 - 737280", "https://gw.example/2 {} 737280"])
     }
+
+    private static let proof = #"{"myotis":"call","to":"0x01","data":"0x02","generations":{"lifecycle":1}}"#
 
     func testWhatTheLightClientProves() async throws {
         let stack = try ChainStackBundle()
@@ -306,7 +320,7 @@ final class CoreAdaptersTests: XCTestCase {
         let shell = shell(light, stack) { _, _, _ in throw CoreRefusal.network }
         func prove(_ outcome: MyotisCallOutcome) async throws -> JSONValue? {
             light.outcome = outcome
-            return JSONValue(text: try await ask(shell, "shell.verified", #"{"myotis":"call","to":"0x01","data":"0x02"}"#))
+            return JSONValue(text: try await ask(shell, "shell.verified", Self.proof))
         }
         func failure(_ why: String) -> JSONValue { .object(["failure": .string(why)]) }
 
@@ -336,7 +350,7 @@ final class CoreAdaptersTests: XCTestCase {
         seen = try await prove(.ok(resultHex: "0x"))
         XCTAssertEqual(seen, failure("unavailable"))
         XCTAssertEqual(light.asked, [])
-        let unknown = try await ask(shell, "shell.verified", #"{"colibri":"call","to":"0x01","data":"0x02"}"#)
+        let unknown = try await ask(shell, "shell.verified", Self.proof.replacing("myotis", with: "colibri"))
         XCTAssertEqual(JSONValue(text: unknown), failure("invalid_argument"))
     }
 
@@ -347,16 +361,15 @@ final class CoreAdaptersTests: XCTestCase {
         var held: [CheckedContinuation<Void, Never>] = []
         light.whileProving = { await withCheckedContinuation { held.append($0) } }
         let shell = shell(light, stack) { _, _, _ in throw CoreRefusal.network }
-        let params = #"{"myotis":"call","to":"0x01","data":"0x02"}"#
-        let running = (0..<8).map { _ in Task { try await ask(shell, "shell.verified", params) } }
+        let running = (0..<8).map { _ in Task { try await ask(shell, "shell.verified", Self.proof) } }
         while held.count < 8 { await Task.yield() }
         running.forEach { $0.cancel() }
-        let ninth = try await ask(shell, "shell.verified", params)
+        let ninth = try await ask(shell, "shell.verified", Self.proof)
         XCTAssertEqual(ninth, #"{"failure":"unavailable"}"#)
         held.forEach { $0.resume() }
         for task in running { _ = try await task.value }
         light.whileProving = nil
-        let later = try await ask(shell, "shell.verified", params)
+        let later = try await ask(shell, "shell.verified", Self.proof)
         XCTAssertTrue(later.contains("result_hex"), later)
     }
 
@@ -407,11 +420,10 @@ final class CoreAdaptersTests: XCTestCase {
         async let two = runtime.run()
         let (first, second) = try await (one, two)
         XCTAssertTrue(first === second, "whoever comes while it starts gets the same")
-        async let end = first.session.close()
+        await first.session.close()
         async let three = runtime.run()
         async let four = runtime.run()
         let (third, fourth) = try await (three, four)
-        _ = await end
         XCTAssertFalse(third === first)
         XCTAssertTrue(third === fourth, "one that ended is followed by one")
         await third.session.close()

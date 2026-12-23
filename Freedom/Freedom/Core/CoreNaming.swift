@@ -73,6 +73,8 @@ final class CoreNaming {
     private final class Told {
         let run: CoreRuntime.Run
         var configuration: NamingConfiguration?
+        /// As it was told last, whether that arrived or not.
+        var asksGateways: Bool?
         var availability: Availability?
         let telling = CoreTelling()
 
@@ -131,9 +133,9 @@ final class CoreNaming {
         let (configuration, servers) = configure(endpoints)
         if configuration != told.configuration || owesReset {
             return { [self] in
-                let known = told.configuration
-                let reset = owesReset || (known != nil && known?.asksGateways != configuration.asksGateways)
+                let reset = owesReset || (told.asksGateways ?? configuration.asksGateways) != configuration.asksGateways
                 owesReset = false
+                told.asksGateways = configuration.asksGateways
                 // From here on it isn't sure what the engine knows.
                 told.configuration = nil
                 for (purpose, urls) in servers { endpoints.allow(urls, for: purpose) }
@@ -199,7 +201,10 @@ final class CoreNaming {
             let result: Swift.Result<Result, Failure>
             let basis: Basis?
             do {
-                let reply: Reply<Result> = try await run.session.request(method, params, deadline: .session(milliseconds))
+                // The engine's clock starts when the request arrives.
+                let reply: Reply<Result> = try await Task.value(by: end) {
+                    try await run.session.request(method, params, deadline: .session(milliseconds))
+                }
                 (result, basis) = (.success(reply.result), reply.basis)
             } catch let error as CoreError {
                 let details: FailedReply? = error.details()

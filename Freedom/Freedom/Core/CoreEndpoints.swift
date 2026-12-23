@@ -69,8 +69,11 @@ nonisolated final class CoreEndpoints: Sendable {
     func adopt(_ generations: NamingGenerations) { latest.withLock { $0.adopt(generations) } }
 
     /// Whether the engine still wants what it asked for then. It asks for
-    /// nothing twice, but a request may have waited here.
-    func isCurrent(_ generations: NamingGenerations?) -> Bool { !self.generations.isNewer(than: generations) }
+    /// nothing twice, but a request may have waited here. `scope` is what
+    /// such a request rests on, so it has to say how recent that is.
+    func isCurrent(_ generations: NamingGenerations?, in scope: KeyPath<NamingGenerations, Int?>) -> Bool {
+        generations?[keyPath: scope] != nil && !self.generations.isNewer(than: generations)
+    }
 
     // MARK: - Providers
 

@@ -161,6 +161,7 @@ struct CoreMembers {
 
     init(_ json: Data) throws {
         try json.withUnsafeBytes { bytes in
+            guard String(validating: bytes, as: UTF8.self) != nil else { throw CoreMalformed() }
             var scanner = Scanner(bytes: bytes)
             try scanner.pass("{")
             if scanner.peek() == UInt8(ascii: "}") {
@@ -187,9 +188,8 @@ struct CoreMembers {
         return try JSONDecoder().decode(Value.self, from: json)
     }
 
-    /// Finds where a value ends, and that it is JSON. Only what is inside a
-    /// string is left to whoever reads it: a large result is one string,
-    /// and its quotes are found at the speed of memory.
+    /// Finds where a value ends, and that it is JSON. A large result is one
+    /// string, so strings are read at the speed of memory.
     private struct Scanner {
         let bytes: UnsafeRawBufferPointer
         private var at = 0
@@ -220,15 +220,52 @@ struct CoreMembers {
         mutating func string() throws -> Range<Int> {
             try pass("\"")
             let start = at - 1
-            while let first = bytes.baseAddress, let quote = memchr(first + at, 0x22, bytes.count - at) {
-                let end = first.distance(to: UnsafeRawPointer(quote))
-                // An odd number of backslashes before it escapes it.
-                var escapes = 0
-                while bytes[end - 1 - escapes] == UInt8(ascii: "\\") { escapes += 1 }
-                at = end + 1
-                if escapes % 2 == 0 { return start..<at }
+            while true {
+                guard let quote = find(UInt8(ascii: "\""), before: bytes.count) else { throw CoreMalformed() }
+                guard let escape = find(UInt8(ascii: "\\"), before: quote) else {
+                    try checkPlain(at..<quote)
+                    at = quote + 1
+                    return start..<at
+                }
+                try checkPlain(at..<escape)
+                at = escape + 1
+                try passEscaped()
             }
-            throw CoreMalformed()
+        }
+
+        private func find(_ byte: UInt8, before end: Int) -> Int? {
+            guard let first = bytes.baseAddress, at < end else { return nil }
+            return memchr(first + at, Int32(byte), end - at).map { first.distance(to: UnsafeRawPointer($0)) }
+        }
+
+        /// What follows a backslash.
+        private mutating func passEscaped() throws {
+            guard at < bytes.count else { throw CoreMalformed() }
+            let kind = bytes[at]
+            at += 1
+            switch kind {
+            case UInt8(ascii: "u"):
+                guard at + 4 <= bytes.count, bytes[at..<at + 4].allSatisfy(Self.isHexDigit) else { throw CoreMalformed() }
+                at += 4
+            case _ where #""\/bfnrt"#.utf8.contains(kind): break
+            default: throw CoreMalformed()
+            }
+        }
+
+        private static func isHexDigit(_ byte: UInt8) -> Bool {
+            (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte) || (UInt8(ascii: "a")...UInt8(ascii: "f")).contains(byte | 0x20)
+        }
+
+        /// No control character may be written as it is.
+        private func checkPlain(_ range: Range<Int>) throws {
+            var at = range.lowerBound
+            while at + 8 <= range.upperBound {
+                let word = bytes.loadUnaligned(fromByteOffset: at, as: UInt64.self)
+                // The top bit of each byte that is below 0x20.
+                guard (word &- 0x2020_2020_2020_2020) & ~word & 0x8080_8080_8080_8080 == 0 else { throw CoreMalformed() }
+                at += 8
+            }
+            guard bytes[at..<range.upperBound].allSatisfy({ $0 >= 0x20 }) else { throw CoreMalformed() }
         }
 
         mutating func value() throws -> Range<Int> {

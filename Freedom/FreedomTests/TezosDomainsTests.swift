@@ -26,7 +26,7 @@ final class TezosDomainsTests: XCTestCase {
         guard case .tez? = BrowserURL.classify(URL(string: "tez://example.tez/a")!) else { return XCTFail() }
         XCTAssertNil(BrowserURL.parse("ens://example.tez"), "ens://name.tez is not ENS")
         XCTAssertTrue(BrowserURL.parse("example.tez")!.isName)
-        XCTAssertEqual(BrowserTab.ensNameToReverify(URL(string: "ipfs://example.tez/x")!), "example.tez")
+        XCTAssertEqual(BrowserURL.classify(URL(string: "ipfs://example.tez/x")!)?.name, "example.tez")
 
         let bare = OriginIdentity.from(string: "example.tez/app#/x")!
         XCTAssertEqual(bare.key, "example.tez")
