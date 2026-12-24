@@ -162,18 +162,13 @@ struct FreedomApp: App {
             // chain-data router as the wallet (desktop PR #419 parity)
             // instead of the pinned RPC in `BeeBootConfig`.
             swarmInstance.chainTransport = AntChainBridge(router: registry.walletRPC.router).transport
-            // A first wallet scan the transport can't serve in a few windows
-            // is read once from this explicitly unverified source and
-            // re-confirmed in the background (ant #143); that one request
-            // bypasses the router.
+            // The postage contract's log history (tens of megabytes, once)
+            // is read straight from this explicitly unverified source, past
+            // the router. The wallet scan falls back to it when the router
+            // can't serve one, and is then re-confirmed (ant #143).
             swarmInstance.unverifiedLogsRPC = SwarmDefaults.pinnedGnosisRPC
             swarmInstance.setSwapEnabled(settings.swarmSwapEnabled)
             swarmInstance.cacheCapacityBytes = UInt64(settings.swarmCacheCapacityBytes)
-            // A wallet scan no RPC quorum can serve is verified against
-            // Blockscout's transfer index (desktop #484).
-            let transferIndex = BlockscoutTransferIndex()
-            transferIndex.isEnabled = { settings.gnosisTransferIndexEnabled }
-            registry.walletRPC.router.transferIndex = transferIndex
             self._swarm = State(wrappedValue: swarmInstance)
             let ipfsInstance = IPFSNode()
             self._ipfs = State(wrappedValue: ipfsInstance)

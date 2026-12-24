@@ -8,22 +8,31 @@ Port of desktop's `docs/ant-chain-bridge.md` / `ant-chain-bridge.js` (PR #419). 
 
 Ant's reads are background work: `ChainDataRouter.Options.background` uses Myotis only when its single in-flight slot is idle and never queues for it, so the node's polling cannot push an interactive wallet or app read into queue-full fallback. Its log scans are routed differently (below).
 
-## Log scans: the RPC quorum only, within each endpoint's range cap
+## Log scans: the RPC quorum where it can verify, one server beyond it
 
-Desktop freedom-browser #493 / #509, for #484. Ant finds its batches and chequebook by scanning the node wallet's xBZZ `Transfer(from)` logs and re-reads everything it finds with verified reads. A log it never receives is the one failure it cannot detect: a missing chequebook transfer would make it deploy a second chequebook. So `AntChainBridge.logScanOptions` sends `eth_getLogs` to the RPC quorum only (`Options.sources`), with a 30 s budget (`Options.quorumTimeout`); there is no direct fallback. Myotis serves no logs, and Colibri proves the logs it returns, not that none are missing.
+Desktop freedom-browser #493 / #509 / #1148, for #484 and #596. Ant finds its batches and chequebook by scanning the node wallet's xBZZ `Transfer(from)` logs and re-reads everything it finds with verified reads. A log it never receives is the one failure it cannot detect: a missing chequebook transfer would make it deploy a second chequebook. So `AntChainBridge.logScanOptions` sends `eth_getLogs` to the RPC quorum first (`Options.sources`), with a 30 s budget (`Options.quorumTimeout`). Myotis serves no logs, and Colibri proves the logs it returns, not that none are missing.
 
-Public Gnosis RPCs cap the span of one `eth_getLogs` differently (measured 2026-10-04: `rpc.gnosischain.com` serves the whole history, `gnosis-rpc.publicnode.com` 50,000 blocks, `gnosis.drpc.org` 10,000). `LogRangeMemory` learns each endpoint's cap from the number its refusal names (`AntLogScanErrors.rangeCap`; a range refusal without a number bounds the span asked), in memory, for 30 minutes. An endpoint that hung, refused the connection or throttled sits out for 30 s. A scan asks the first k endpoints whose cap covers its span; after a failed round, another quorum that can serve the same span is asked straight away.
+Public Gnosis RPCs cap the span of one `eth_getLogs` differently. Measured 2026-12-23: `rpc.gnosischain.com` serves the whole history, `gnosis-rpc.publicnode.com` 10,000 blocks (its gateway refuses above 50,000 with `-32701`, the node behind it above 10,000 with `-32602`), `gnosis.drpc.org` 100 (HTTP 400). `LogRangeMemory` learns each endpoint's cap from the number its refusal names (`AntLogScanErrors.rangeCap`, whatever the code; a range refusal without a number bounds the span asked), in memory, for 30 minutes. An endpoint that hung, refused the connection or throttled sits out for 30 s. A scan asks the first k endpoints whose cap covers its span; after a failed round, another quorum that can serve the same span is asked straight away.
 
-When no quorum can serve the span, the wallet scan's shape (xBZZ, `topics` exactly `[Transfer, from]`, numeric ends) is checked against Blockscout (`BlockscoutTransferIndex`, `https://gnosisscan.io/api/v2`, redirects followed):
+### The wallet scan's wide spans: one server's word, unverified
 
-- Blockscout is used only while `/main-page/indexing-status` reports `finished_indexing_blocks: true`. During a back-fill its newest block is current, but old transfers can be missing.
-- H = min(`toBlock`, Blockscout's newest block − 64).
-- The first endpoint whose cap covers `[fromBlock, H]` is asked for that span, and Blockscout's `token-transfers?filter=from&token=xBZZ` list is read alongside it: at most 100 pages, 15 s per page, 60 s in total.
-- Both sides must list the same transfers: block, transaction, log index, recipient and amount, with duplicates counted. Every RPC log must be an xBZZ `Transfer` from the wallet, and every Blockscout item a transfer from the wallet.
-- The tail `(H, toBlock]` goes through the quorum.
-- Ant gets the RPC's own log objects. The log line is `… blocks verified by <rpc host> + Blockscout (<n> logs, indexed to <H>)`.
+No quorum can verify a wallet's first scan (about 33 million blocks) or a catch-up after more than about 14 hours offline: only `rpc.gnosischain.com` serves such a span without a key. Window by window a first scan takes most of an hour. So where the direct tier follows the quorum in Gnosis's read order (the default), such a span takes one endpoint's word:
 
-If they disagree, or Blockscout is down, slow or switched off (Settings → Chains → Gnosis → Indexer), Ant gets `-32005 query exceeds max block range N` at once, without any endpoint being asked. N is the widest span a quorum can still verify, and Ant halves its window towards it. Only when no quorum can serve any span does Ant get an error it does not halve on. Blockscout sees the node wallet's address together with the device's IP.
+1. The quorum tries first and learns from the refusals. A member that answered is not asked again: its answer is used.
+2. Once the caps are known, a wide span skips the quorum round and goes to the first endpoint whose cap covers it, with 30 s per endpoint.
+3. If no endpoint serves it either, Ant gets `-32005 query exceeds max block range N` at once, N being the widest span one can, and halves its window towards it.
+
+**A span a quorum has verified stays the quorum's.** Once m endpoints have answered a span that wide in this run (`LogRangeMemory.quorumHasServed`, counting quarantined ones), a failed quorum is refused and Ant retries: one endpoint leaving out a log cannot win against one that lists it. Right after a launch nothing has answered yet, so if the other endpoints are down at that moment, one endpoint can still settle a narrow span; two that disagree never let one decide.
+
+**What is trusted.** Ant re-reads every batch and chequebook it finds, so an endpoint that adds a log cannot mislead it. One that leaves a log out can: publish setup could offer storage the wallet already owns, or a second chequebook could be deployed and the first one's deposit would have to be withdrawn by hand. Taking "One server" out of Gnosis's read order keeps every span verified, at the old speed.
+
+Only the wallet scan (xBZZ, `topics` exactly `[Transfer, from]`: `AntChainBridge.isWalletScan`) may do this. Desktop allows it for every log scan; here the others stay quorum-only, window by window.
+
+Until December 2026 Blockscout's transfer list was the second full-history source that let such a span be verified (#484). It has refused scripted clients with HTTP 403 since 2026-11-06, so it and its setting are gone. Nothing is sent to Blockscout any more.
+
+### `unverifiedLogsRPC`: the postage contract's history
+
+Ant also looks for batches another address paid for (ant #344), which takes every `BatchCreated` log of the postage contract: about 50,000 logs and 44 MB of JSON on the first run. iOS keeps giving Ant a direct source for that (`SwarmNode.unverifiedLogsRPC`, desktop does not): Ant reads it itself, so the answer never passes through this bridge, whose JSON handling runs on the main actor. A wrong or cut-short answer there costs only that discovery. Ant also falls back to this source for a wallet scan the bridge cannot serve in a few windows, reports `walletScan.state = confirming`, and re-reads the span through the bridge later.
 
 `rpc.gnosis.gateway.fm` is not in the Gnosis seed. It is the same Tenderly account as `rpc.gnosischain.com`, so a quorum of the two would be one backend agreeing with itself.
 
@@ -56,6 +65,6 @@ Errors forwarded to ant are sanitized (URLs replaced by `[url]`, control charact
 
 `AntChainBridgeTests`: routed read with id echo, allowlist and envelope validation, signed-Gnosis-only broadcast (typed and legacy), `-32000` re-coding, revert data pass-through, transport failure as error, the four ranks with the wording rules, quorum-only log scans with the wide budget, range-cap parsing, background admission never queueing behind Myotis, and the RLP inspector.
 
-`LogScanRoutingTests`: learned caps and the refusal Ant narrows to, no request once caps are known, cap expiry and cooldown, and the Blockscout check. It covers a match in one request, paging, disagreement on count, amount or sender, Blockscout down or switched off, the tail above its height going through the quorum, and eligibility.
+`LogScanRoutingTests`, against the three RPCs as measured on 2026-12-23: a first wallet scan in one answer, a catch-up wider than the quorum serves, a verifiable span that stays verified while members disagree or are down, a lowered limit, every endpoint down, scans that only a quorum may answer, learned caps and the refusal Ant narrows to, cap expiry and cooldown.
 
 Live check on the simulator: `log stream --predicate 'category == "AntChain" OR category == "ChainData"'` while the node starts — `eth_getLogs` / `eth_blockNumber` lines show `via myotis` / `colibri` / `quorum` / `direct`, and the node log shows "chain transport: routed through the app's chain-data router" followed by the batch discovery line.
