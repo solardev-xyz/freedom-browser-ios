@@ -115,6 +115,7 @@ public final class RadicleNode {
 
     /// Starts and ends the node, one after the other.
     private static let lifecycle = DispatchQueue(label: "com.browser.Freedom.radicle")
+    private let turn = NodeTurn()
 
     private static func inTurn<Result: Sendable>(_ work: @escaping @Sendable () -> Result) async -> Result {
         await withCheckedContinuation { done in lifecycle.async { done.resume(returning: work()) } }
@@ -136,6 +137,7 @@ public final class RadicleNode {
     ) async -> CoreNodeStart {
         guard status == .idle || status == .stopped || status == .failed else { return .failed }
         status = .starting
+        defer { turn.isOver() }
         lastError = nil
 
         // Radicle binds a control socket under the profile home, and
@@ -169,10 +171,13 @@ public final class RadicleNode {
         return start
     }
 
-    /// Gracefully stop the node and join its thread.
+    /// Gracefully stop the node and join its thread, after its start if it is
+    /// still at that.
     public func shutdown() async {
+        while status == .starting || status == .stopping { await turn.wait() }
         guard status == .running else { return }
         status = .stopping
+        defer { turn.isOver() }
         let decoded = Self.decode(await Self.inTurn { Self.take(freedom_core_stop_radicle()) })
         identity = nil
         if decoded["ok"] as? Bool == true {

@@ -29,8 +29,8 @@
     'swarm_publishData', 'swarm_publishChunk', 'swarm_writeSingleOwnerChunk', 'swarm_publishSingleOwnerChunk',
     'swarm_writeFeedEntry', 'swarm_sendPss', 'swarm_sendGsoc',
   ]);
-  // Bytes that go with the request, each and together. More goes beside it,
-  // for the engine to ask for.
+  // Bytes that go with the request, each and together. More stays here until
+  // the engine asks for it.
   const INLINE = 64 * 1024;
   const INLINE_TOTAL = 256 * 1024;
 
@@ -101,7 +101,7 @@
           inline += length;
           return { ...tag, base64: base64(data.bytes) };
         }
-        parts.push(base64(data.bytes));
+        parts.push(data.bytes);
         return { ...tag, part: parts.length - 1 };
       }
       switch (typeof value) {
@@ -145,7 +145,7 @@
       throw invalid();
     }
     const typed = JSON.stringify(one(copy, []));
-    // One message holds it all but the parts.
+    // One message holds it all but the parts, which are the copy's.
     if (typed.length > 900 * 1024) throw tooMuch();
     return { typed, parts };
   }
@@ -183,9 +183,9 @@
       }
       const { typed, parts } = write(method, params === undefined || params === null ? {} : params);
       lastID += 1;
-      waiting.set(lastID, { resolve, reject });
+      waiting.set(lastID, { resolve, reject, parts });
       try {
-        window.webkit.messageHandlers.freedomSwarm.postMessage({ type: 'request', id: lastID, method, params: typed, parts });
+        window.webkit.messageHandlers.freedomSwarm.postMessage({ type: 'request', id: lastID, method, params: typed });
       } catch (_) {
         waiting.delete(lastID);
         throw failure(-32603, 'Internal error');
@@ -231,6 +231,11 @@
       const { result, error } = parse(json);
       if (error) asked.reject(failure(error.code, error.message, error.data));
       else asked.resolve(read(result));
+    },
+    // Some of the bytes beside a request that waits for its answer.
+    piece(id, part, from, count) {
+      const asked = waiting.get(id);
+      return asked && asked.parts[part] ? base64(asked.parts[part].subarray(from, from + count)) : null;
     },
     tell(event, json) {
       const data = parse(json);

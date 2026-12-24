@@ -44,6 +44,7 @@ final class PaymentsTests: XCTestCase {
         XCTAssertEqual(draft.gasLimit, 25_200)
         XCTAssertEqual(draft.fees, .dynamic(maximum: 2_100_000_000, tip: 100_000_000))
         XCTAssertEqual(draft.maxFee, 25_200 * 2_100_000_000)
+        XCTAssertEqual([draft.recipient, draft.to, String(draft.amount)], [TestPhrase.second, TestPhrase.second, "5"])
         let verdict = await payments.verdict(on: draft)
         XCTAssertEqual(verdict, FeeVerdict(comparable: true, ratio: "1", above: false, one_endpoint: true))
 
@@ -78,6 +79,7 @@ final class PaymentsTests: XCTestCase {
         let draft = try await draft(2_500_000, of: token)
         XCTAssertEqual([draft.to, draft.account.address], [contract.toChecksumAddress(), TestPhrase.second])
         XCTAssertEqual(draft.value, 0)
+        XCTAssertEqual([draft.recipient, String(draft.amount)], [TestPhrase.second, "2500000"], "what the user is shown")
         _ = try await payments.send(draft, feeIsAgreed: false)
         let row = try XCTUnwrap(payments.history.first)
         XCTAssertEqual([row.asset, row.amount, row.metadata?.symbol], [contract.toChecksumAddress(), "2500000", "USDC"])
@@ -113,6 +115,7 @@ final class PaymentsTests: XCTestCase {
         XCTAssertEqual(waiting.attention, .refused)
         XCTAssertTrue(waiting.may.contains(.again))
         XCTAssertEqual(payments.blocker(of: draft.account, chainID: 100), waiting)
+        XCTAssertTrue(WalletActivityFormatting.title(waiting, nil, chain: nil).hasPrefix("Payment of "), "it wasn't sent")
 
         phone.node.change { $0.taking = .takes }
         let sent = try await payments.sendAgain(waiting)
@@ -142,6 +145,22 @@ final class PaymentsTests: XCTestCase {
         XCTAssertEqual([replaced.intent_id, replaced.payment_id.map(String.init)], [sent.intent_id, sent.payment_id.map(String.init)])
         XCTAssertEqual(payments.waiting.map(\.nonce), [7])
         XCTAssertEqual(payments.history.map(\.txHash), [replaced.hash])
+    }
+
+    /// The engine ends while the node has it and hasn't said so.
+    func testOneWhoseAnswerIsLost() async throws {
+        phone.node.change { $0.taking = .keepsQuiet }
+        let draft = try await draft()
+        let sending = Task { try await payments.send(draft, feeIsAgreed: false) }
+        try await eventually("the node has it") { phone.node.sent.count == 1 }
+        await (try phone.runtime.run()).session.close()
+        do {
+            let sent = try await sending.value
+            XCTFail("\(sent)")
+        } catch is PaymentLost {} catch { XCTFail("\(error)") }
+        // The next engine finds it.
+        XCTAssertEqual(payments.waiting.map(\.hash), phone.node.sent.prefix(1).map(ScriptedNode.hash))
+        XCTAssertEqual(payments.waiting.map(\.nonce), [7])
     }
 
     func testWithoutANetwork() async throws {

@@ -46,7 +46,7 @@
           throw failure({ code: -32602, message: 'Invalid parameters' });
         }
         lastID += 1;
-        waiting.set(lastID, { resolve, reject });
+        waiting.set(lastID, { method, resolve, reject });
         try {
           window.webkit.messageHandlers.freedomEthereum.postMessage({ id: lastID, method, params });
         } catch (_) {
@@ -88,8 +88,14 @@
       if (!asked) return;
       waiting.delete(id);
       const { result, error } = parse(json);
-      if (error) asked.reject(failure(error));
-      else asked.resolve(result);
+      if (error) return asked.reject(failure(error));
+      // A site that is connected already hears of no change on its next page.
+      if (asked.method === 'eth_chainId') state.chainId = result;
+      if (asked.method === 'eth_requestAccounts' || asked.method === 'eth_accounts') {
+        state.accounts = [...result];
+        state.isConnected = result.length > 0;
+      }
+      asked.resolve(result);
     },
     tell(event, json) {
       const data = parse(json);

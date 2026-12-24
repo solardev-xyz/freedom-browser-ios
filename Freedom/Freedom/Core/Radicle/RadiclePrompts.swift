@@ -39,7 +39,7 @@ private struct SeedPrompt: View {
 
     var body: some View {
         PromptForm(prompt: prompt, title: "Seed repository", caption: "This site asks your node to seed a repository") {
-            RadicleFact("Repository", repository, isCode: true)
+            RadicleFact(.init("Repository", repository, isCode: true))
             PromptPoints("This will:", [
                 "Download the repository to this phone", "Share it with the Radicle network from your node",
             ])
@@ -57,7 +57,7 @@ private struct UnseedPrompt: View {
         PromptForm(
             prompt: prompt, title: "Stop seeding", caption: "This site asks your node to stop seeding a repository"
         ) {
-            RadicleFact("Repository", repository, isCode: true)
+            RadicleFact(.init("Repository", repository, isCode: true))
             PromptNote(
                 "Your node stops sharing this repository until you seed it again. A download of it that is still running ends.",
                 systemImage: "info.circle"
@@ -108,8 +108,7 @@ private struct WritePrompt: View {
                     systemImage: "hourglass"
                 )
             }
-            RadicleFact("Repository", write.repository, isCode: true)
-            content
+            ForEach(Array(write.shown.enumerated()), id: \.offset) { RadicleFact($1) }
             PromptNote(
                 "This is signed with your Radicle identity and published to the Radicle network. It is public and permanent.",
                 systemImage: "exclamationmark.triangle", isWarning: true
@@ -139,47 +138,19 @@ private struct WritePrompt: View {
         case .patchComment: ("Post a comment", "This site asks to comment on a patch as you", "Post comment")
         }
     }
-
-    @ViewBuilder private var content: some View {
-        switch write.change {
-        case .issue(let title, let description, let labels):
-            RadicleFact("Title", title)
-            RadicleFact("Description", description)
-            ForEach(Array(labels.enumerated()), id: \.offset) { RadicleFact("Label", $1) }
-        case .comment(let issue, let body, let replyTo):
-            RadicleFact("Issue", issue, isCode: true)
-            RadicleFact("Comment", body)
-            if let replyTo { RadicleFact("In reply to comment", replyTo, isCode: true) }
-        case .state(let issue, let state):
-            RadicleFact("Issue", issue, isCode: true)
-            RadicleFact("New state", state.rawValue)
-        case .patchComment(let patch, let revision, let body):
-            RadicleFact("Patch", patch, isCode: true)
-            if let revision {
-                // Nobody has checked that they belong together.
-                RadicleFact("Revision (of this patch, the site says)", revision, isCode: true)
-            }
-            RadicleFact("Comment", body)
-        }
-    }
 }
 
 // MARK: - Parts
 
-/// What a site has written, whole, with what it is.
 private struct RadicleFact: View {
-    let label: String
-    let text: String
-    var isCode = false
+    let fact: RadicleWrite.Fact
 
-    init(_ label: String, _ text: String, isCode: Bool = false) {
-        (self.label, self.text, self.isCode) = (label, text, isCode)
-    }
+    init(_ fact: RadicleWrite.Fact) { self.fact = fact }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            PromptText(text: text, isCode: isCode)
+            Text(fact.label).font(.caption).foregroundStyle(.secondary)
+            PromptText(text: fact.text, isCode: fact.isCode)
         }
     }
 }

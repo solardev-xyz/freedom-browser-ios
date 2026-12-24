@@ -4,11 +4,9 @@ import web3
 
 @MainActor
 struct SendReviewView: View {
-    let recipient: EthereumAddress
     /// Display-only — set when the user typed a name in SendFlow, or when the
     /// lookup of a typed address found one.
     var recipientName: AddressName = .none
-    let amount: BigUInt
     let draft: PaymentDraft
     let chain: Chain
 
@@ -24,7 +22,7 @@ struct SendReviewView: View {
     @State private var isSending = false
     @State private var sent: SentPayment?
     @State private var failure: String?
-    @State private var mayBeOut = false
+    @State private var isLost = false
 
     private var token: Token { draft.token }
     private var hasHighFee: Bool { verdict?.above == true }
@@ -37,7 +35,12 @@ struct SendReviewView: View {
                     explorerLink(sent.hash)
                     Button("Done") { closeWalletSheet() }.buttonStyle(PrimaryActionStyle())
                 } else if let failure {
-                    WalletFailureView(title: mayBeOut ? "Maybe sent" : "Not sent", message: failure) { self.failure = nil }
+                    if isLost {
+                        // Going back would send another one.
+                        WalletFailureView(title: "Maybe sent", message: failure, action: "Done") { closeWalletSheet() }
+                    } else {
+                        WalletFailureView(title: "Not sent", message: failure) { self.failure = nil }
+                    }
                 } else {
                     review
                 }
@@ -94,7 +97,7 @@ struct SendReviewView: View {
             divider
             recipientRow
             divider
-            row("Amount", BalanceFormatter.format(wei: amount, token: token))
+            row("Amount", BalanceFormatter.format(wei: draft.amount, token: token))
             divider
             row("Network fee (max)", BalanceFormatter.format(wei: draft.maxFee, symbol: chain.nativeSymbol))
             // "Total" only makes sense when amount and fee share a unit
@@ -102,7 +105,7 @@ struct SendReviewView: View {
             // fee is in native — adding them would be misleading.
             if token.isNative {
                 divider
-                row("Total (max)", BalanceFormatter.format(wei: amount + draft.maxFee, symbol: chain.nativeSymbol))
+                row("Total (max)", BalanceFormatter.format(wei: draft.amount + draft.maxFee, symbol: chain.nativeSymbol))
             }
         }
         .padding()
@@ -121,7 +124,7 @@ struct SendReviewView: View {
                     Spacer()
                     AddressNameLabel(name: recipientName)
                 }
-                Text(recipient.toChecksumAddress())
+                Text(draft.recipient)
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -130,7 +133,7 @@ struct SendReviewView: View {
             }
             .padding(.vertical, 8)
         } else {
-            row("To", recipient.toChecksumAddress())
+            row("To", draft.recipient)
         }
     }
 
@@ -175,7 +178,7 @@ struct SendReviewView: View {
             // It wasn't when the screen opened.
             (verdict, isFeeAsked) = (unusual.verdict, true)
         } catch {
-            mayBeOut = (error as? PaymentFailure)?.mayBeOut == true
+            isLost = error is PaymentLost
             failure = WalletFailure.text(error)
         }
         isSending = false

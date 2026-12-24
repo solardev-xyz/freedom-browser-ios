@@ -120,24 +120,32 @@ struct OldAppFailureView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 WalletFailureView(title: title, message: failure.why) { oldApp.tryAgain() }
-                if let store = failure.store {
-                    Button("Go on without \(store.words)", role: .destructive) { isAskingToSkip = true }
+                if failure.loss != nil {
+                    Button("Go on without \(words)", role: .destructive) { isAskingToSkip = true }
                 }
             }
             .padding(20)
         }
-        .confirmationDialog(
-            "Go on without \(failure.store?.words ?? "it")?", isPresented: $isAskingToSkip, titleVisibility: .visible
-        ) {
+        .confirmationDialog("Go on without \(words)?", isPresented: $isAskingToSkip, titleVisibility: .visible) {
             Button("Go on", role: .destructive) { oldApp.skip() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("They won't come over later. Your wallet isn't touched by this.")
+            Text(
+                failure.loss == .claims
+                    ? "Your sites and your storage come over. But when a site wants to use some of that storage, Freedom can't tell which one added it, and says that another site may be using it."
+                    : "They won't come over later. Your wallet isn't touched by this."
+            )
         }
     }
 
-    private var title: String {
-        failure.store.map { "Couldn't bring over \($0.words)" } ?? "Couldn't bring over your wallet"
+    private var title: String { "Couldn't bring over \(words)" }
+
+    private var words: String {
+        switch failure.loss {
+        case .store(let store): store.words
+        case .claims: "which site added which storage"
+        case nil: "your wallet"
+        }
     }
 }
 

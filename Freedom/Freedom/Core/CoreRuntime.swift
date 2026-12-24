@@ -135,6 +135,7 @@ final class CoreRuntime {
     /// a while after that, also where iOS doesn't let the engine run by
     /// then, and payments aren't followed meanwhile.
     private var leftAt: Date?
+    var isAway: Bool { leftAt != nil }
     /// The run that last heard where the app is, and what it heard. One that
     /// has heard nothing takes the app to be in front.
     private var knows: (run: Run, leftAt: Date?)?

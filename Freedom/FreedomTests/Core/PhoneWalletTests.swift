@@ -90,7 +90,10 @@ final class PhoneWalletTests: XCTestCase {
         var session = try await runtime.run().session
         let nodes = try await ask(session, "nodes.identities")
         XCTAssertEqual(nodes["swarm"]?["address"], .string("0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"))
-        XCTAssertEqual(nodes["radicle"]?["from"], .string("wallet"))
+        // One that this simulator has from the old app stays until the user
+        // says otherwise.
+        let hasOldNode = !Items("freedom.radicle").hadNone
+        XCTAssertEqual(nodes["radicle"]?["from"], .string(hasOldNode ? "old_app" : "wallet"))
         let kept = try XCTUnwrap(copies.new().first)
         XCTAssertEqual(copies.new().count, 1)
         XCTAssertEqual(kept[kSecAttrAccount].map { "\($0)" }, copy.id)
@@ -126,7 +129,7 @@ final class PhoneWalletTests: XCTestCase {
         try await isGone(keys)
         let own = try await ask(session, "nodes.identities")
         XCTAssertEqual(own["swarm"]?["from"], .string("own"))
-        XCTAssertEqual(own["radicle"]?["from"], .string("own"))
+        XCTAssertEqual(own["radicle"]?["from"], .string(hasOldNode ? "old_app" : "own"))
         shown = try await wallet.copies()
         XCTAssertEqual(shown.copies.first { $0.id == copy.id }?.is_this_wallets, false)
 

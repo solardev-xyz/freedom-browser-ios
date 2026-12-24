@@ -33,6 +33,10 @@ final class PageBridge: NSObject, WKScriptMessageHandler, PageHost {
     @ObservationIgnored private let swarm: SwarmPages
     @ObservationIgnored private let radicle: RadiclePages
 
+    /// Requests go on in the order the page made them: of two updates of a
+    /// feed the later one counts.
+    @ObservationIgnored private var lastRead: Task<Void, Never>?
+
     /// Of all tabs' documents.
     private static var lastNavigation = 0
 
@@ -149,12 +153,17 @@ final class PageBridge: NSObject, WKScriptMessageHandler, PageHost {
                 }
             }
         case .swarm:
-            let parts = body["parts"] as? [String] ?? []
-            Task {
-                let asked = await SwarmAsked(params, parts)
+            let before = lastRead
+            lastRead = Task {
+                async let read = Self.read(params)
+                await before?.value
+                let params = await read
                 guard self.document == document else { return }
-                guard let asked else { return self.answer(provider, id, PageRefusal.invalid) }
-                swarm.request(method, asked.params, parts: asked.parts, from: self) { [weak self] answer in
+                guard let params else { return self.answer(provider, id, PageRefusal.invalid) }
+                swarm.request(method, params, from: self) { [weak self] part, from, count in
+                    guard let self else { throw CancellationError() }
+                    return try await bytes(of: id, part, from, count, in: document)
+                } answer: { [weak self] answer in
                     guard let self, self.document == document else { return }
                     switch answer {
                     case .result(let json): call(provider, "answer", id, #"{"result":\#(String(decoding: json, as: UTF8.self))}"#)
@@ -163,6 +172,25 @@ final class PageBridge: NSObject, WKScriptMessageHandler, PageHost {
                 }
             }
         }
+    }
+
+    /// What a page's `window.swarm` sends. Its script keeps to this limit; a
+    /// page that goes around it is turned away.
+    @concurrent
+    nonisolated private static func read(_ params: String) async -> TypedValue? {
+        guard params.utf8.count <= 900 << 10 else { return nil }
+        return JSONValue(ofPage: params).map(TypedValue.init(json:))
+    }
+
+    /// Some of the bytes that `document` keeps for its request `id`. It has
+    /// them until it has its answer.
+    private func bytes(of id: Int, _ part: Int, _ from: Int, _ count: Int, in document: PageDocument) async throws -> Data {
+        guard self.document == document, let webView else { throw CancellationError() }
+        let piece = try await webView.evaluateJavaScript("window.__freedomSwarm.piece(\(id), \(part), \(from), \(count))")
+        guard let text = piece as? String, text.utf8.count <= count * 4 / 3 + 4, let bytes = Data(base64Encoded: text) else {
+            throw PageRefusal.invalid
+        }
+        return bytes
     }
 
     /// Anyone between here and the server could write what is on an
@@ -213,25 +241,5 @@ final class PageBridge: NSObject, WKScriptMessageHandler, PageHost {
     private static func json(_ value: some Encodable) -> String {
         guard let json = try? JSONEncoder().encode(value) else { return "null" }
         return String(decoding: json, as: UTF8.self)
-    }
-}
-
-/// What a page's `window.swarm` sends, once it is read. The page's script
-/// keeps to these limits; a page that goes around it is turned away.
-nonisolated private struct SwarmAsked: Sendable {
-    let params: TypedValue
-    let parts: [Data]
-
-    private static let mostParams = 900 << 10
-    /// All bytes of one request, as many as `swarm_publishFiles` takes.
-    private static let mostBytes = 50 << 20 + 64 << 10
-
-    @concurrent
-    init?(_ params: String, _ parts: [String]) async {
-        guard params.utf8.count <= Self.mostParams, parts.reduce(0, { $0 + $1.utf8.count }) / 4 * 3 <= Self.mostBytes,
-              let json = JSONValue(ofPage: params) else { return nil }
-        let bytes = parts.compactMap { Data(base64Encoded: $0) }
-        guard bytes.count == parts.count else { return nil }
-        (self.params, self.parts) = (TypedValue(json: json), bytes)
     }
 }

@@ -32,6 +32,7 @@ struct AddressPill: View {
 struct WalletFailureView: View {
     let title: String
     let message: String
+    var action = "Try again"
     let onRetry: () -> Void
 
     var body: some View {
@@ -45,7 +46,7 @@ struct WalletFailureView: View {
             Text(message)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            Button("Try again", action: onRetry)
+            Button(action, action: onRetry)
                 .buttonStyle(.bordered)
         }
     }

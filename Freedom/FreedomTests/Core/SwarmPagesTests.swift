@@ -31,7 +31,9 @@ final class SwarmPagesTests: XCTestCase {
         _ method: String, _ params: TypedValue = .init([:]), parts: [Data] = [], from tab: Tab? = nil
     ) async throws -> Answer {
         let answer = await withCheckedContinuation { done in
-            phone.swarm.request("swarm_" + method, params, parts: parts, from: tab ?? self.tab) { done.resume(returning: $0) }
+            phone.swarm.request("swarm_" + method, params, from: tab ?? self.tab) { part, from, count in
+                parts[part].dropFirst(from).prefix(count)
+            } answer: { done.resume(returning: $0) }
         }
         switch answer {
         case .result(let json):
@@ -234,17 +236,23 @@ final class SwarmPagesTests: XCTestCase {
         try await connect()
         let data = Data(count: 70_000)
         let one = TypedValue(["data": bytes(data, part: 0), "contentType": .init("a/b")])
-        for (params, parts) in [
-            (one, []), (one, [Data(count: 69_999)]), (one, [data, data]),
-            (.init(["data": bytes(data, part: 1), "contentType": .init("a/b")]), [data]),
-            (.init(["data": bytes(data, part: 0), "name": bytes(data, part: 0)]), [data]),
-            (.init(["data": text("x")]), [data]),
-            (.init(["data": TypedValue(json: ["part": 0, "bytes": "x"])]), [data]),
-            (.init(["data": TypedValue(json: ["part": -1, "bytes": 70000])]), [data]),
-        ] as [(TypedValue, [Data])] {
-            let answer = try await ask("publishData", params, parts: parts)
-            XCTAssertEqual(answer, .error(-32602, "Invalid parameters", reason: nil))
+        for params in [
+            .init(["data": bytes(data, part: 1), "contentType": .init("a/b")]),
+            .init(["data": bytes(data, part: 0), "name": bytes(data, part: 0)]),
+            .init(["data": TypedValue(json: ["part": 0, "bytes": "x"])]),
+            .init(["data": TypedValue(json: ["part": -1, "bytes": 70000])]),
+            .init(["data": TypedValue(json: ["part": 0, "bytes": -1])]),
+            .init(["data": TypedValue(json: ["part": 0, "bytes": 60_000_000])]),
+            .init(["a": TypedValue(json: ["part": 0, "bytes": 30_000_000]), "b": TypedValue(json: ["part": 1, "bytes": 30_000_000])]),
+        ] as [TypedValue] {
+            let answer = try await ask("publishData", params, parts: [data])
+            XCTAssertEqual(answer, .error(-32602, "Invalid parameters", reason: nil), "\(params)")
         }
+        // It has fewer than it said.
+        tab.answers(yes)
+        let short = try await ask("publishData", one, parts: [Data(count: 69_999)])
+        guard case .error = short else { return XCTFail("\(short)") }
+        XCTAssertFalse(node.seen.contains { $0.hasPrefix("POST") && phone.publisher.history.contains { $0.status == .completed } })
         // It still runs, and what isn't bytes where bytes go is the
         // engine's to refuse.
         tab.answers(no)
@@ -569,7 +577,7 @@ final class SwarmPagesTests: XCTestCase {
         var answers = 0
         phone.swarm.request(
             "swarm_publishData", .init(["data": text("x"), "contentType": .init("text/plain")]), from: tab
-        ) { _ in answers += 1 }
+        ) { _, _, _ in throw NeverCame() } answer: { _ in answers += 1 }
         try await eventually("the user is asked") { prompt != nil }
         tab.load("https://other.example", 2)
         phone.swarm.left(1)

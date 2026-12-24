@@ -44,6 +44,9 @@ nonisolated enum GasFees: Codable, Equatable, Sendable {
 /// nonce, which the engine picks as it signs.
 nonisolated struct PaymentDraft: Equatable, Sendable {
     let account: WalletAccount
+    /// What the user is shown and agrees to. The rest is made of it.
+    let recipient: String
+    let amount: BigUInt
     let chainID: Int
     let to: String
     let value: BigUInt
@@ -113,6 +116,14 @@ nonisolated struct PaymentFailure: LocalizedError, Equatable {
         case .other: wasRefused ? "The network refused it." : "Something went wrong."
         }
         return wasRefused ? why : why + " Nothing left this phone."
+    }
+}
+
+/// The engine ended before it said how a payment went. The next one finds it
+/// if it was signed.
+nonisolated struct PaymentLost: LocalizedError {
+    var errorDescription: String? {
+        "The wallet stopped before it could say whether this was sent. Look it up under Activity before you send it again."
     }
 }
 

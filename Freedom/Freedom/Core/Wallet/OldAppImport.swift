@@ -1,4 +1,5 @@
 import CoreKit
+import CryptoKit
 import Foundation
 import Observation
 
@@ -36,8 +37,14 @@ final class OldAppImport: CoreListener {
     }
 
     struct Failure: Equatable {
-        /// The user can go on without it. Nil where it is none of them.
-        let store: OldStores.Store?
+        enum Loss: Equatable {
+            case store(OldStores.Store)
+            /// Which site added which storage.
+            case claims
+        }
+
+        /// What the user can go on without. Nil: nothing.
+        let loss: Loss?
         let why: String
     }
 
@@ -51,8 +58,6 @@ final class OldAppImport: CoreListener {
     /// that doesn't read.
     @ObservationIgnored private var skipped: Set<OldStores.Store> = []
     @ObservationIgnored private var claimsAreLost = false
-    /// The user typed the phrase in, and says that it is the old wallet's.
-    @ObservationIgnored private var isSamePhrase = false
 
     init(runtime: CoreRuntime, wallet: PhoneWallet, stores: OldStores) {
         self.runtime = runtime
@@ -83,6 +88,7 @@ final class OldAppImport: CoreListener {
         try await hold {
             hasJustMoved = true
             stores.defaults.set(withCopy, forKey: Self.copyWanted)
+            stores.defaults.removeObject(forKey: Self.samePhrase)
             _ = try await wallet.takeOver(old, withCopy: withCopy, recovers: recovers)
         }
     }
@@ -90,7 +96,7 @@ final class OldAppImport: CoreListener {
     /// For one that doesn't read. `isOldOne` is what the user says of it.
     func open(phrase: String, isOldOne: Bool, withCopy: Bool) async throws {
         try await hold {
-            isSamePhrase = isOldOne
+            stores.defaults.set(isOldOne, forKey: Self.samePhrase)
             _ = try await wallet.restore(phrase: phrase, withCopy: withCopy)
         }
     }
@@ -106,8 +112,11 @@ final class OldAppImport: CoreListener {
 
     /// Goes on without what doesn't read.
     func skip() {
-        guard case .failed(let failure) = state, let store = failure.store else { return }
-        if store == .swarm { claimsAreLost = true } else { skipped.insert(store) }
+        guard case .failed(let failure) = state, let loss = failure.loss else { return }
+        switch loss {
+        case .store(let store): skipped.insert(store)
+        case .claims: claimsAreLost = true
+        }
         proceed()
     }
 
@@ -165,7 +174,7 @@ final class OldAppImport: CoreListener {
             return false
         }
         let list: Listed = try await runtime.ask("old_wallet.list")
-        guard try list.wallets.isEmpty && list.failed.isEmpty && !stores.needWallet() else {
+        guard list.wallets.isEmpty && list.failed.isEmpty && !stores.needWallet else {
             state = .needsWallet(Found(wallets: list.wallets, unread: list.failed.count))
             return false
         }
@@ -184,7 +193,7 @@ final class OldAppImport: CoreListener {
                 // accounts wrongly.
                 skipped.insert(store)
             } catch {
-                failed(store, error)
+                failed(error is OldStores.ClaimsUnreadable ? .claims : .store(store), error)
                 return false
             }
         }
@@ -197,6 +206,10 @@ final class OldAppImport: CoreListener {
     private func take(_ store: OldStores.Store) async throws {
         let isLost = store == .swarm && claimsAreLost
         let rows = try isLost ? stores.swarmWithoutClaims() : stores.rows(of: store)
+        let isSamePhrase = store == .accounts && stores.defaults.bool(forKey: Self.samePhrase)
+        var taken = takenRows
+        taken[store.rawValue] = try Self.digest(rows)
+        takenRows = taken
         var from = 0
         repeat {
             // A request has to fit one frame, which is a mebibyte.
@@ -208,25 +221,51 @@ final class OldAppImport: CoreListener {
             }
             let _: Answer = try await runtime.ask("old_app.take", Take(
                 store: store.rawValue, from: from, rows: Array(rows[from..<to]), last: to == rows.count,
-                same_phrase: store == .accounts && isSamePhrase ? true : nil, claims: isLost ? "unknown" : nil
+                same_phrase: isSamePhrase ? true : nil, claims: isLost ? "unknown" : nil
             ))
             from = to
         } while from < rows.count
     }
 
-    private func failed(_ store: OldStores.Store?, _ error: Error) {
-        state = .failed(Failure(store: store, why: WalletFailure.text(error) ?? "It was stopped."))
+    private func failed(_ loss: Failure.Loss?, _ error: Error) {
+        state = .failed(Failure(loss: loss, why: WalletFailure.text(error) ?? "It was stopped."))
     }
 
     // MARK: - Afterwards
 
-    /// The rows the engine has. What it left stays where it is, and so does
-    /// all of a store the user went on without.
+    /// The user typed the phrase in, and said whether it is the old wallet's.
+    /// The app may end before the accounts are taken.
+    private static let samePhrase = "oldWalletHasSamePhrase"
+
+    /// What each store's rows were when they were taken.
+    private var takenRows: [String: String] {
+        get { stores.defaults.dictionary(forKey: "oldAppTakenRows") as? [String: String] ?? [:] }
+        set { stores.defaults.set(newValue, forKey: "oldAppTakenRows") }
+    }
+
+    private static func digest(_ rows: [JSONValue]) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        var hash = SHA256()
+        for row in try rows.map({ try encoder.encode($0).base64EncodedString() }).sorted() { hash.update(data: Data("\(row)\n".utf8)) }
+        return Data(hash.finalize()).base64EncodedString()
+    }
+
+    /// The rows the engine has, once. What it left stays where it is, and so
+    /// does all of a store the user went on without. So does what the old app
+    /// has written since, on a phone that went back to it: nobody has that.
     private func cleanUpStores() async {
-        guard let status: Status = try? await runtime.ask("old_app.status") else { return }
-        for (name, answer) in status.taken where answer.left?.isEmpty == true {
-            if let store = OldStores.Store(rawValue: name) { try? stores.remove(store) }
+        stores.defaults.removeObject(forKey: Self.samePhrase)
+        var taken = takenRows
+        guard !taken.isEmpty, let status: Status = try? await runtime.ask("old_app.status") else { return }
+        for (name, digest) in taken {
+            if let store = OldStores.Store(rawValue: name), status.taken[name]?.left?.isEmpty == true,
+               let rows = try? stores.rows(of: store), (try? Self.digest(rows)) == digest {
+                do { try stores.remove(store) } catch { continue }
+            }
+            taken[name] = nil
         }
+        takenRows = taken
         OldKeychain.removeSwarmPassword()
     }
 
@@ -244,7 +283,11 @@ final class OldAppImport: CoreListener {
                   old.address == wallet.accounts.first?.address else { return }
             if stores.defaults.bool(forKey: Self.copyWanted) {
                 let copies = try await wallet.copies().copies
-                if !copies.contains(where: { $0.is_this_wallets == true }) { try await wallet.makeCopy() }
+                if !copies.contains(where: { $0.is_this_wallets == true }) {
+                    // It may ask for a face. The next unlock comes back to it.
+                    guard !runtime.isAway else { return }
+                    try await wallet.makeCopy()
+                }
             }
             let _: CoreSession.Nothing = try await runtime.ask("old_wallet.delete", old)
             stores.defaults.removeObject(forKey: Self.copyWanted)

@@ -168,6 +168,8 @@ nonisolated final class ScriptedNode: Sendable {
         case refuses(code: Int, String)
         /// It has it, and breaks off before it says so. Nobody knows.
         case breaksOff
+        /// It has it, and doesn't get to say so.
+        case keepsQuiet
     }
 
     struct Chain: Sendable {
@@ -204,6 +206,7 @@ nonisolated final class ScriptedNode: Sendable {
         guard let result else {
             // Nobody there, or nobody any more.
             guard method == "eth_sendRawTransaction", !chain.withLock(\.isGone) else { return nil }
+            if case .keepsQuiet = chain.withLock(\.taking) { try? await Task.sleep(for: .seconds(60)) }
             var lost = StubHTTP.Answer()
             (lost.status, lost.breaksOff) = (nil, .networkConnectionLost)
             return lost
@@ -242,7 +245,7 @@ nonisolated final class ScriptedNode: Sendable {
             switch chain.taking {
             case .takes: return .success(.string(hash(of: raw)))
             case .refuses(let code, let message): return .failure(.init(code: code, message: message))
-            case .breaksOff: return nil
+            case .breaksOff, .keepsQuiet: return nil
             }
         case "eth_getTransactionReceipt":
             guard let hash = params.first?.string, let worked = chain.mined[hash] else { return .success(.null) }

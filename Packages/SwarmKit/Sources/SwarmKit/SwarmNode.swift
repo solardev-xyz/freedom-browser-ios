@@ -136,6 +136,7 @@ public final class SwarmNode {
     private var running: Running?
     /// Starts and ends the node, one after the other.
     private static let lifecycle = DispatchQueue(label: "com.browser.Freedom.swarm", qos: .userInitiated)
+    private let turn = NodeTurn()
     private var pollTask: Task<Void, Never>?
     /// Last config handed to `start`, retained so `resume()` can rebind the
     /// gateway with the same RPC after a suspension reaped its loopback
@@ -260,6 +261,7 @@ public final class SwarmNode {
         guard running == nil, status != .starting, status != .stopping else { return .failed }
         lastConfig = config
         status = .starting
+        defer { turn.isOver() }
         append("starting ant node, dataDir: \(config.dataDir.path)")
         let transport = chainTransport.map(ChainTransportBox.init)
         let (logs, swap) = (unverifiedLogsRPC, swapEnabled)
@@ -294,11 +296,13 @@ public final class SwarmNode {
         return start
     }
 
-    /// Ends it, after whatever it is still at, such as a purchase. Nothing of
-    /// it runs any more afterwards.
+    /// Ends it, after whatever it is still at, such as its start or a
+    /// purchase. Nothing of it runs any more afterwards.
     public func stop() async {
+        while status == .starting || status == .stopping { await turn.wait() }
         guard let node = running else { return }
         status = .stopping
+        defer { turn.isOver() }
         append("shutting down…")
         pollTask?.cancel()
         pollTask = nil

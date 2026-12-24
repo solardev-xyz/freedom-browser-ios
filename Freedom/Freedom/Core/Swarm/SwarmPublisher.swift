@@ -96,7 +96,7 @@ final class SwarmPublisher {
         defer { if isOpen { source.url?.stopAccessingSecurityScopedResource() } }
 
         let upload = try await SwarmOwnUpload.of(source)
-        let made: Made = try await ask("swarm.publish", upload.params, upload.parts)
+        let made: Made = try await ask("swarm.publish", upload.params, upload.parts, deadline: .progress)
         if let tag = made.tag_uid { try await follow(tag) }
         try Task.checkCancellation()
         state = .done(reference: made.reference, name: upload.name)
@@ -116,11 +116,12 @@ final class SwarmPublisher {
     }
 
     private func ask<Answer: Decodable>(
-        _ method: String, _ params: JSONValue, _ parts: [SwarmParent.Part] = []
+        _ method: String, _ params: JSONValue, _ parts: [SwarmParent.Part] = [],
+        deadline: CoreDeadline = .session(300_000)
     ) async throws -> Answer {
         let session = try await stores.runtime.run().session
         let answered: SwarmStores.Answered = try await parents.with(.init(session: session, parts: parts)) { begun in
-            try await session.request(method, params, as: .shell, deadline: .progress, begun: begun)
+            try await session.request(method, params, as: .shell, deadline: deadline, begun: begun)
         }
         return try answered.value()
     }
@@ -247,16 +248,28 @@ nonisolated struct SwarmOwnUpload: Sendable {
 
     /// All there are, however deep, by their paths. Nobody means to publish
     /// what Finder leaves behind.
+    /// One that can't be read is no reason to publish the rest without it.
     private static func files(in folder: URL) throws -> [(url: URL, path: String, length: Int)] {
+        var unreadable: URL?
         guard let all = FileManager.default.enumerator(
             at: folder, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-            options: .producesRelativePathURLs
+            options: .producesRelativePathURLs,
+            errorHandler: { file, _ in
+                unreadable = file
+                return false
+            }
         ) else { throw Refused.unreadable(folder.lastPathComponent) }
         var found: [(url: URL, path: String, length: Int)] = []
         while let file = all.nextObject() as? URL {
-            guard file.lastPathComponent != ".DS_Store", let length = length(of: file) else { continue }
+            guard file.lastPathComponent != ".DS_Store" else { continue }
+            guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else {
+                throw Refused.unreadable(file.lastPathComponent)
+            }
+            guard values.isRegularFile == true else { continue }
+            guard let length = values.fileSize else { throw Refused.unreadable(file.lastPathComponent) }
             found.append((file, file.relativePath, length))
         }
+        if let unreadable { throw Refused.unreadable(unreadable.lastPathComponent) }
         return found.sorted { $0.path < $1.path }
     }
 }

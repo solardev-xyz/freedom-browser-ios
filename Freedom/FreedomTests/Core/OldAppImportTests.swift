@@ -210,6 +210,12 @@ final class OldAppImportTests: XCTestCase {
         XCTAssertTrue(wallet.isGuarded)
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertEqual(old.new().count, 3)
+        // It is a backup too, and the user is told so before the wallet goes.
+        for copy in try await wallet.copies().copies { try await wallet.delete(copy) }
+        let left = try await wallet.copies()
+        XCTAssertEqual(left.copies, [])
+        XCTAssertTrue(left.canRestore(wallet.accounts.first))
+        XCTAssertFalse(PhoneWallet.Copies().canRestore(wallet.accounts.first))
         try await wallet.delete()
     }
     #endif
@@ -290,6 +296,113 @@ final class OldAppImportTests: XCTestCase {
         try await wallet.delete()
     }
 
+    /// The app ends between the two, and the user has said it already.
+    func testThePhraseIsStillTheOldOneAfterARestart() async throws {
+        try XCTSkipUnless(Items("com.freedom.wallet").hadNone, "this simulator has a wallet of its own")
+        try fill()
+        start()
+        try await settled { $0 == .needsWallet(.init()) }
+        try await takeover.open(phrase: TestPhrase.words, isOldOne: true, withCopy: false)
+        _ = await door.shut(runtime)
+        start()
+        try await settled { $0 == .needsWallet(.init(isHere: true)) }
+        try await wallet.read()
+        try await wallet.unlock()
+        try await settled { $0 == .done }
+        try await wallet.read()
+        XCTAssertEqual(wallet.accounts.map(\.name), ["Main Wallet", "Savings", "Old one"])
+        try await wallet.delete()
+    }
+
+    /// A list of accounts that doesn't read may be of a wallet that is
+    /// missing. The user can open that one, and go on without the list.
+    func testAListOfAccountsThatDoesNotRead() async throws {
+        try XCTSkipUnless(Items("com.freedom.wallet").hadNone, "this simulator has a wallet of its own")
+        defaults.set(Data("{".utf8), forKey: WalletDefaults.userWallets)
+        start()
+        try await settled { $0 == .needsWallet(.init()) }
+        try await takeover.open(phrase: TestPhrase.words, isOldOne: true, withCopy: false)
+        try await settled { if case .failed(let failure) = $0 { failure.loss == .store(.accounts) } else { false } }
+        takeover.skip()
+        try await settled { $0 == .done }
+        try await wallet.read()
+        XCTAssertEqual(wallet.accounts.map(\.index), [0])
+        try await wallet.delete()
+    }
+
+    /// The user goes back to the old app for a while. What it writes then,
+    /// nobody has taken.
+    func testWhatTheOldAppWritesLaterStays() async throws {
+        try XCTSkipUnless(Items("com.freedom.wallet").hadNone, "this simulator has a wallet of its own")
+        context.insert(RadiclePermission(origin: site, connectedAt: time))
+        try context.save()
+        start()
+        try await settled { $0 == .done }
+        for _ in 0..<100 where try context.fetchCount(FetchDescriptor<RadiclePermission>()) > 0 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<RadiclePermission>()), 0)
+        _ = await door.shut(runtime)
+
+        let claims = folder.appending(path: "swarm-storage-claims.json")
+        try Data("""
+        {"version":1,"claims":{"\(batch)":{"origin":"app.eth","addedAt":"\(time.ISO8601Format())"}}}
+        """.utf8).write(to: claims)
+        context.insert(RadiclePermission(origin: "https://later.example", connectedAt: time))
+        try context.save()
+        // Also if the app ended before it had removed what was taken.
+        for left in [nil, ["swarm": "other rows", "radicle": "other rows"]] {
+            left.map { defaults.set($0, forKey: "oldAppTakenRows") }
+            start()
+            try await settled { $0 == .done }
+            try await Task.sleep(for: .milliseconds(500))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: claims.path))
+            XCTAssertEqual(try context.fetchCount(FetchDescriptor<RadiclePermission>()), 1)
+            XCTAssertEqual(defaults.dictionary(forKey: "oldAppTakenRows")?.count ?? 0, 0)
+            _ = await door.shut(runtime)
+        }
+    }
+
+    /// Nobody asks for a face behind the user's back.
+    func testNothingIsAskedWhileTheAppIsAway() async throws {
+        final class Leaving: CoreListener {
+            weak var runtime: CoreRuntime?
+            func began(_: CoreRuntime.Run) {}
+            func ended(_: CoreEnd) {}
+            func heard(_ event: CoreEvent) { if event.name == "vault.unlocked" { runtime?.left() } }
+        }
+
+        let (old, _) = try keep(.deviceBound)
+        let copies = Items("baby.freedom.wallet-copy")
+        addTeardownBlock { copies.removeNew() }
+        start()
+        let kept = OldWallet(place: .device, address: TestPhrase.address)
+        try await settled { $0 == .needsWallet(.init(wallets: [kept])) }
+        try await takeover.open(kept, withCopy: true)
+        try await settled { $0 == .done }
+        try await wallet.read()
+        // The copy is lost, and the phone has a passcode from now on.
+        copies.removeNew()
+        owner.hasPasscode = true
+        let leaving = Leaving()
+        leaving.runtime = runtime
+        runtime.add(leaving)
+        try await wallet.unlock()
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(owner.confirmed.filter { $0 == "Back up your wallet" }, [])
+        XCTAssertEqual(old.new().count, 3, "the old one stays until there is a copy")
+
+        runtime.returned()
+        leaving.runtime = nil
+        await wallet.lock()
+        try await wallet.unlock()
+        for _ in 0..<100 where !old.new().isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(old.new().count, 0)
+        XCTAssertEqual(copies.new().count, 1)
+        XCTAssertEqual(owner.confirmed.filter { $0 == "Back up your wallet" }.count, 1)
+        try await wallet.delete()
+    }
+
     func testGoingOnWithoutTheWallet() async throws {
         try XCTSkipUnless(Items("com.freedom.wallet").hadNone, "this simulator has a wallet of its own")
         try fill()
@@ -311,14 +424,14 @@ final class OldAppImportTests: XCTestCase {
         try Data("{".utf8).write(to: claims)
         try Data("[]".utf8).write(to: manifests)
         start()
-        func failed(at store: OldStores.Store) -> (OldAppImport.State) -> Bool {
-            { if case .failed(let failure) = $0 { failure.store == store } else { false } }
+        func failed(at loss: OldAppImport.Failure.Loss) -> (OldAppImport.State) -> Bool {
+            { if case .failed(let failure) = $0 { failure.loss == loss } else { false } }
         }
-        try await settled(isIt: failed(at: .swarm))
+        try await settled(isIt: failed(at: .claims))
         takeover.tryAgain()
-        try await settled(isIt: failed(at: .swarm))
+        try await settled(isIt: failed(at: .claims))
         takeover.skip()
-        try await settled(isIt: failed(at: .manifests))
+        try await settled(isIt: failed(at: .store(.manifests)))
         try FileManager.default.removeItem(at: manifests)
         takeover.tryAgain()
         try await settled { $0 == .done }

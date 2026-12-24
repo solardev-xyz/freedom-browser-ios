@@ -23,7 +23,7 @@ struct SwarmStores {
         let params = JSONValue.object(members.mapValues(\.json).merging(["op": .string(op)]) { $1 })
         let session = try await runtime.run().session
         let ask = { (begun: (@Sendable (UInt64) -> Void)?) async throws -> Answered in
-            try await session.request("swarm.\(store)", params, as: caller, deadline: .progress, begun: begun)
+            try await session.request("swarm.\(store)", params, as: caller, deadline: .session(300_000), begun: begun)
         }
         let answered = if let (parents, parent) = parent { try await parents.with(parent, ask) } else { try await ask(nil) }
         return try answered.value()

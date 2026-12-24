@@ -96,19 +96,23 @@ struct CoreOutbox {
         bytes += payload.count
     }
 
-    /// A piece of a body. It stays behind the answer it belongs to.
-    mutating func append(piece: Data, of id: UInt64) {
-        messages.append(Message(frame: CoreFrame(kind: CoreFrame.data, payload: piece), stream: id))
+    /// A piece of a body, or its end. It stays behind the answer it belongs
+    /// to.
+    mutating func append(_ kind: UInt8 = CoreFrame.data, piece: Data, of id: UInt64) {
+        messages.append(Message(frame: CoreFrame(kind: kind, payload: piece), stream: id))
         bytes += piece.count
     }
 
-    /// Drops the pieces of a body that haven't left.
-    mutating func withdraw(piecesOf id: UInt64) {
+    /// Drops what hasn't left of a body. False if there is nothing.
+    @discardableResult
+    mutating func withdraw(piecesOf id: UInt64) -> Bool {
+        let before = messages.count
         messages.removeAll {
             guard $0.stream == id else { return false }
             bytes -= $0.frame.payload.count
             return true
         }
+        return messages.count < before
     }
 
     mutating func append(reply: Data, to id: UInt64) {

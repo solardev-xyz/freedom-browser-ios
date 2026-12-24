@@ -203,7 +203,8 @@ final class WalletNodes: CoreListener {
     private func settleOnce() async {
         let isSwarmOn = settings.swarmNodeEnabled && !isHeld, isRadicleOn = settings.radicleNodeEnabled && !isHeld
         if !isSwarmOn {
-            (swarmWait, ownSwarm, swarmAddress) = (nil, nil, nil)
+            (swarmWait, swarmAddress) = (nil, nil)
+            stopLooking()
             await swarm.stop()
         }
         if !isRadicleOn {
@@ -222,6 +223,8 @@ final class WalletNodes: CoreListener {
             log.error("nobody says whose the nodes are: \(error.localizedDescription, privacy: .public)")
             if isSwarmOn, swarm.status != .running { swarmWait = .later }
             if isRadicleOn, radicle.status != .running { radicleWait = .later }
+            // One that runs may have to be another's by now.
+            tryAgain()
         }
     }
 
@@ -241,6 +244,9 @@ final class WalletNodes: CoreListener {
     @ObservationIgnored private var swarmStart: CoreNodeStart?
 
     private func settle(_ who: Identities.Swarm, _ session: CoreSession) async {
+        // Without a wallet the node may get something again, also after the
+        // user said that what it had can be out of reach.
+        if who.from == .own { defaults.removeObject(forKey: Self.agreed) }
         // Ant's own identity is in its folder. What was the wallet's there,
         // the engine has taken off.
         let hasOwn = FileManager.default.fileExists(atPath: config.dataDir.appending(path: "identity.json").path)
@@ -259,25 +265,32 @@ final class WalletNodes: CoreListener {
             isSwarmSwitching = false
             swarmStart = start
             swarmWait = Self.wait(after: start)
-            guard start.runs else { return ownSwarm = nil }
+            guard start.runs else { return stopLooking() }
         }
         swarmWait = nil
         let isWallets = who.address?.isSame(as: swarm.walletAddress) == true
         swarmAddress = isWallets ? swarm.walletAddress : nil
-        if isAsked, !isWallets, let wallet = who.address { lookInto(wallet) } else { ownSwarm = nil }
+        if isAsked, !isWallets, let wallet = who.address { lookInto(wallet) } else { stopLooking() }
     }
 
-    @ObservationIgnored private var looking: Task<Void, Never>?
+    @ObservationIgnored private var looking: (wallet: String, task: Task<Void, Never>)?
+
+    private func stopLooking() {
+        looking?.task.cancel()
+        (looking, ownSwarm) = (nil, nil)
+    }
 
     /// Whether the node has anything that the wallet's wouldn't. If it has
     /// nothing, nobody needs to be asked.
     private func lookInto(_ wallet: String) {
-        guard looking == nil, ownSwarm?.wallet != wallet || ownSwarm?.holdings == nil else { return }
-        looking = Task { [weak self, patience, look] in
-            defer { self?.looking = nil }
+        guard looking?.wallet != wallet, ownSwarm?.wallet != wallet || ownSwarm?.holdings == nil else { return }
+        stopLooking()
+        looking = (wallet, Task { [weak self, patience, look] in
+            // Whoever stops it has let go of it.
+            defer { if !Task.isCancelled { self?.looking = nil } }
             for turn in 1... {
                 let holdings = await look()
-                guard let self, let own = ownAddress(beside: wallet) else { return }
+                guard !Task.isCancelled, let self, let own = ownAddress(beside: wallet) else { return }
                 if let holdings, holdings.isNothing { return agree(to: wallet) }
                 // A node that has just started can't tell for a while.
                 if holdings != nil || turn >= 20 {
@@ -286,7 +299,7 @@ final class WalletNodes: CoreListener {
                 if holdings != nil { return }
                 try? await Task.sleep(for: turn < 20 ? patience : patience * 10)
             }
-        }
+        })
     }
 
     /// The node's own address, while it still runs under it.

@@ -34,11 +34,16 @@ struct OldStores {
         OldKeychain.mayHaveAny || Store.allCases.contains(where: mayHave)
     }
 
-    /// Whether some of it needs the wallet it was for. A wallet that isn't
-    /// in the Keychain may still be on its way there then.
-    func needWallet() throws -> Bool {
-        try accounts().count > 1 || count(DappPermission.self) > 0 || count(SwarmFeedRecord.self) > 0
-            || count(SwarmFeedIdentity.self) > 0
+    /// Whether some of it needs the wallet it was for, as what doesn't read
+    /// may. A wallet that isn't in the Keychain may still be on its way there
+    /// then.
+    var needWallet: Bool {
+        do {
+            return try accounts().count > 1 || count(DappPermission.self) > 0 || count(SwarmFeedRecord.self) > 0
+                || count(SwarmFeedIdentity.self) > 0
+        } catch {
+            return true
+        }
     }
 
     private func mayHave(_ store: Store) -> Bool {
@@ -64,7 +69,10 @@ struct OldStores {
         switch store {
         case .accounts: try accounts()
         case .dapp: try dapp()
-        case .swarm: try swarmSites() + claims()
+        case .swarm:
+            try swarmSites() + {
+                do { return try claims() } catch { throw ClaimsUnreadable(error: error) }
+            }()
         case .manifests: try manifests()
         case .feeds: try feeds()
         case .radicle: try radicle()
@@ -131,6 +139,11 @@ struct OldStores {
                 "added_at_ms": .date(claim.addedAt),
             ]]
         }
+    }
+
+    struct ClaimsUnreadable: LocalizedError {
+        let error: any Error
+        var errorDescription: String? { error.localizedDescription }
     }
 
     /// For a file of claims that doesn't read. The engine then says of every

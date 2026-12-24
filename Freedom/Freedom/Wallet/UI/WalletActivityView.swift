@@ -123,10 +123,7 @@ private struct WaitingPaymentCard: View {
     private var title: String {
         // The history has the token's name.
         let record = payments.history.first { $0.metadata?.intentId == payment.intent_id }
-        return record.map { WalletActivityFormatting.title($0, chain: chain) }
-            ?? WalletActivityFormatting.title(
-                amount: payment.amount, asset: payment.asset, symbol: nil, decimals: nil, kind: payment.kind, chain: chain
-            )
+        return WalletActivityFormatting.title(payment, record, chain: chain)
     }
 
     private var meta: String {
@@ -311,24 +308,32 @@ struct WalletActivityStatusBadge: View {
 enum WalletActivityFormatting {
     static func title(_ entry: PaymentRecord, chain: Chain?) -> String {
         title(
-            amount: entry.amount, asset: entry.asset, symbol: entry.metadata?.symbol, decimals: entry.metadata?.decimals,
+            "Sent", amount: entry.amount, asset: entry.asset, symbol: entry.metadata?.symbol, decimals: entry.metadata?.decimals,
             kind: entry.kind, chain: chain
+        )
+    }
+
+    /// One that waits may not have been sent.
+    static func title(_ payment: WaitingPayment, _ record: PaymentRecord?, chain: Chain?) -> String {
+        title(
+            "Payment of", amount: payment.amount, asset: payment.asset, symbol: record?.metadata?.symbol,
+            decimals: record?.metadata?.decimals, kind: payment.kind, chain: chain
         )
     }
 
     /// A token nobody has named the decimals of isn't given an amount: it
     /// would be off by any factor.
     static func title(
-        amount: String?, asset: String?, symbol: String?, decimals: Int?, kind: PaymentKind, chain: Chain?
+        _ what: String, amount: String?, asset: String?, symbol: String?, decimals: Int?, kind: PaymentKind, chain: Chain?
     ) -> String {
         let known = asset.flatMap { asset in
             chain.flatMap { TokenRegistry.tokens(for: $0).first { $0.address?.asString().lowercased() == asset.lowercased() } }
         }
         let decimals = decimals ?? known?.decimals ?? (asset == nil ? BalanceFormatter.nativeDecimals : nil)
         let symbol = symbol ?? known?.symbol ?? (asset == nil ? chain?.nativeSymbol : nil) ?? "tokens"
-        guard let amount = amount.flatMap({ BigUInt($0) }), let decimals else { return kind == .site ? "Contract call" : "Sent \(symbol)" }
+        guard let amount = amount.flatMap({ BigUInt($0) }), let decimals else { return kind == .site ? "Contract call" : "\(what) \(symbol)" }
         if amount == 0, kind == .site { return "Contract call" }
-        return "Sent \(BalanceFormatter.format(wei: amount, decimals: decimals, symbol: symbol))"
+        return "\(what) \(BalanceFormatter.format(wei: amount, decimals: decimals, symbol: symbol))"
     }
 
     static func subtitle(_ entry: PaymentRecord, chain: Chain?) -> String {
