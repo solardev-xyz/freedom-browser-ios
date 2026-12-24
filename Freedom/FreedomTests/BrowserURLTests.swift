@@ -160,15 +160,17 @@ final class BrowserURLTests: XCTestCase {
         for (typed, tail) in [
             ("foo.eth/für", "/f%C3%BCr"), ("ens://foo.eth/a b?c=d e#ü", "/a%20b?c=d%20e#%C3%BC"),
             ("🦇.eth/<b>?\"x\"=1", "/%3Cb%3E?%22x%22=1"), ("foo.gwei/f%C3%BCr", "/f%C3%BCr"), ("foo.tez/ü", "/%C3%BC"),
-            ("foo.eth?ü", "?%C3%BC"), ("foo.eth#ü#ü", "#%C3%BC%23%C3%BC"), ("ens://foo.eth", ""), ("foo.eth/%zz ü", nil),
+            ("foo.eth?ü", "?%C3%BC"), ("foo.eth#ü#ü", "#%C3%BC%23%C3%BC"), ("ens://foo.eth", ""),
+            ("foo.eth/a%20b/ü", "/a%20b/%C3%BC"), ("foo.eth/x?c=d%2Fü#%23ü", "/x?c=d%2F%C3%BC#%23%C3%BC"),
+            ("foo.eth/%zzü", "/%25zz%C3%BC"), ("foo.eth/%", "/%25"), ("foo.eth/?a[]=1", "/?a%5B%5D=1"),
         ] {
-            let url = try XCTUnwrap(BrowserURL.parse(typed) ?? BrowserURL.parse("foo.eth/"), typed)
+            let url = try XCTUnwrap(BrowserURL.parse(typed), typed)
             let path = switch url {
             case .ens(_, let path, _): path
             case .tez(_, let path): path
             default: "none"
             }
-            if let tail { XCTAssertEqual(path, tail, typed) }
+            XCTAssertEqual(path, tail, typed)
             XCTAssertNotNil(URL(string: "ens://name" + path, encodingInvalidCharacters: false), typed)
             _ = url.url
         }
