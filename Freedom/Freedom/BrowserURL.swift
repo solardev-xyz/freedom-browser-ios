@@ -190,9 +190,21 @@ enum BrowserURL: Hashable {
     }
 
     /// A name's path as typed, which may have spaces and letters no URL has
-    /// (`foo.eth/für alle`), in the percent-encoded form a tail has.
+    /// (`ens://foo.eth/für alle`), in the percent-encoded form a tail has.
+    /// What is encoded already stays (`foo.eth/a%20b/ü`), where `URL(string:)`
+    /// would encode its `%` again.
     private static func typedTail(_ typed: Substring) -> String? {
-        URL(string: "ens://name\(typed)").map(extractTail)
+        let asTyped = URL(string: "ens://name\(typed)", encodingInvalidCharacters: false)
+        if let asTyped { return extractTail(asTyped) }
+        let encoded = typed.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).map { part in
+            let pieces = part.split(separator: "%", omittingEmptySubsequences: false)
+            return pieces.enumerated().map { index, piece in
+                let isEscape = piece.utf8.prefix(2).filter { Character(UnicodeScalar($0)).isHexDigit }.count == 2
+                return (index == 0 ? "" : isEscape ? "%" : "%25")
+                    + (piece.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")
+            }.joined()
+        }.joined(separator: "#")
+        return URL(string: "ens://name\(encoded)", encodingInvalidCharacters: false).map(extractTail)
     }
 
     private static func looksLikeHostname(_ s: String) -> Bool {
