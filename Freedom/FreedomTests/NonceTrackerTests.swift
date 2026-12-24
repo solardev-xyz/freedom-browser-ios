@@ -25,14 +25,17 @@ final class NonceTrackerTests: XCTestCase {
         XCTAssertEqual(chainStack.chains.asked.map(\.params), [[.string(address), "pending"]])
     }
 
-    func testMarkSentBumpsCachedNonceAheadOfChain() async throws {
-        // Chain reports 5 both times. After marking nonce 5 as sent, the
-        // next call should return 6 (our optimistic next), not 5 (what the
-        // chain still shows because the tx hasn't propagated).
-        let tracker = tracker("0x5", "0x5")
+    /// The chain may not count it yet.
+    func testATakenNonceIsNotGivenAgain() async throws {
+        let tracker = tracker("0x5")
         _ = try await tracker.next(for: address, on: .gnosis)
-        tracker.markSent(address: address, on: .gnosis, usedNonce: 5)
-        let next = try await tracker.next(for: address, on: .gnosis)
+        XCTAssertTrue(tracker.take(5, for: address, on: .gnosis))
+        XCTAssertTrue(tracker.isTaken(5, for: address, on: .gnosis))
+        var next = try await tracker.next(for: address, on: .gnosis)
+        XCTAssertEqual(next, 6)
+        // One a page named itself, before or after it.
+        for other in [3, 5, 1_000_000] { XCTAssertFalse(tracker.take(other, for: address, on: .gnosis)) }
+        next = try await tracker.next(for: address, on: .gnosis)
         XCTAssertEqual(next, 6)
     }
 
@@ -41,20 +44,25 @@ final class NonceTrackerTests: XCTestCase {
         // later). The cache shouldn't artificially hold nonce 6 back.
         let tracker = tracker("0x5", "0x7")
         _ = try await tracker.next(for: address, on: .gnosis)
-        tracker.markSent(address: address, on: .gnosis, usedNonce: 5)
+        XCTAssertTrue(tracker.take(5, for: address, on: .gnosis))
         let next = try await tracker.next(for: address, on: .gnosis)
         XCTAssertEqual(next, 7)
     }
 
-    func testInvalidateResetsToChain() async throws {
-        let tracker = tracker("0x5", "0x5")
+    /// One that wasn't sent leaves its nonce to the next, but takes none
+    /// from those before and after it.
+    func testANonceGivenBack() async throws {
+        let tracker = tracker("0x5")
         _ = try await tracker.next(for: address, on: .gnosis)
-        tracker.markSent(address: address, on: .gnosis, usedNonce: 5)
-        tracker.invalidate(address: address, on: .gnosis)
-        let next = try await tracker.next(for: address, on: .gnosis)
-        // After invalidate + re-fetch, we're back to whatever the chain
-        // reports — the optimistic increment is gone.
-        XCTAssertEqual(next, 5)
+        XCTAssertTrue(tracker.take(5, for: address, on: .gnosis))
+        XCTAssertTrue(tracker.take(6, for: address, on: .gnosis))
+        tracker.giveBack(6, for: address, on: .gnosis)
+        var next = try await tracker.next(for: address, on: .gnosis)
+        XCTAssertEqual(next, 6)
+        XCTAssertTrue(tracker.take(6, for: address, on: .gnosis))
+        tracker.giveBack(5, for: address, on: .gnosis)
+        next = try await tracker.next(for: address, on: .gnosis)
+        XCTAssertEqual(next, 7)
     }
 
     func testSeparateAccountsDontShareCache() async throws {
@@ -70,7 +78,7 @@ final class NonceTrackerTests: XCTestCase {
         // internally so the user's checksum casing doesn't fragment state.
         let tracker = tracker("0x5", "0x5")
         _ = try await tracker.next(for: "0xABCD", on: .gnosis)
-        tracker.markSent(address: "0xABCD", on: .gnosis, usedNonce: 5)
+        XCTAssertTrue(tracker.take(5, for: "0xABCD", on: .gnosis))
         let next = try await tracker.next(for: "0xabcd", on: .gnosis)
         XCTAssertEqual(next, 6, "mixed-case addresses should share cache")
     }

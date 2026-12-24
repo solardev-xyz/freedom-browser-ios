@@ -2,10 +2,9 @@ import Foundation
 
 /// Per-(account, chain) pending-nonce cache. Two consecutive sends within
 /// the same tab of RPC visibility would otherwise both fetch the same
-/// `eth_getTransactionCount("pending")` value and collide. We fetch once,
-/// then optimistically increment locally once one was sent; the next
-/// RPC-fetched value either matches (good) or supersedes us (recover by
-/// re-fetching).
+/// `eth_getTransactionCount("pending")` value and collide. A nonce counts as
+/// used from the moment its transaction is handed on, and until the chain
+/// says more.
 @MainActor
 final class NonceTracker {
     private struct Key: Hashable {
@@ -33,18 +32,26 @@ final class NonceTracker {
         return fromChain
     }
 
-    /// Call once a transaction was sent, or may have been, so the next
-    /// `next(_:)` returns `usedNonce + 1` even if the node hasn't seen it.
-    func markSent(address: String, on chain: Chain, usedNonce: Int) {
-        let key = Key(address: address.lowercased(), chainID: chain.id)
-        cache[key] = usedNonce + 1
+    /// Whether a later transaction has it, or the chain counts it as used.
+    func isTaken(_ nonce: Int, for address: String, on chain: Chain) -> Bool {
+        cache[Key(address: address.lowercased(), chainID: chain.id)].map { $0 > nonce } ?? false
     }
 
-    /// Drop a cached value when a broadcast fails — forces the next `next(_:)`
-    /// to re-read from chain, avoiding an off-by-one if we optimistically
-    /// incremented for a tx that never landed.
-    func invalidate(address: String, on chain: Chain) {
-        cache.removeValue(forKey: Key(address: address.lowercased(), chainID: chain.id))
+    /// Takes the nonce of a transaction about to be sent, if it is the next
+    /// one. A page may have named another: an earlier one is replaced, and
+    /// one further on leaves the next one free.
+    func take(_ nonce: Int, for address: String, on chain: Chain) -> Bool {
+        let key = Key(address: address.lowercased(), chainID: chain.id)
+        guard cache[key] == nonce else { return false }
+        cache[key] = nonce + 1
+        return true
+    }
+
+    /// The transaction surely wasn't sent. If another took the next nonce
+    /// meanwhile, this one stays taken.
+    func giveBack(_ nonce: Int, for address: String, on chain: Chain) {
+        let key = Key(address: address.lowercased(), chainID: chain.id)
+        if cache[key] == nonce + 1 { cache[key] = nonce }
     }
 
     private func fetchPendingNonce(address: String, on chain: Chain) async throws -> Int {

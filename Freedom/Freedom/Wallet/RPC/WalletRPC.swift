@@ -31,6 +31,7 @@ struct WalletRPC {
 
     /// The fields the transaction history keeps from `eth_getTransactionReceipt`.
     struct TransactionReceipt: Decodable, Equatable {
+        let transactionHash: String?
         /// `0x1` success, `0x0` reverted.
         let status: String?
         let blockNumber: String?
@@ -47,12 +48,16 @@ struct WalletRPC {
         }
     }
 
-    /// Nil while the transaction isn't in a block.
+    /// Nil while the transaction isn't in a block. Another one's receipt says
+    /// nothing about it.
     func getTransactionReceipt(hash: String, on chain: Chain) async throws -> TransactionReceipt? {
         let answer = try await chains.read(
             ChainAsk(chainID: chain.id, method: "eth_getTransactionReceipt", params: [.string(hash)])
         )
-        return answer.isNull ? nil : try answer.value()
+        guard !answer.isNull else { return nil }
+        let receipt: TransactionReceipt = try answer.value()
+        guard receipt.transactionHash?.lowercased() == hash.lowercased() else { throw ChainFailure.unreadable }
+        return receipt
     }
 
     private func call<Value: Decodable>(_ method: String, _ params: [JSONValue], on chain: Chain) async throws -> Value {

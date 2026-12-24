@@ -15,6 +15,7 @@ final class TransactionService {
         case recipientInvalid
         case gasEstimateFailed
         case insufficientBalance
+        case overtaken
         case signingFailed
         case broadcastMalformed
         case confirmationTimeout
@@ -25,6 +26,7 @@ final class TransactionService {
             case .recipientInvalid: return "Recipient isn't a valid Ethereum address."
             case .gasEstimateFailed: return "The network couldn't estimate gas — the transaction may be rejected. Check the recipient and amount."
             case .insufficientBalance: return "Not enough balance to cover the amount plus the network fee."
+            case .overtaken: return "Another transaction was sent in the meantime. Go back and start this one again."
             case .signingFailed: return "Couldn't sign the transaction. Unlock the wallet and try again."
             case .broadcastMalformed: return "Signed transaction is malformed — please report this."
             case .confirmationTimeout: return "Transaction hasn't confirmed within the expected window. It may still land — check the explorer."
@@ -71,6 +73,9 @@ final class TransactionService {
         let nonce: Int
         let gasPrice: BigUInt
         let gasLimit: BigUInt
+        /// Whether the page chose the nonce. It may mean to replace a
+        /// transaction.
+        var isNonceGiven = false
 
         /// Worst-case fee the user pays for this tx. Computed to avoid
         /// drift if callers mutate the underlying gas fields.
@@ -126,7 +131,7 @@ final class TransactionService {
         if let nonce = decoded.nonce,
            let gasPrice = decoded.gasPriceWei,
            let gasLimit = decoded.gasLimit {
-            return Quote(from: decoded.from, nonce: nonce, gasPrice: gasPrice, gasLimit: gasLimit)
+            return Quote(from: decoded.from, nonce: nonce, gasPrice: gasPrice, gasLimit: gasLimit, isNonceGiven: true)
         }
         let estimated = try await prepare(
             from: decoded.from,
@@ -139,23 +144,26 @@ final class TransactionService {
             from: decoded.from,
             nonce: decoded.nonce ?? estimated.nonce,
             gasPrice: decoded.gasPriceWei ?? estimated.gasPrice,
-            gasLimit: decoded.gasLimit ?? estimated.gasLimit
+            gasLimit: decoded.gasLimit ?? estimated.gasLimit,
+            isNonceGiven: decoded.nonce != nil
         )
     }
 
-    /// Build → sign → broadcast. Caller pre-committed to `quote`. A
-    /// transaction that may have been sent is kept like one that was: its
-    /// nonce is taken, and its receipt is waited for. If it surely wasn't
-    /// sent, this throws, and the next `prepare` asks the chain for the
-    /// nonce again.
+    /// Build → sign → broadcast. Caller pre-committed to `quote`. Its nonce
+    /// is taken and it is in the history before anyone else has it, so it is
+    /// found again even if the app ends meanwhile. One that may have been
+    /// sent is kept like one that was, and its receipt is waited for. If it
+    /// surely wasn't sent, this throws, and nothing of it is left.
     func send(
         to: EthereumAddress,
         valueWei: BigUInt,
         data: Data,
         quote: Quote,
         on chain: Chain,
-        record context: WalletTransactionContext? = nil
+        record context: WalletTransactionContext
     ) async throws -> SentTransaction {
+        let sender = quote.from.asString()
+        guard quote.isNonceGiven || !nonceTracker.isTaken(quote.nonce, for: sender, on: chain) else { throw Error.overtaken }
         let account = try vault.signingAccount()
 
         let tx = EthereumTransaction(
@@ -177,6 +185,9 @@ final class TransactionService {
         }
         guard let raw = signed.raw else { throw Error.broadcastMalformed }
 
+        let hash = raw.web3.keccak256.web3.hexString
+        let hasTakenNonce = nonceTracker.take(quote.nonce, for: sender, on: chain)
+        let entry = history?.begin(txHash: hash, chainID: chain.id, from: sender, context: context)
         let sent: SentTransaction
         do {
             // `raw.web3.hexString` already includes the `0x` prefix;
@@ -184,18 +195,23 @@ final class TransactionService {
             // param and got -32602 back. Don't.
             sent = try await rpc.chains.send(raw.web3.hexString, chainID: chain.id)
         } catch {
-            nonceTracker.invalidate(address: quote.from.asString(), on: chain)
+            if hasTakenNonce { nonceTracker.giveBack(quote.nonce, for: sender, on: chain) }
+            if let entry { history?.end(entry, wasSent: .no) }
             throw error
         }
-        nonceTracker.markSent(address: quote.from.asString(), on: chain, usedNonce: quote.nonce)
-        if let context, let history {
-            // Best-effort ledger: the broadcast already happened.
-            let row = history.record(txHash: sent.hash, chainID: chain.id, from: quote.from.asString(), context: context)
+        if let history, let entry, let row = history.end(entry, wasSent: sent.isCertain ? .yes : .maybe) {
             history.track(row, pollInterval: chain.pollInterval) { [rpc] hash, _ in
                 try await rpc.getTransactionReceipt(hash: hash, on: chain)
             }
         }
         return sent
+    }
+
+    /// Whether a transaction of this account may be out that nobody could
+    /// vouch for. The next one may then be the same payment once more, so
+    /// the user has to decide about it.
+    func hasUncertain(from sender: EthereumAddress, on chain: Chain) -> Bool {
+        history?.hasUncertain(from: sender.asString(), chainID: chain.id) ?? false
     }
 
     /// Polls for the receipt until it says how the transaction ended, or

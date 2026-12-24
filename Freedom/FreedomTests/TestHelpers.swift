@@ -48,11 +48,13 @@ final class FakeChains: ChainAccess {
     var page: Result<ChainDocument, ChainFailure> = .failure(ChainFailure(message: "no page"))
     /// What becomes of a transaction.
     var sending: Result<Bool, ChainFailure> = .success(true)
+    var whenSending: (() async -> Void)?
     private(set) var asked: [ChainAsk] = []
     private(set) var sent: [String] = []
 
     func send(_ transaction: String, chainID _: Int) async throws -> SentTransaction {
         sent.append(transaction)
+        await whenSending?()
         return SentTransaction(
             hash: transaction.web3.hexData!.web3.keccak256.web3.hexString, isCertain: try sending.get()
         )

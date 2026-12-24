@@ -92,6 +92,9 @@ struct SendTransactionDetails {
     let chain: Chain
     var recipientName: AddressName = .none
     var autoApproveOffer: AutoApproveOffer? = nil
+    /// Whether an earlier one may still go through: this may be the same
+    /// payment once more, so no rule approves it.
+    var followsUncertain = false
 }
 
 /// Eligibility envelope for the `ApproveTxSheet` auto-approve toggle.

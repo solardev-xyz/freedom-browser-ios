@@ -198,6 +198,21 @@ final class ChainSendTests: XCTestCase {
         await assertSent(certain: false)
     }
 
+    /// The connection breaks off, or never came about: what the system calls
+    /// it doesn't tell the two apart.
+    func testAServerThatAnsweredHasSeenIt() async {
+        use(["https://a.example"])
+        for code: URLError.Code in [.notConnectedToInternet, .secureConnectionFailed, .cannotConnectToHost] {
+            var answer = StubHTTP.Answer(200, #"{"jsonrpc":"#)
+            answer.breaksOff = code
+            servers.withLock { [answer] in $0["a.example"] = answer }
+            await assertSent(certain: false)
+            answer.status = nil
+            servers.withLock { [answer] in $0["a.example"] = answer }
+            await assertNotSent(nil)
+        }
+    }
+
     // MARK: - Ends
 
     /// The user has approved it, so it goes on without whoever asked for it,

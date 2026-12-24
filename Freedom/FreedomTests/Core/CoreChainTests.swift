@@ -318,6 +318,33 @@ final class CoreChainTests: XCTestCase {
         XCTAssertEqual(pair, ChainFees(gasPrice: 2_000_000_000, baseFee: 1_000_000_000))
     }
 
+    /// The same where the block never comes.
+    func testAPriceThatIsOutOfDateBeforeTheBlockFails() async throws {
+        use(["https://a.example"])
+        let block = expectation(description: "the block was asked for after the price came")
+        block.assertForOverFulfill = false
+        let isStuck = Mutex(true)
+        servers.answers = { host, body in
+            switch body["method"] {
+            case "eth_gasPrice": .result(host == "a.example" ? "0x174876e800" : "0x77359400")
+            case "eth_maxPriorityFeePerGas": .result("0x5f5e100")
+            default: nil
+            }
+        }
+        servers.whenAskedFor = { host, body in
+            guard host == "a.example", body["method"] == "eth_getBlockByNumber" else { return }
+            try? await Task.sleep(for: .milliseconds(300))
+            block.fulfill()
+            for _ in 0..<300 where isStuck.withLock(\.self) { try? await Task.sleep(for: .milliseconds(10)) }
+        }
+        async let fees = chain.fees(chainID: 100)
+        await fulfillment(of: [block], timeout: 10)
+        use(["https://b.example"])
+        isStuck.withLock { $0 = false }
+        let price = try await fees.gasPrice
+        XCTAssertEqual(price, 2_000_000_000)
+    }
+
     // MARK: - A contract's page
 
     private let app = OnchainAppRef(address: "0x00000095643CFfA7D9fae407a84dfCB6406456c6", chainID: 100)!

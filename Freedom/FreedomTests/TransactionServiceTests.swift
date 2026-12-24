@@ -177,12 +177,19 @@ final class TransactionServiceTests: XCTestCase {
         service.history = history
         chains.answers = ["eth_getTransactionCount": ["0x7"], "eth_getTransactionReceipt": [.null]]
         chains.sending = .success(false)
+        _ = try await service.nonceTracker.next(for: sender, on: .gnosis)
         let sent = try await send(service, nonce: 7)
         XCTAssertFalse(sent.isCertain)
         XCTAssertEqual(history.entries.map(\.txHash), [sent.hash])
         XCTAssertEqual(history.entries.first?.status, .pending)
+        XCTAssertTrue(service.hasUncertain(from: EthereumAddress(sender), on: .gnosis))
         var next = try await service.nonceTracker.next(for: sender, on: .gnosis)
         XCTAssertEqual(next, 8)
+        // Prepared before that one was sent, it would take its place.
+        do {
+            let sent = try await send(service, nonce: 7)
+            XCTFail("\(sent)")
+        } catch TransactionService.Error.overtaken {}
 
         // One that surely wasn't sent leaves nothing behind.
         chains.sending = .failure(ChainFailure(message: "nonce too low", code: -32000))
@@ -192,7 +199,28 @@ final class TransactionServiceTests: XCTestCase {
         } catch { XCTAssertEqual((error as? ChainFailure)?.message, "nonce too low") }
         XCTAssertEqual(history.entries.count, 1)
         next = try await service.nonceTracker.next(for: sender, on: .gnosis)
-        XCTAssertEqual(next, 7, "the chain's word counts again")
+        XCTAssertEqual(next, 8, "the one before it may still be out")
+        history.clearAll()
+    }
+
+    /// While it is on its way, its nonce is taken and it can be found.
+    func testATransactionOnItsWay() async throws {
+        let service = makeService(vault: try await makeUnlockedVault())
+        let container = try inMemoryContainer(for: WalletTransactionRecord.self)
+        let history = WalletTransactionHistoryStore(context: container.mainContext)
+        service.history = history
+        chains.answers = ["eth_getTransactionCount": ["0x7"], "eth_getTransactionReceipt": [.null]]
+        let nonce = try await service.nonceTracker.next(for: sender, on: .gnosis)
+        var seen: [String] = []
+        var next: Int?
+        chains.whenSending = { [sender] in
+            seen = history.entries.map(\.txHash)
+            next = try? await service.nonceTracker.next(for: sender, on: .gnosis)
+        }
+        let sent = try await send(service, nonce: nonce)
+        XCTAssertEqual(seen, [sent.hash])
+        XCTAssertEqual(next, 8)
+        XCTAssertFalse(service.hasUncertain(from: EthereumAddress(sender), on: .gnosis))
         history.clearAll()
     }
 
@@ -212,7 +240,9 @@ final class TransactionServiceTests: XCTestCase {
     func testAwaitConfirmationReturnsBlockNumberWhenSeen() async throws {
         // A block alone doesn't say how it ended.
         chains.answers["eth_getTransactionReceipt"] = [
-            .null, ["blockNumber": "0x7b"], ["status": "0x1"], "odd", ["blockNumber": "0x7b", "status": "0x1"],
+            .null, ["transactionHash": "0xaaa", "blockNumber": "0x7b"], ["transactionHash": "0xaaa", "status": "0x1"], "odd",
+            ["transactionHash": "0xbbb", "blockNumber": "0x7a", "status": "0x0"],
+            ["transactionHash": "0xaaa", "blockNumber": "0x7b", "status": "0x1"],
         ]
         let vault = try await makeUnlockedVault()
         let service = makeService(vault: vault)
@@ -245,7 +275,9 @@ final class TransactionServiceTests: XCTestCase {
     }
 
     func testAwaitConfirmationRejectsARevertedTransaction() async throws {
-        chains.answers["eth_getTransactionReceipt"] = [["blockNumber": "0x7b", "status": "0x0"]]
+        chains.answers["eth_getTransactionReceipt"] = [
+            ["transactionHash": "0xaaa", "blockNumber": "0x7b", "status": "0x0"],
+        ]
         let vault = try await makeUnlockedVault()
         let service = makeService(vault: vault)
 

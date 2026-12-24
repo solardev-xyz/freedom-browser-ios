@@ -328,7 +328,8 @@ final class EthereumBridge: NSObject, WKScriptMessageHandler {
         // firing `transactionService.send(...)` on a locked vault would
         // throw `notUnlocked` and surface as a generic broadcast error
         // instead of giving the user a chance to unlock.
-        if let offer, autoApproveStore.matches(offer), vault.state == .unlocked {
+        let followsUncertain = transactionService.hasUncertain(from: decoded.from, on: chain)
+        if let offer, autoApproveStore.matches(offer), vault.state == .unlocked, !followsUncertain {
             return await broadcastAutoApproved(
                 id: id, origin: origin, decoded: decoded, chain: chain
             )
@@ -356,7 +357,8 @@ final class EthereumBridge: NSObject, WKScriptMessageHandler {
             quote: quote,
             chain: chain,
             recipientName: recipientName,
-            autoApproveOffer: offer
+            autoApproveOffer: offer,
+            followsUncertain: followsUncertain
         )
 
         switch await parkAndAwait(origin: origin, kind: .sendTransaction(details)) {

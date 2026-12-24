@@ -51,7 +51,7 @@ struct ApproveTxSheet: View {
             // instead of re-asking — re-asking defeats the "always
             // approve …" promise the user already opted into.
             .task(id: vault.state) {
-                guard vault.state == .unlocked,
+                guard vault.state == .unlocked, !details.followsUncertain,
                       let offer = details.autoApproveOffer,
                       autoApproveStore.matches(offer)
                 else { return }
@@ -63,6 +63,7 @@ struct ApproveTxSheet: View {
 
     @ViewBuilder private var unlockedBody: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if details.followsUncertain { UncertainTransactionNote() }
             recipientCard
             valueCard
             if !details.data.isEmpty {

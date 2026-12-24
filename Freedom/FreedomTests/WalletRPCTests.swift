@@ -38,12 +38,25 @@ final class WalletRPCTests: XCTestCase {
     }
 
     func testAReceiptComesWithItsBlock() async throws {
-        stack.chains.answers["eth_getTransactionReceipt"] = [.null, ["status": "0x1", "blockNumber": "0x2a", "logs": []]]
+        let receipt: JSONValue = ["transactionHash": "0xAA", "status": "0x1", "blockNumber": "0x2a", "logs": []]
+        stack.chains.answers["eth_getTransactionReceipt"] = [.null, receipt]
         let pending = try await stack.rpc.getTransactionReceipt(hash: "0xaa", on: .gnosis)
         XCTAssertNil(pending)
         let mined = try await stack.rpc.getTransactionReceipt(hash: "0xaa", on: .gnosis)
         XCTAssertEqual(mined?.blockNumber, "0x2a")
         XCTAssertEqual(mined?.hasSucceeded, true)
+    }
+
+    func testAnotherOnesReceipt() async throws {
+        for receipt: JSONValue in [
+            ["transactionHash": "0xbb", "status": "0x1", "blockNumber": "0x2a"], ["status": "0x1", "blockNumber": "0x2a"],
+        ] {
+            stack.chains.answers["eth_getTransactionReceipt"] = [receipt]
+            do {
+                let receipt = try await stack.rpc.getTransactionReceipt(hash: "0xaa", on: .gnosis)
+                XCTFail("read \(String(describing: receipt))")
+            } catch { XCTAssertEqual(error as? ChainFailure, .unreadable) }
+        }
     }
 
     func testAnAnswerOfAnotherKindIsNone() async throws {

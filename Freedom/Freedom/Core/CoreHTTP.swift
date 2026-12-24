@@ -147,6 +147,8 @@ nonisolated struct CoreHTTP: Sendable {
             var answer: CheckedContinuation<Answer, Error>?
             var end: Result<Answer, Error>?
             var response: HTTPURLResponse?
+            /// Whether a request went out, on whatever connection.
+            var hasAsked = false
             var body = Data()
             var held = Held()
         }
@@ -219,13 +221,23 @@ nonisolated struct CoreHTTP: Sendable {
             dataTask.cancel()
         }
 
-        func urlSession(_: URLSession, task _: URLSessionTask, didCompleteWithError error: Error?) {
+        /// Comes before the end. The system asks again by itself where a
+        /// connection it had kept turns out to be gone.
+        func urlSession(_: URLSession, task _: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+            let hasAsked = metrics.transactionMetrics.contains { $0.requestStartDate != nil }
+            state.withLock { $0.hasAsked = hasAsked }
+        }
+
+        func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             if let error {
+                let isUntouched = task.response == nil && task.countOfBytesSent == 0
+                    && state.withLock { $0.response == nil && !$0.hasAsked }
                 let reason: any Error = switch (error as? URLError)?.code {
                 case .cancelled: CancellationError()
                 case .timedOut: CoreRefusal.timeout
                 case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .notConnectedToInternet,
-                     .secureConnectionFailed, .appTransportSecurityRequiresSecureConnection: NotReached()
+                     .secureConnectionFailed, .appTransportSecurityRequiresSecureConnection:
+                    isUntouched ? NotReached() : CoreRefusal.network
                 default: CoreRefusal.network
                 }
                 finish(.failure(reason))

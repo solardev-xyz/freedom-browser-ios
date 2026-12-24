@@ -27,7 +27,9 @@ final class WalletTransactionHistoryTests: XCTestCase {
     }
 
     private func receipt(status: String, gasUsed: String = "0x5208", price: String = "0x3b9aca00") -> WalletRPC.TransactionReceipt {
-        WalletRPC.TransactionReceipt(status: status, blockNumber: "0x10", gasUsed: gasUsed, effectiveGasPrice: price)
+        WalletRPC.TransactionReceipt(
+            transactionHash: "0xaa", status: status, blockNumber: "0x10", gasUsed: gasUsed, effectiveGasPrice: price
+        )
     }
 
     func testRecordIsPendingAndNewestFirst() {
@@ -39,6 +41,41 @@ final class WalletTransactionHistoryTests: XCTestCase {
         XCTAssertEqual(second.origin, "https://app.example")
         XCTAssertEqual(second.amountValue, 7)
         XCTAssertEqual(second.token.symbol, "xDAI")
+    }
+
+    /// It is there before it is sent, and says so if nobody knows more.
+    func testAnEntryBeforeItIsSent() throws {
+        let entry = store.begin(txHash: "0xaa", chainID: 100, from: sender, context: native())
+        XCTAssertFalse(store.hasUncertain(from: sender, chainID: 100), "it is on its way")
+        // The app ended here.
+        let later = WalletTransactionHistoryStore(context: container.mainContext)
+        keep.append(later)
+        XCTAssertTrue(later.hasUncertain(from: sender.uppercased(), chainID: 100))
+        XCTAssertFalse(later.hasUncertain(from: sender, chainID: 1))
+        XCTAssertFalse(later.hasUncertain(from: recipient.asString(), chainID: 100))
+
+        XCTAssertNotNil(store.end(entry, wasSent: .maybe))
+        XCTAssertTrue(store.hasUncertain(from: sender, chainID: 100))
+        // The same transaction once more.
+        let again = store.begin(txHash: "0xaa", chainID: 100, from: sender, context: native())
+        XCTAssertNil(store.end(again, wasSent: .no))
+        XCTAssertTrue(store.hasUncertain(from: sender, chainID: 100), "the first may still be out")
+        XCTAssertEqual(store.entries.count, 1)
+        let row = try XCTUnwrap(store.end(store.begin(txHash: "0xaa", chainID: 100, from: sender, context: native()), wasSent: .yes))
+        XCTAssertFalse(store.hasUncertain(from: sender, chainID: 100))
+        XCTAssertEqual(row.status, .pending)
+
+        let refused = store.begin(txHash: "0xbb", chainID: 100, from: sender, context: native())
+        XCTAssertNil(store.end(refused, wasSent: .no))
+        let mined = try XCTUnwrap(store.end(store.begin(txHash: "0xcc", chainID: 100, from: sender, context: native()), wasSent: .maybe))
+        XCTAssertTrue(store.apply(receipt(status: "0x1"), to: mined))
+        XCTAssertFalse(store.hasUncertain(from: sender, chainID: 100))
+        XCTAssertEqual(store.entries.map(\.txHash), ["0xcc", "0xaa"])
+
+        let cleared = store.begin(txHash: "0xdd", chainID: 100, from: sender, context: native())
+        store.clearAll()
+        XCTAssertNil(store.end(cleared, wasSent: .yes))
+        XCTAssertEqual(store.entries.count, 0)
     }
 
     func testReceiptDrivesTheFinalStatus() {
@@ -127,6 +164,7 @@ final class WalletTransactionHistoryTests: XCTestCase {
     func testAReceiptThatDoesNotSayHowItEnded() throws {
         let row = store.record(txHash: "0xaa", chainID: 100, from: sender, context: native(1))
         for json in [#"{"blockNumber":"0x1"}"#, #"{"blockNumber":"0x1","status":"0x"}"#, #"{"blockNumber":"0x1","status":"0x2"}"#,
+                     #"{"blockNumber":"-1","status":"0x1"}"#, #"{"blockNumber":"0x-1","status":"0x1"}"#,
                      #"{"status":"0x0"}"#, #"{"blockNumber":null,"status":"0x1"}"#] {
             let receipt = try JSONDecoder().decode(WalletRPC.TransactionReceipt.self, from: Data(json.utf8))
             XCTAssertNil(receipt.hasSucceeded, json)

@@ -15,8 +15,10 @@ enum Hex {
         BigUInt(stripped(s), radix: 16)
     }
 
+    /// Without a sign, which `Int` would take.
     static func int(_ s: String) -> Int? {
-        Int(stripped(s), radix: 16)
+        let digits = stripped(s)
+        return digits.allSatisfy(\.isHexDigit) ? Int(digits, radix: 16) : nil
     }
 
     /// `0x` + 40 hex chars — the canonical Ethereum address shape. No

@@ -95,6 +95,19 @@ struct VaultFailureView: View {
 
 /// Full-width accent-filled button with a busy state. Used for Create,
 /// Import, Unlock — every primary-action surface in the wallet.
+/// Shown before the next payment while it isn't certain whether an earlier
+/// one was sent.
+struct UncertainTransactionNote: View {
+    var body: some View {
+        Label(
+            "An earlier transaction may still go through. Look it up under Activity before you send this one.",
+            systemImage: "questionmark.circle.fill"
+        )
+        .font(.callout)
+        .foregroundStyle(.orange)
+    }
+}
+
 struct PrimaryActionButton: View {
     let title: String
     var busyTitle: String? = nil

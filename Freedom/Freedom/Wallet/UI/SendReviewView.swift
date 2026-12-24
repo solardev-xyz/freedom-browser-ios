@@ -41,12 +41,18 @@ struct SendReviewView: View {
             VStack(alignment: .leading, spacing: 20) {
                 switch stage {
                 case .form(let isBroadcasting):
+                    if !isBroadcasting, txService.hasUncertain(from: quote.from, on: chain) { UncertainTransactionNote() }
                     details
                     PrimaryActionButton(
                         title: "Confirm send",
                         busyTitle: "Broadcasting…",
                         isWorking: isBroadcasting,
-                        action: { Task { await broadcast() } }
+                        action: {
+                            // A second tap can come before the button is off.
+                            guard case .form(isBroadcasting: false) = stage else { return }
+                            stage = .form(isBroadcasting: true)
+                            Task { await broadcast() }
+                        }
                     )
                 case .inFlight(let hash, let outcome):
                     statusBanner(outcome: outcome)
@@ -220,7 +226,6 @@ struct SendReviewView: View {
     // MARK: - Actions
 
     private func broadcast() async {
-        stage = .form(isBroadcasting: true)
         do {
             let txParams = try TransactionService.buildSend(
                 token: token, recipient: recipient, amount: amount

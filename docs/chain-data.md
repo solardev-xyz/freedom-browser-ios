@@ -39,7 +39,7 @@ TransactionService, RPCRouter, AntChainBridge
 | `direct` | the first server that answers | any | the user's own server, or unverified |
 
 - **What each can do** is the core's to know. Colibri runs no contract calls or gas estimates and looks for no logs. The app doesn't have it prove transactions by their hash either.
-- **At least three providers** are needed for a quorum, not three addresses: two endpoints of one provider count once (`CoreEndpoints.providers`).
+- **A quorum counts providers,** not addresses: two endpoints of one provider count once (`CoreEndpoints.providers`). It takes M different ones, two by default.
 - **A contract that refuses a call** ends the read when the light client proves it, or M servers say the same. One server's word doesn't: the next source is asked. If none is left, its error is the answer all the same, and nothing in it says that it was one server's.
 - **"Verified" by the quorum** means that M providers said the same. With the default M of 2 those are two companies that might both be wrong.
 - **The light client** has eight operations at once, as the prover does. They can't be cancelled, so each counts until it ends.

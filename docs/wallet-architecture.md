@@ -272,7 +272,7 @@ Injected via `WKUserScript(source:, injectionTime: .atDocumentStart, forMainFram
 | `personal_sign` | **user** | ApproveSignSheet |
 | `eth_signTypedData_v4` | **user** | ApproveSignSheet (typed-data render) |
 | `eth_sendTransaction` | **user** | ApproveTxSheet (or matching `AutoApproveRule`, §7) |
-| `eth_call`, `eth_getBalance`, `eth_blockNumber`, `eth_getTransactionCount`, `eth_estimateGas`, `eth_feeHistory`, `eth_sendRawTransaction`, `eth_getTransactionReceipt`, `eth_getTransactionByHash`, `eth_getLogs`, `eth_getBlockByNumber`, `eth_gasPrice` | no | `ChainAccess` (§9), **not** a dapp-supplied URL |
+| `eth_call`, `eth_getBalance`, `eth_blockNumber`, `eth_getTransactionCount`, `eth_estimateGas`, `eth_feeHistory`, `eth_getTransactionReceipt`, `eth_getTransactionByHash`, `eth_getLogs`, `eth_getBlockByNumber`, `eth_gasPrice` | no | `ChainAccess` (§9), **not** a dapp-supplied URL |
 | `wallet_addEthereumChain` | **refused** | v1 ships a fixed `ChainRegistry`. Respond with error `4200 "Method not supported"`. Per-origin chain installs have a large trust/RPC-validation surface for little early value; matches desktop. |
 | `eth_sign`, `eth_signTransaction` | **refused** | footgun methods; never implement |
 | unknown | **refused** | respond with `{code: 4200, message: "Method not supported"}` |

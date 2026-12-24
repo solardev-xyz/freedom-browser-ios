@@ -347,7 +347,8 @@ final class OpenLVWalletSession {
             valueWei: decoded.valueWei,
             data: decoded.data,
             quote: quote,
-            chain: chain
+            chain: chain,
+            followsUncertain: services.transactionService.hasUncertain(from: decoded.from, on: chain)
         )
 
         switch await parkAndAwait(kind: .sendTransaction(details)) {
@@ -364,7 +365,11 @@ final class OpenLVWalletSession {
                     valueWei: decoded.valueWei,
                     data: decoded.data,
                     quote: quote,
-                    on: chain
+                    on: chain,
+                    record: .describing(
+                        kind: .dappSend, to: decoded.to, valueWei: decoded.valueWei, data: decoded.data,
+                        chain: chain, tokens: TokenRegistry.tokens(for: chain), origin: Self.origin.key
+                    )
                 )
                 return .result(sent.hash)
             } catch {
