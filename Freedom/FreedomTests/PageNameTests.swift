@@ -1,5 +1,6 @@
 @testable import Freedom
 import IPFSKit
+import Network
 import RadicleKit
 import WebKit
 import XCTest
@@ -315,6 +316,51 @@ final class PageNameTests: XCTestCase {
 
 /// The same in a tab, with pages from a node that has whatever it is asked
 /// for.
+/// Sends whoever asks for `/moved` on to another host, after a moment.
+private final class RedirectingServer: @unchecked Sendable {
+    private let listener: NWListener
+    var port: UInt16 { listener.port?.rawValue ?? 0 }
+
+    init() async throws {
+        listener = try NWListener(using: .tcp)
+        listener.newConnectionHandler = { [weak self] connection in
+            connection.start(queue: .global())
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
+                let line = String(decoding: data ?? Data(), as: UTF8.self).split(separator: "\r\n").first ?? ""
+                let target = line.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+                self?.answer(target, on: connection)
+            }
+        }
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            listener.stateUpdateHandler = { [listener] state in
+                guard case .ready = state else { return }
+                listener.stateUpdateHandler = nil
+                done.resume()
+            }
+            listener.start(queue: .global())
+        }
+    }
+
+    private func answer(_ target: String, on connection: NWConnection) {
+        let to = URLComponents(string: target)?.queryItems?.first { $0.name == "to" }?.value
+        let head: String
+        var body = "<html><body>\(target)</body></html>"
+        if target.hasPrefix("/moved"), let to {
+            head = "302 Found\r\nLocation: http://localhost:\(port)\(to)"
+            body = ""
+        } else {
+            if target == "/script" { body = "<html><script>location.replace('bzz://third.eth/')</script></html>" }
+            head = "200 OK\r\nContent-Type: text/html"
+        }
+        let answer = "HTTP/1.1 \(head)\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+        DispatchQueue.global().asyncAfter(deadline: .now() + (to == nil ? 0 : 0.3)) {
+            connection.send(content: Data(answer.utf8), completion: .contentProcessed { _ in connection.cancel() })
+        }
+    }
+
+    func stop() { listener.cancel() }
+}
+
 @MainActor
 final class NamedPageTabTests: XCTestCase {
     /// Stands in for the node's gateway. A page says which content it is.
@@ -325,6 +371,7 @@ final class NamedPageTabTests: XCTestCase {
             let content = request.url!.pathComponents.dropFirst(2).first ?? ""
             let page = request.url!.lastPathComponent
             if page == "slow" || page == "slow-again" && content != Moving.content(1) { return }
+            if page == "late" { Thread.sleep(forTimeInterval: 0.9) }
             let response = HTTPURLResponse(
                 url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/html"]
             )!
@@ -362,7 +409,7 @@ final class NamedPageTabTests: XCTestCase {
             )
         }
         tab = makeTab(nil, false)
-        keep = [stack, swarm, wallet, permissions]
+        keep = [stack, swarm, wallet, permissions, wallet.services.permissionStore]
     }
 
     override func tearDown() async throws {
@@ -753,17 +800,18 @@ final class NamedPageTabTests: XCTestCase {
         let gate = tab.pendingGate
         XCTAssertEqual(tab.addressURL?.absoluteString, "bzz://third.eth/article")
         XCTAssertEqual(tab.displayURL?.absoluteString, "bzz://other.eth/", "for all that acts for the page")
-        for source in [
-            "location.href = 'bzz://fourth.eth/'", "location.href = '/more'", "history.back()", "history.go(-1)",
-            "let link = document.createElement('a'); link.href = 'bzz://fifth.eth/'; document.body.append(link); link.click()",
-        ] {
+        for source in ways + ["location.href = 'about:blank'"] {
             await script(source)
             try await Task.sleep(for: .milliseconds(300))
             XCTAssertEqual(tab.pendingGate, gate, source)
             XCTAssertEqual(tab.addressURL?.host(), "third.eth", source)
+            XCTAssertEqual(tab.webView.url?.absoluteString, "bzz://other.eth/", source)
         }
-        XCTAssertFalse(resolver.asked.contains("fourth.eth") || resolver.asked.contains("fifth.eth"))
-        XCTAssertEqual(tab.webView.url?.host(), "site.eth", "behind it, it went where it wanted")
+        // This needs no leave.
+        await script("history.pushState(1, '', '/pushed')")
+        XCTAssertEqual(tab.pendingGate, gate)
+        XCTAssertEqual(tab.addressURL?.host(), "third.eth")
+        XCTAssertEqual(resolver.asked, ["site.eth", "other.eth", "third.eth"])
         tab.continuePastGate()
         await until("third") { $0.webView.url?.host() == "third.eth" && $0.currentTrust != nil }
         let shown = await text()
@@ -772,18 +820,32 @@ final class NamedPageTabTests: XCTestCase {
         XCTAssertEqual(tab.addressURL, tab.displayURL)
     }
 
+    /// How a page goes elsewhere by itself.
+    private let ways = [
+        "location.href = 'bzz://fourth.eth/'", "location.href = '/more'", "history.back()", "history.go(-1)", "location.reload()",
+        "{ const link = document.createElement('a'); link.href = 'bzz://fourth.eth/'; document.body.append(link); link.click() }",
+        "{ const form = document.createElement('form'); form.action = '/form'; document.body.append(form); form.submit() }",
+        "document.head.innerHTML = '<meta http-equiv=refresh content=0>'",
+    ]
+
+    /// The user has their finger on the page.
+    private func touch() { (tab.webView as? FreedomWebView)?.onTouch?() }
+
     /// The same while it is still looked up.
     func testAPageThatDoesNotWait() async throws {
         await openTwo()
-        for blocks in [false, true] {
+        for (count, source) in ways.enumerated() {
+            let blocks = count % 2 == 0
             settings.blockUnverifiedEns = blocks
+            touch()
             let pause = Pause()
             resolver.whileAsked = { await pause.wait() }
             open("third.eth")
             await until("asked") { _ in pause.isOn }
-            await script("location.href = 'bzz://fourth.eth/'")
+            await script(source)
             try await Task.sleep(for: .milliseconds(300))
-            XCTAssertEqual(tab.addressURL?.host(), "third.eth")
+            XCTAssertEqual(tab.addressURL?.host(), "third.eth", source)
+            XCTAssertEqual(tab.webView.url?.absoluteString, "bzz://other.eth/", source)
             pause.end()
             if blocks {
                 await until("a question") { $0.pendingGate != nil }
@@ -796,6 +858,168 @@ final class NamedPageTabTests: XCTestCase {
             await until("other") { $0.webView.url?.host() == "other.eth" && $0.currentTrust != nil }
         }
         XCTAssertFalse(resolver.asked.contains("fourth.eth"))
+    }
+
+    /// And while its page is on its way, which WebKit gives up for whatever
+    /// the old one wants.
+    func testAPageThatGetsInTheWay() async throws {
+        await openTwo()
+        for source in ways + ["location.hash = 'part'"] {
+            touch()
+            await script("setTimeout(() => \(source.hasPrefix("{") ? source : "{ \(source) }"), 400)")
+            open("third.eth", "/late")
+            await until("third: " + source) { $0.webView.url?.absoluteString == "bzz://third.eth/late" && $0.currentTrust != nil && !$0.isLoading }
+            let shown = await text()
+            let part = try await part()
+            XCTAssertEqual(shown, part, source)
+            open("other.eth")
+            await until("other") { $0.webView.url?.absoluteString == "bzz://other.eth/" && $0.currentTrust != nil && !$0.isLoading }
+        }
+        XCTAssertFalse(resolver.asked.contains("fourth.eth"))
+        // Stop ends it. After that the page may go again.
+        await script("setTimeout(() => { location.href = 'bzz://fourth.eth/' }, 500)")
+        open("third.eth", "/slow")
+        await until("on its way") { $0.webView.url?.path() == "/slow" && $0.isLoading }
+        tab.stop()
+        await until("fourth") { $0.webView.url?.host() == "fourth.eth" && $0.currentTrust != nil }
+    }
+
+    /// Where a server sends the tab on, that is what the user asked for.
+    func testARedirect() async throws {
+        let server = try await RedirectingServer()
+        defer { server.stop() }
+        let base = "http://127.0.0.1:\(server.port)"
+        for (path, end) in [
+            ("/moved?to=/landed", "/landed"), ("/moved?to=/landed%23part", "/landed#part"), ("/moved?to=/landed#part", "/landed#part"),
+            ("/moved?to=/a%2520b?c=d", "/a%20b?c=d"), ("/moved?to=/moved%3Fto=/landed", "/landed"),
+        ] {
+            for from in ["bzz://site.eth/", base + "/first"] {
+                if from.hasPrefix("bzz") { open("site.eth") } else { tab.navigate(to: .web(URL(string: from)!)) }
+                await until(from) { $0.webView.url?.absoluteString == from && !$0.isLoading }
+                await script("setTimeout(() => { location.href = '/more' }, 150)")
+                tab.navigate(to: .web(try XCTUnwrap(URL(string: base + path))))
+                let goals = [base + end, "http://localhost:\(server.port)" + end]
+                await until(path) { goals.contains($0.webView.url?.absoluteString ?? "") && !$0.isLoading }
+            }
+        }
+        // To a name.
+        for from in ["bzz://site.eth/", base + "/first"] {
+            if from.hasPrefix("bzz") { open("site.eth") } else { tab.navigate(to: .web(URL(string: from)!)) }
+            await until(from) { $0.webView.url?.absoluteString == from && !$0.isLoading }
+            tab.navigate(to: .web(try XCTUnwrap(URL(string: base + "/script"))))
+            await until("a name") { $0.webView.url?.absoluteString == "bzz://third.eth/" && $0.currentTrust != nil && !$0.isLoading }
+        }
+    }
+
+    /// What the user does on the page is something else.
+    func testATapWhileAnotherPageIsOnItsWay() async throws {
+        await openTwo()
+        let link = { (address: String) in "{ const link = document.createElement('a'); link.href = '\(address)'; document.body.append(link); link.click() }" }
+        let cases: [(String, String)] = [
+            (link("bzz://fourth.eth/"), "bzz://fourth.eth/"), (link("/more"), "bzz://other.eth/more"), ("history.back()", "bzz://site.eth/"),
+        ]
+        for (source, goal) in cases {
+            for isLoading in [false, true] {
+                open("site.eth")
+                await until("site") { $0.webView.url?.absoluteString == "bzz://site.eth/" && $0.currentTrust != nil && !$0.isLoading }
+                open("other.eth")
+                await until("other") { $0.webView.url?.absoluteString == "bzz://other.eth/" && $0.currentTrust != nil && !$0.isLoading }
+                let pause = Pause()
+                if !isLoading { resolver.whileAsked = { await pause.wait() } }
+                open("third.eth", "/late")
+                await until("on its way") { isLoading ? $0.isLoading && $0.ensStatus == .idle : pause.isOn }
+                try await Task.sleep(for: .milliseconds(200))
+                touch()
+                resolver.whileAsked = nil
+                await script(source)
+                await until(goal) { $0.webView.url?.absoluteString == goal && $0.currentTrust != nil && !$0.isLoading }
+                pause.end()
+                try await Task.sleep(for: .milliseconds(isLoading ? 900 : 200))
+                XCTAssertEqual(tab.webView.url?.absoluteString, goal)
+                XCTAssertEqual(tab.addressURL?.absoluteString, goal)
+            }
+        }
+    }
+
+    /// The page the user is asked about after Back waits for them too.
+    func testAPageThatComesBackAndDoesNotWait() async throws {
+        await openTwo()
+        settings.blockUnverifiedEns = true
+        for wants in [false, true] {
+            tab.goBack()
+            await until("a question") { $0.pendingGate != nil && $0.webView.url?.host() == "site.eth" }
+            let gate = tab.pendingGate
+            for source in ways + ["history.forward()"] {
+                await script(source)
+                try await Task.sleep(for: .milliseconds(200))
+                XCTAssertEqual(tab.pendingGate, gate, source)
+                XCTAssertEqual(tab.webView.url?.absoluteString, "bzz://site.eth/", source)
+            }
+            guard wants else {
+                resolver.verified = [resolver.asked.count + 1]
+                tab.dismissGate()
+                await until("other") { $0.webView.url?.host() == "other.eth" && $0.currentTrust != nil }
+                XCTAssertNil(tab.pendingGate)
+                continue
+            }
+            tab.continuePastGate()
+            await until("site") { $0.webView.url?.host() == "site.eth" && $0.currentTrust != nil }
+            XCTAssertEqual(tab.webView.backForwardList.forwardList.count, 1)
+        }
+        XCTAssertFalse(resolver.asked.contains("fourth.eth"))
+    }
+
+    /// The button is about what the address bar names.
+    func testReloadingAQuestion() async throws {
+        await openTwo()
+        settings.blockUnverifiedEns = true
+        open("third.eth", "/article")
+        await until("a question") { $0.pendingGate != nil }
+        resolver.verified = [4]
+        tab.reload()
+        await shows("bzz://third.eth/article", 4)
+        XCTAssertNil(tab.pendingGate)
+    }
+
+    /// Events are for the page that is there.
+    func testWhoHearsOfEvents() async throws {
+        let permissions = try XCTUnwrap(keep.last as? PermissionStore)
+        permissions.grant(origin: "third.eth", account: "0x1111111111111111111111111111111111111111")
+        func heard() async throws -> Int? {
+            NotificationCenter.default.post(name: .walletActiveChainChanged, object: nil, userInfo: ["chainID": 100])
+            try await Task.sleep(for: .milliseconds(100))
+            return try await tab.webView.evaluateJavaScript("window.heard") as? Int
+        }
+        let listen = "window.heard = 0; window.ethereum.on('chainChanged', () => window.heard++)"
+        open("site.eth")
+        await shows("bzz://site.eth/", 1)
+        await script(listen)
+        settings.blockUnverifiedEns = true
+        let pause = Pause()
+        resolver.whileAsked = { await pause.wait() }
+        open("third.eth", "/late")
+        await until("asked") { _ in pause.isOn }
+        var count = try await heard()
+        XCTAssertEqual(count, 0, "looked up")
+        pause.end()
+        await until("a question") { $0.pendingGate != nil }
+        count = try await heard()
+        XCTAssertEqual(count, 0, "asked about")
+        tab.continuePastGate()
+        await until("on its way") { $0.webView.url?.host() == "third.eth" }
+        try await Task.sleep(for: .milliseconds(200))
+        count = try await heard()
+        XCTAssertEqual(count, 0, "on its way")
+        await shows("bzz://third.eth/late", 2)
+        await script(listen)
+        // It goes on hearing of them while the next one is looked up.
+        let next = Pause()
+        resolver.whileAsked = { await next.wait() }
+        open("site.eth")
+        await until("asked") { _ in next.isOn }
+        count = try await heard()
+        XCTAssertEqual(count, 1)
+        next.end()
     }
 
     /// WebKit comes to the first of two only when the second is asked for.
@@ -885,6 +1109,14 @@ final class NamedPageTabTests: XCTestCase {
             tab.navigate(to: .tez(name: "four.tez", path: "/"))
             await until("site") { $0.webView.url?.host() == "site.eth" && !$0.webView.isLoading && $0.currentTrust != nil }
             XCTAssertEqual(resolver.asked.count, count + 1)
+        }
+        // Whoever declines what it leads to can be led there again.
+        settings.blockUnverifiedEns = true
+        for _ in 1...2 {
+            await script("location.href = 'bzz://four.tez/'")
+            await until("a question") { $0.pendingGate != nil }
+            XCTAssertEqual(tab.addressURL?.host(), "site.eth")
+            tab.dismissGate()
         }
     }
 

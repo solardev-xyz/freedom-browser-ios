@@ -7,6 +7,8 @@ import WebKit
 @MainActor
 protocol RadicleBridgeHost: AnyObject {
     var displayURL: URL? { get }
+    /// Who hears of events.
+    var listener: OriginIdentity? { get }
     var pendingRadicleApproval: ApprovalRequest? { get set }
 }
 
@@ -112,7 +114,7 @@ final class RadicleBridge: NSObject, WKScriptMessageHandler {
     /// from a future chrome-side management UI.
     private func installEventRelays() {
         services.seedTracker.addListener(seedListenerToken) { [weak self] _, payload in
-            guard let self, let origin = self.currentOrigin() else { return }
+            guard let self, let origin = self.host?.listener else { return }
             guard self.services.seedTracker.followingOrigins.contains(origin.key),
                   self.services.permissionStore.isConnected(origin.key) else { return }
             self.replies.emit(event: "seedStatus", data: payload)
@@ -123,7 +125,7 @@ final class RadicleBridge: NSObject, WKScriptMessageHandler {
             MainActor.assumeIsolated {
                 guard let self,
                       let revoked = notification.userInfo?["origin"] as? String,
-                      let origin = self.currentOrigin(), origin.key == revoked
+                      self.host?.listener?.key == revoked
                 else { return }
                 self.replies.emit(event: "disconnect", data: ["origin": revoked])
             }

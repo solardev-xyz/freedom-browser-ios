@@ -49,7 +49,8 @@ final class BridgePageGateTests: XCTestCase {
         let tagged = try XCTUnwrap(BridgePageGate.tag(pageID: 1, generation: gate.generation))
         XCTAssertTrue(gate.isCurrent(tagged))
 
-        gate.documentCommitted()
+        gate.documentCommitted(URL(string: "bzz://site.eth/page"))
+        XCTAssertEqual(gate.listener?.key, "site.eth")
         XCTAssertFalse(gate.isCurrent(tagged), "a late reply must not reach the next document")
         let next = try XCTUnwrap(BridgePageGate.tag(pageID: 1, generation: gate.generation))
         XCTAssertTrue(gate.isCurrent(next))

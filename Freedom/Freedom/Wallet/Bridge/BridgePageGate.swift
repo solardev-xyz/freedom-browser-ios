@@ -37,11 +37,16 @@ final class BridgePageGate {
     /// the tab once it can be referenced; nothing is admitted before that.
     var pageURL: () -> URL? = { nil }
     private(set) var generation: UInt64 = 0
+    /// Whose document the main frame has, which is who hears of events. That
+    /// isn't always what the address bar names: while another page is on its
+    /// way, or the user is asked about one, it is that page.
+    private(set) var listener: OriginIdentity?
 
     /// The main frame committed a new document. Replies to anything the
     /// previous document asked are dropped from now on.
-    func documentCommitted() {
+    func documentCommitted(_ url: URL?) {
         generation &+= 1
+        listener = OriginIdentity.from(displayURL: url.map(BrowserTab.presented))
     }
 
     /// The id the bridge should carry through its handlers for this page

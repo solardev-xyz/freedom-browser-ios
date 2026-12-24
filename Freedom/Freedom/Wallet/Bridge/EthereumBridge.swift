@@ -489,8 +489,7 @@ final class EthereumBridge: NSObject, WKScriptMessageHandler {
     /// The user switched wallets: a connected page hears the new one.
     /// (`PermissionStore.reassignAllGrants` already moved the grant.)
     private func emitAccountsChangedIfConnected() {
-        guard let origin = OriginIdentity.from(displayURL: tab?.displayURL),
-              permissionStore.isConnected(origin.key) else { return }
+        guard let origin = gate.listener, permissionStore.isConnected(origin.key) else { return }
         emit(event: "accountsChanged", data: permissionStore.accounts(for: origin.key))
     }
 
@@ -498,14 +497,13 @@ final class EthereumBridge: NSObject, WKScriptMessageHandler {
         // A pinned app's chain never changes with the wallet's global
         // one; a contradictory `chainChanged` would only confuse it.
         guard router.pinnedChain() == nil else { return }
-        guard let origin = OriginIdentity.from(displayURL: tab?.displayURL),
-              permissionStore.isConnected(origin.key),
+        guard let origin = gate.listener, permissionStore.isConnected(origin.key),
               let chainID = note.userInfo?["chainID"] as? Int else { return }
         emit(event: "chainChanged", data: "0x" + String(chainID, radix: 16))
     }
 
     private func emitDisconnectIfMatch(_ note: Notification) {
-        guard let origin = OriginIdentity.from(displayURL: tab?.displayURL),
+        guard let origin = gate.listener,
               let revokedOrigin = note.userInfo?["origin"] as? String,
               origin.key == revokedOrigin else { return }
         emit(event: "accountsChanged", data: [String]())
