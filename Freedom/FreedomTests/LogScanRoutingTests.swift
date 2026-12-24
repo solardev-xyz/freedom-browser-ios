@@ -300,6 +300,38 @@ final class LogScanRoutingTests: XCTestCase {
         }
     }
 
+    /// The lone endpoint takes its time over a span that nobody else serves.
+    /// Meanwhile another scan finds that it leaves a transfer out, or the
+    /// others' refusals are too old to count.
+    func testWhatTheOthersSayMeanwhileCounts() async throws {
+        let from = transfers[1].block - 100
+        for refusalsExpire in [false, true] {
+            now += 3_600
+            pass(1)
+            publicEndpoints(logs: transfers)
+            let wide = scanRequest(from: from, to: from + 39_999)
+            let before = await source(wide)
+            XCTAssertEqual(before, .direct)
+            let respond = transport.respond
+            transport.respond = { [unowned self] host, from, to in
+                host == "full.example" ? .success(result([Any]())) : respond(host, from, to)
+            }
+            let asked = transport.hits("full.example")
+            transport.delays = ["full.example": .milliseconds(300)]
+            async let answer = source(wide)
+            while transport.hits("full.example") == asked { await Task.yield() }
+            transport.delays = [:]
+            if refusalsExpire {
+                now += LogRangeMemory.capTTL + 1
+            } else {
+                let narrow = await source(scanRequest(from: from, to: from + 4_999))
+                XCTAssertNil(narrow)
+            }
+            let tier = await answer
+            XCTAssertNil(tier, "\(refusalsExpire)")
+        }
+    }
+
     /// Two rounds that answer differently are a disagreement, for a wider
     /// span too.
     func testRoundsThatDisagree() async throws {

@@ -267,6 +267,11 @@ final class ChainDataRouter {
                         chainID: chainID, method: method, params: params, policy: policy, options: options,
                         fallback: directFallback, attempted: directAttempted, priorErrors: directErrors, logRange: logRange
                     )
+                    // While it was asked, others may have answered or stopped refusing.
+                    if isVerifiedScan, let logRange, !onlyOneServes(logRange, chainID: chainID) {
+                        throw narrower(than: logRange, chainID: chainID, m: policy.effectiveQuorumM)
+                            ?? ChainSourceUnavailable(reason: "another RPC may answer the scan differently")
+                    }
                 }
                 adaptive.recordSuccess(routeKey)
                 let elapsed = started.duration(to: .now)
@@ -902,12 +907,18 @@ final class ChainDataRouter {
             failure = (reason, kind, errors)
         }
         let handsOff = allowDirectFallback && onlyOneServes(range, chainID: chainID)
-        let servable = logRanges.quorumSpan(chainID: chainID, urls: registry.rpcURLs(forChainID: chainID), m: m)
-        if !handsOff, servable > 0, servable < range.span { return .refused(LogRangeRefusal.error(span: servable)) }
+        if !handsOff, let refusal = narrower(than: range, chainID: chainID, m: m) { return .refused(refusal) }
         return .failed(
             reason: failure?.reason ?? "No RPC quorum available for \(method)", kind: failure?.kind,
             fallback: handsOff ? fallback : nil, attempted: asked, errors: failure?.errors ?? []
         )
+    }
+
+    /// The range limit the caller narrows to, where a quorum serves less than
+    /// `range`. Nil where it can serve the span, or none.
+    private func narrower(than range: LogScanRange, chainID: Int, m: Int) -> WalletRPC.Error? {
+        let servable = logRanges.quorumSpan(chainID: chainID, urls: registry.rpcURLs(forChainID: chainID), m: m)
+        return servable > 0 && servable < range.span ? LogRangeRefusal.error(span: servable) : nil
     }
 
     /// One endpoint's word settles a scan only where every other one of the
