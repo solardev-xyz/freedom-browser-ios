@@ -7,16 +7,16 @@ Everything the app reads from a blockchain: wallet balances, gas and nonces, wha
 ## Pipeline
 
 ```
-WalletRPC, GasOracle, RPCRouter, OnchainAppLoader, AntChainBridge
- → ChainAccess.read / fees / document                          CoreChain
+WalletRPC, OnchainAppLoader, AntChainBridge
+ → ChainAccess.read / document                                 CoreChain
      → CoreRuntime.run                                          opens the engine the first time
      → chain.configure, chain.availability                      only what the core doesn't know yet
      → chain.request / chain.fee_quote / chain.html
           ← shell.rpc        CoreHTTP                           one exchange with a configured server
           ← shell.verified   MyotisNode, ColibriProver          one proven read
- → ChainAnswer / ChainFees / ChainDocument                      or a ChainFailure
+ → ChainAnswer / ChainDocument                                  or a ChainFailure
 
-TransactionService, RPCRouter, AntChainBridge
+AntChainBridge
  → ChainAccess.send                                             CoreChain
      → chain.broadcast
           ← shell.verified   MyotisNode                         the light client's peers
@@ -24,9 +24,11 @@ TransactionService, RPCRouter, AntChainBridge
  → SentTransaction                                              or a ChainFailure
 ```
 
+The wallet's and the sites' own requests and payments don't come this way: the core serves those itself (`eip1193.request`, `send.*`), with the same sources and rules.
+
 - **`ChainAsk`** says who asks. A `page` waits for its answer, so a slow source gives way after two seconds and is passed over for a while. `isBackground` reads (Swarm's) never queue for the light client. `isSwarmLogScan` has rules of its own ([ant-chain-bridge.md](ant-chain-bridge.md)).
 - **A change overtakes an answer.** Each configuration of a chain, and each time its light client comes or goes, raises a counter in the core. That it has caught up doesn't. An answer from before the last change is asked for again, once.
-- **Sending** ends in one of three ways: a source took the transaction, all refused it (a `ChainFailure`), or nobody knows (`SentTransaction.isCertain` is false). Only what was surely not sent goes on to the next source. The core looks for the transaction on the chain before it gives up. After "nobody knows" the app keeps the nonce and the entry in the history, shows "Maybe sent", and watches for the receipt. The bytes of one request can reach more than one server, which does no harm: they are the same transaction.
+- **Sending** ends in one of three ways: a source took the transaction, all refused it (a `ChainFailure`), or nobody knows (`SentTransaction.isCertain` is false). Only what was surely not sent goes on to the next source. The core looks for the transaction on the chain before it gives up. The bytes of one request can reach more than one server, which does no harm: they are the same transaction.
 - **It isn't cancelled** once it has begun. The user has approved it, so what became of it has to be known.
 
 ## Sources
@@ -52,7 +54,6 @@ TransactionService, RPCRouter, AntChainBridge
 - **`CoreHTTP.once`** asks a server once, sends no cookies or credentials, and follows a redirect on the same host only. An answer is at most 18 MiB. Those that wait to be written into a reply have 64 MiB together.
 - **A failure says whether the server was reached.** The core needs to know that before it treats something as not sent.
 - **`ColibriProver`** opens the files of a chain's prover once, for all who use it.
-- **Prices.** What the core takes for the base fee may be a server's gas price less its tip. So `CoreChain.fees` reads the latest block's own, and `GasOracle` never offers less than 1.25 times that plus 1 gwei: a price that is too low would leave a transaction hanging.
 
 ## Errors
 
