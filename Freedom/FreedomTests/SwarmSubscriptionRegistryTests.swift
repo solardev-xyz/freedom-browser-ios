@@ -1,3 +1,4 @@
+import WebKit
 import XCTest
 @testable import Freedom
 
@@ -63,6 +64,45 @@ final class SwarmSubscriptionRegistryTests: XCTestCase {
         XCTAssertEqual(result["encoding"] as? String, "base64")
         XCTAssertEqual(result["data"] as? String, Data("hello".utf8).base64EncodedString())
         XCTAssertNotNil(result["receivedAt"] as? Int)
+    }
+
+    /// Leaving a page ends what it listens to, in WebKit's callback for the
+    /// next page (as `BrowserTab` does).
+    func testLeavingAPageEndsItsSubscriptions() async throws {
+        final class Leaving: NSObject, WKNavigationDelegate {
+            var committed: () -> Void = {}
+            var finished: CheckedContinuation<Void, Never>?
+
+            nonisolated deinit {}
+
+            func webView(_: WKWebView, didCommit _: WKNavigation!) { committed() }
+            func webView(_: WKWebView, didFinish _: WKNavigation!) { finished?.resume(); finished = nil }
+        }
+
+        let harness = Harness()
+        let registry = harness.makeRegistry()
+        for key in [Self.key, String(repeating: "cd", count: 32)] {
+            _ = try await registry.subscribe(
+                origin: "https://a.example", owner: owner, kind: "gsoc", key: key, deliver: { _ in }
+            )
+        }
+        let leaving = Leaving()
+        // The harness keeps its stand-ins, so the real socket goes by itself.
+        var socket: SwarmSubscriptionSocket? = SwarmSubscriptionSocket(kind: "gsoc", key: Self.key)
+        weak let released = socket
+        leaving.committed = { [owner] in
+            registry.cancelByOwner(owner)
+            socket = nil
+        }
+        let view = WKWebView()
+        view.navigationDelegate = leaving
+        await withCheckedContinuation { finished in
+            leaving.finished = finished
+            view.loadHTMLString("<p>next</p>", baseURL: URL(string: "https://b.example"))
+        }
+        XCTAssertEqual(registry.activeCount(origin: "https://a.example"), 0)
+        XCTAssertTrue(harness.handles.values.allSatisfy(\.cancelled))
+        XCTAssertNil(released)
     }
 
     func testUnsubscribeIsOriginScopedAndReleasesLastPipeline() async throws {
