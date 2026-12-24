@@ -626,15 +626,15 @@ final class CoreSessionTests: XCTestCase {
 
     // MARK: - The engine itself
 
-    private func root() -> URL {
+    private func profile() -> CoreProfile {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appending(path: "core-\(UUID().uuidString)", directoryHint: .isDirectory)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-        return root
+        return CoreProfile(root: root, swarmFolder: root.appending(path: "swarm"))
     }
 
     func testTheRealEngineRunsEndsAndRunsAgain() async throws {
-        let profile = CoreProfile(root: root())
+        let profile = profile()
         for _ in 0..<2 {
             let session = try await CoreSession.open(profile, appVersion: "test", handlers: [:])
             await assertThrows(CoreStartError.running) {
@@ -659,7 +659,7 @@ final class CoreSessionTests: XCTestCase {
         nonisolated struct Read: Decodable { let result: String }
         nonisolated struct DeepRead: Decodable { let result: Deep }
         nonisolated struct Failure: Error {}
-        let session = try await CoreSession.open(CoreProfile(root: root()), appVersion: "test", handlers: [
+        let session = try await CoreSession.open(profile(), appVersion: "test", handlers: [
             "shell.rpc": { request in
                 let call = try JSONDecoder().decode(Call.self, from: Data(try request.params(Ask.self).body.utf8))
                 let result = switch call.method {
@@ -834,9 +834,8 @@ private nonisolated final class ScriptedEngine: CoreLink, @unchecked Sendable {
     func session(
         _ handlers: [String: CoreSession.Handler] = [:], tick: Duration = .seconds(1)
     ) async throws -> CoreSession {
-        try await CoreSession.open(
-            freedomRoot: URL(filePath: "/x/"), appVersion: "test", handlers: handlers, tick: tick
-        ) { events in
+        let profile = CoreProfile(root: URL(filePath: "/x/"), swarmFolder: URL(filePath: "/x/swarm/"))
+        return try await CoreSession.open(profile, appVersion: "test", handlers: handlers, tick: tick) { events in
             self.lock.withLock { self.events = events }
             return self
         }
@@ -846,7 +845,9 @@ private nonisolated final class ScriptedEngine: CoreLink, @unchecked Sendable {
 
     func send(kind: UInt8, _ payload: Data) {
         if kind == CoreFrame.message, let hello = Self.object(payload), hello["method"] as? String == "core.hello" {
-            XCTAssertEqual((hello["params"] as? [String: Any])?["grant_root"] as? String, "/x")
+            let params = hello["params"] as? [String: Any]
+            XCTAssertEqual(params?["grant_root"] as? String, "/x/freedom")
+            XCTAssertEqual(params?["swarm_dir"] as? String, "/x/swarm")
             answer(1, self.hello)
             return
         }

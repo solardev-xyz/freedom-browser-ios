@@ -36,9 +36,9 @@ final class NamingReplayTests: XCTestCase {
             gateway: { [world] url, body, _ in try await world!.gateway(url, body) }
         )
         runtime = CoreRuntime { [world, profile] endpoints in
-            let files = CoreProfile(root: profile!)
+            let files = CoreProfile(root: profile!, swarmFolder: profile!.appending(path: "swarm"))
             return try await CoreSession.open(
-                freedomRoot: files.freedomRoot, appVersion: "test", handlers: shell.handlers(endpoints)
+                files, appVersion: "test", handlers: shell.handlers(endpoints)
             ) { events in
                 OverheardLink(engine: try CoreEngine.open(files, log: { _ in }) { event in
                     world!.engineSays(event, endpoints)

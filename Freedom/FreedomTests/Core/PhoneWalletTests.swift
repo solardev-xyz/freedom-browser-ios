@@ -32,7 +32,7 @@ final class PhoneWalletTests: XCTestCase {
         let folder = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appending(path: "wallet-\(UUID().uuidString)", directoryHint: .isDirectory)
         addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
-        let profile = CoreProfile(root: folder)
+        let profile = CoreProfile(root: folder, swarmFolder: folder.appending(path: "swarm"))
         let keys = Items("baby.freedom.keystore"), copies = Items("baby.freedom.wallet-copy")
 
         var core = try await CoreSession.open(profile, appVersion: "test", handlers: [:])
@@ -46,13 +46,19 @@ final class PhoneWalletTests: XCTestCase {
         XCTAssertEqual(copy["place"], .string(place))
         XCTAssertEqual(copy["address"], Self.address)
 
-        let key = try XCTUnwrap(keys.new().first)
-        XCTAssertEqual(keys.new().count, 1)
-        XCTAssertEqual(key[kSecAttrLabel] as? String, "Freedom key store")
-        XCTAssertEqual(key[kSecAttrAccessible] as? String, kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
-        XCTAssertEqual(key[kSecAttrSynchronizable] as? Bool ?? false, false)
-        let access = key[kSecAttrAccessControl].map { "\($0)" } ?? ""
-        XCTAssertEqual(access.contains("DeviceOwnerAuthentication"), policy == "user_presence", access)
+        // The wallet's, and the one that asks for nobody, which the nodes'
+        // keys are under.
+        let asking = keys.new().map { key in
+            XCTAssertEqual(key[kSecAttrLabel] as? String, "Freedom key store")
+            XCTAssertEqual(key[kSecAttrAccessible] as? String, kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
+            XCTAssertEqual(key[kSecAttrSynchronizable] as? Bool ?? false, false)
+            return key[kSecAttrAccessControl].map { "\($0)" }?.contains("DeviceOwnerAuthentication") ?? false
+        }
+        XCTAssertEqual(asking.filter { $0 }.count, policy == "user_presence" ? 1 : 0)
+        XCTAssertEqual(asking.filter { !$0 }.count, 1)
+        let nodes = try await ask(core, "nodes.identities")
+        XCTAssertEqual(nodes["swarm"]?["address"], .string("0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"))
+        XCTAssertEqual(nodes["radicle"]?["from"], .string("wallet"))
         let kept = try XCTUnwrap(copies.new().first)
         XCTAssertEqual(copies.new().count, 1)
         XCTAssertEqual(kept[kSecAttrAccount].map { .string("\($0)") }, copy["id"])
@@ -66,6 +72,8 @@ final class PhoneWalletTests: XCTestCase {
         XCTAssertEqual(end, .closed)
 
         core = try await CoreSession.open(profile, appVersion: "test", handlers: [:])
+        let same = try await ask(core, "nodes.identities")
+        XCTAssertEqual(same, nodes)
         let opened = try await ask(core, "quick_unlock.unlock")
         XCTAssertEqual(opened["addresses"]?["user_wallet"], Self.address)
         let exported = try await ask(core, "quick_unlock.export_mnemonic")
@@ -75,6 +83,9 @@ final class PhoneWalletTests: XCTestCase {
 
         try await delete(core)
         try await isGone(keys)
+        let own = try await ask(core, "nodes.identities")
+        XCTAssertEqual(own["swarm"]?["from"], .string("own"))
+        XCTAssertEqual(own["radicle"]?["from"], .string("own"))
         let left = try await listed(core, copy)
         XCTAssertEqual(left?["is_this_wallets"], .bool(false))
 

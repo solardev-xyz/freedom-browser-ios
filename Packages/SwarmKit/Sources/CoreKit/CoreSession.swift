@@ -96,13 +96,13 @@ public actor CoreSession {
         appVersion: String,
         handlers: [String: Handler]
     ) async throws -> CoreSession {
-        try await open(freedomRoot: profile.freedomRoot, appVersion: appVersion, handlers: handlers) { events in
+        try await open(profile, appVersion: appVersion, handlers: handlers) { events in
             try CoreEngine.open(profile, log: { log.info("\($0, privacy: .public)") }, events: events)
         }
     }
 
     static func open(
-        freedomRoot: URL,
+        _ profile: CoreProfile,
         appVersion: String,
         handlers: [String: Handler],
         tick: Duration = .seconds(1),
@@ -116,7 +116,7 @@ public actor CoreSession {
         await session.read(events)
         do {
             let hello: Hello = try await session.request(
-                "core.hello", HelloParams(appVersion: appVersion, freedomRoot: freedomRoot), as: .shell, deadline: .start
+                "core.hello", HelloParams(appVersion: appVersion, profile: profile), as: .shell, deadline: .start
             )
             guard hello.isUsable else { throw CoreEnd.protocolError }
             log.info("freedom-core \(hello.core_version, privacy: .public)")
@@ -493,10 +493,12 @@ private struct HelloParams: Encodable {
     /// wallet's accounts, always is in an app.
     let grant_moved: [String] = []
     let store_moved = ["vault_meta"]
+    let swarm_dir: String
 
-    init(appVersion: String, freedomRoot: URL) {
+    init(appVersion: String, profile: CoreProfile) {
         shell_version = appVersion
-        grant_root = freedomRoot.corePath
+        grant_root = profile.freedomRoot.corePath
+        swarm_dir = profile.swarmFolder.corePath
     }
 }
 

@@ -1,5 +1,6 @@
 import CoreKit
 import Foundation
+import SwarmKit
 
 /// The app's freedom-core engine. It is opened when something first needs
 /// it, and again after one that ended.
@@ -33,7 +34,7 @@ final class CoreRuntime {
 
     /// The engine on the app's own files.
     convenience init(shell: CoreShell, root: URL = .applicationSupportDirectory.appending(path: "freedom-core")) {
-        let profile = CoreProfile(root: root)
+        let profile = CoreProfile(root: root, swarmFolder: SwarmNode.defaultDataDir())
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         self.init { endpoints in
             do {

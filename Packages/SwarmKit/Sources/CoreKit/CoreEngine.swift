@@ -10,21 +10,28 @@ public struct CoreProfile: Sendable, Equatable {
     public var freedomRoot: URL
     public var beeRoot: URL?
     public var radicleRoot: URL?
+    /// The Swarm node's own folder, outside the profile. The engine takes a
+    /// wallet's key off there that the app before it wrote.
+    public var swarmFolder: URL
 
-    public init(identity: URL, locks: URL, freedomRoot: URL, beeRoot: URL? = nil, radicleRoot: URL? = nil) {
+    public init(
+        identity: URL, locks: URL, freedomRoot: URL, beeRoot: URL? = nil, radicleRoot: URL? = nil, swarmFolder: URL
+    ) {
         self.identity = identity
         self.locks = locks
         self.freedomRoot = freedomRoot
         self.beeRoot = beeRoot
         self.radicleRoot = radicleRoot
+        self.swarmFolder = swarmFolder
     }
 
     /// A profile below one folder of its own.
-    public init(root: URL) {
+    public init(root: URL, swarmFolder: URL) {
         self.init(
             identity: root.appending(path: "identity", directoryHint: .isDirectory),
             locks: root.appending(path: "locks", directoryHint: .isDirectory),
-            freedomRoot: root.appending(path: "freedom", directoryHint: .isDirectory)
+            freedomRoot: root.appending(path: "freedom", directoryHint: .isDirectory),
+            swarmFolder: swarmFolder
         )
     }
 }
