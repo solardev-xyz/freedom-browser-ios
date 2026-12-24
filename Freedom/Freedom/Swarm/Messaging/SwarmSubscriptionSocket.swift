@@ -69,6 +69,9 @@ final class SwarmSubscriptionSocket: SwarmSubscriptionHandle {
         self.session = session
     }
 
+    // As for the pipeline it belongs to.
+    nonisolated deinit {}
+
     static func url(kind: String, key: String, history: Bool) -> URL {
         let base = wsBase.appendingPathComponent("/\(kind)/subscribe/\(key)")
         guard history, kind == "pss",

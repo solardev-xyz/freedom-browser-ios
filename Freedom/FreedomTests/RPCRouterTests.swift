@@ -166,7 +166,7 @@ final class RPCRouterTests: XCTestCase {
             let result = try await makeRouter().handle(method: method, params: params, origin: eligibleOrigin())
             XCTAssertEqual(result as? String, "0x2a", method)
             XCTAssertEqual(chains.asked.last?.method, method)
-            XCTAssertEqual(chains.asked.last?.params, params.map(JSONValue.init(_:)), method)
+            XCTAssertEqual(chains.asked.last?.params, params.map { JSONValue($0)! }, method)
         }
     }
 

@@ -110,6 +110,8 @@ final class StubSubscriptionHandle: SwarmSubscriptionHandle {
     var whileEstablishing: (@MainActor () async -> Void)?
     private(set) var cancelled = false
 
+    nonisolated deinit {}
+
     func establish() async throws {
         for payload in deliverWhileEstablishing { onMessage?(payload) }
         await whileEstablishing?()

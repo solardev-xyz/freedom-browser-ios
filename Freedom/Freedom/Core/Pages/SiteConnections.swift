@@ -47,7 +47,7 @@ final class SiteConnections: CoreListener {
     /// The one that was used last comes first.
     private(set) var all: [SiteConnection] = []
 
-    @ObservationIgnored private let runtime: CoreRuntime
+    @ObservationIgnored private let grants: SiteGrants<SiteConnection>
     @ObservationIgnored private let wallet: PhoneWallet
     @ObservationIgnored private let pages: CorePages
     /// Nil until the engine has said it once: what is there then is no
@@ -56,7 +56,7 @@ final class SiteConnections: CoreListener {
     @ObservationIgnored private var reading: Task<Void, Never>?
 
     init(runtime: CoreRuntime, wallet: PhoneWallet, pages: CorePages) {
-        self.runtime = runtime
+        grants = SiteGrants(runtime: runtime, store: "dapp")
         self.wallet = wallet
         self.pages = pages
         runtime.add(self)
@@ -67,10 +67,7 @@ final class SiteConnections: CoreListener {
     func began(_ run: CoreRuntime.Run) { if run.oldApp == .done { readAgain() } }
     func ended(_: CoreEnd) {}
 
-    func heard(_ event: CoreEvent) {
-        guard event.name == "approval.changed", event.data(Changed.self)?.store == "dapp" else { return }
-        readAgain()
-    }
+    func heard(_ event: CoreEvent) { if grants.hasChanged(event) { readAgain() } }
 
     private func readAgain() {
         let before = reading
@@ -81,10 +78,10 @@ final class SiteConnections: CoreListener {
     }
 
     private func read() async throws {
-        let found: Records = try await runtime.ask("approval.grants", Named(store: "dapp"), deadline: .immediate)
+        let found = try await grants.all()
         // A new account may be the one it is connected to.
-        if found.records.contains(where: { address(of: $0) == nil }) { try await wallet.read() }
-        all = found.records
+        if found.contains(where: { address(of: $0) == nil }) { try await wallet.read() }
+        all = found
         var accounts: [String: String] = [:]
         for site in all { accounts[site.origin] = address(of: site) }
         if let told {
@@ -113,14 +110,7 @@ final class SiteConnections: CoreListener {
     }
 
     private func revoke(_ key: String, _ what: JSONValue) async throws {
-        let _: CoreSession.Nothing = try await runtime.ask(
-            "approval.revoke", Revoked(store: "dapp", key: key, what: what), deadline: .immediate
-        )
+        try await grants.revoke(what, of: key)
         try await read()
     }
-
-    nonisolated private struct Changed: Decodable { let store: String }
-    nonisolated private struct Records: Decodable { let records: [SiteConnection] }
-    nonisolated private struct Named: Encodable { let store: String }
-    nonisolated private struct Revoked: Encodable { let store, key: String; let what: JSONValue }
 }

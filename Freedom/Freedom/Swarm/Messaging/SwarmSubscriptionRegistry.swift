@@ -47,9 +47,9 @@ final class SwarmSubscriptionRegistry {
     struct Subscription {
         let id: String
         let origin: String
-        /// Identity of the hosting bridge/tab — teardown key for
-        /// navigation and tab close.
-        let owner: ObjectIdentifier
+        /// Identity of the hosting bridge/tab, or its document's number —
+        /// teardown key for navigation and tab close.
+        let owner: AnyHashable
         let kind: String
         let key: String
         let pipelineKey: String
@@ -77,6 +77,10 @@ final class SwarmSubscriptionRegistry {
             self.kind = kind
             self.key = key
         }
+
+        // A page that is left lets go of it in one of WebKit's callbacks,
+        // where an isolated deinit can crash.
+        nonisolated deinit {}
     }
 
     private let connect: Connect
@@ -110,7 +114,7 @@ final class SwarmSubscriptionRegistry {
     /// waited are delivered before this returns.
     func subscribe(
         origin: String,
-        owner: ObjectIdentifier,
+        owner: AnyHashable,
         kind: String,
         key: String,
         history: Bool = false,
@@ -175,9 +179,15 @@ final class SwarmSubscriptionRegistry {
         return true
     }
 
+    /// Closes one: the engine's own, or if it is `owner`'s.
+    func cancel(_ id: String, of owner: AnyHashable? = nil) {
+        guard let sub = subscriptions[id], owner == nil || sub.owner == owner else { return }
+        remove(sub)
+    }
+
     /// The page's document went away — SWIP: subscriptions are
     /// page-scoped and MUST be torn down when it is unloaded or replaced.
-    func cancelByOwner(_ owner: ObjectIdentifier) {
+    func cancelByOwner(_ owner: AnyHashable) {
         for sub in subscriptions.values where sub.owner == owner {
             remove(sub)
         }

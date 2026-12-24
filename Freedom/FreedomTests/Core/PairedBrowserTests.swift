@@ -48,7 +48,7 @@ final class PairedBrowserTests: XCTestCase {
 
     private func ask(_ method: String, _ params: [Any] = []) async -> Answer {
         switch await connection.requestHandler!(method, params) {
-        case .result(let result): .result(JSONValue(result))
+        case .result(let result): .result(JSONValue(result) ?? "unreadable")
         case .error(let code, _): .error(code)
         }
     }

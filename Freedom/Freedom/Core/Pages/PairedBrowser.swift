@@ -70,9 +70,10 @@ final class PairedBrowser: PageHost {
 
     private func answer(_ method: String, _ params: [Any], in session: Int) async -> OpenLVResponse {
         guard document?.navigation == session else { return .error(code: 4900, message: "Disconnected") }
-        return switch await pages.request(method, JSONValue(params), ofPaired: self) {
+        guard let params = JSONValue(params) else { return .error(code: -32602, message: "Invalid parameters") }
+        return switch await pages.request(method, params, ofPaired: self) {
         case .result(let result): .result(result.foundation)
-        case .error(let code, let message, _): .error(code: code, message: message)
+        case .error(let refusal): .error(code: refusal.code, message: refusal.message)
         }
     }
 

@@ -1,0 +1,215 @@
+import CoreKit
+import Foundation
+import Observation
+import OSLog
+import UIKit
+import WebKit
+
+private let log = Logger(subsystem: "com.browser.Freedom", category: "PageBridge")
+
+/// A tab's page to the engine's providers: which document asks through
+/// `window.ethereum` or `window.swarm`, and the way back to it.
+///
+/// A page says nothing about itself that is believed. WebKit gives every
+/// frame the way to the app, so an iframe is turned away here: it must not
+/// act as the page it is in. And `WKWebView.url` names a page while the one
+/// before it still runs, so what counts is the address of the last document
+/// that WebKit has committed.
+@Observable
+final class PageBridge: NSObject, WKScriptMessageHandler, PageHost {
+    private enum Provider: String, CaseIterable {
+        case ethereum = "freedomEthereum"
+        case swarm = "freedomSwarm"
+    }
+
+    private(set) var document: PageDocument?
+    private(set) var address: URL?
+    var prompt: CorePrompt?
+
+    @ObservationIgnored private weak var webView: WKWebView?
+    @ObservationIgnored private let pages: CorePages
+    @ObservationIgnored private let swarm: SwarmPages
+
+    /// Of all tabs' documents.
+    private static var lastNavigation = 0
+
+    init(_ webView: WKWebView, pages: CorePages, swarm: SwarmPages) {
+        (self.webView, self.pages, self.swarm) = (webView, pages, swarm)
+        super.init()
+        // It holds on to this, which is why this doesn't hold on to the tab.
+        for provider in Provider.allCases {
+            webView.configuration.userContentController.add(self, name: provider.rawValue)
+        }
+    }
+
+    nonisolated deinit {}
+
+    // MARK: - The page's own side
+
+    /// For every document anew: a wallet has another ID in each (EIP-6963).
+    static func scripts() -> [WKUserScript] {
+        let info = Info(uuid: UUID().uuidString.lowercased())
+        guard let json = try? JSONEncoder().encode(info) else { return [] }
+        return ["\(ethereum)(\(String(decoding: json, as: UTF8.self)));", swarm].map {
+            WKUserScript(source: $0, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        }
+    }
+
+    private struct Info: Encodable {
+        let uuid: String
+        let name = "Freedom Browser"
+        let icon = PageBridge.icon
+        let rdns = "baby.freedom.browser"
+    }
+
+    private static let ethereum = script("EthereumPage")
+    private static let swarm = script("SwarmPage")
+    private static let icon = "data:image/png;base64,"
+        + (UIImage(named: "WalletProviderIcon")?.pngData()?.base64EncodedString() ?? "")
+
+    private static func script(_ name: String) -> String {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "js"),
+              let source = try? String(contentsOf: url, encoding: .utf8) else {
+            assertionFailure("\(name).js isn't in the app")
+            return ""
+        }
+        return source.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - Which document it is
+
+    /// The main frame has a new document. It hears of what happens to its
+    /// site from now on, whether it asks for anything or not.
+    func committed(_ url: URL?) {
+        left()
+        Self.lastNavigation += 1
+        let document = PageDocument(navigation: Self.lastNavigation, at: url)
+        (self.document, address) = (document, url)
+        pages.see(self, document)
+    }
+
+    /// The document is gone, and what it asked for with it: another one has
+    /// taken its place, the tab is closed, or its process has ended.
+    func left() {
+        guard let document else { return }
+        self.document = nil
+        prompt?.decide(.closed(.navigated))
+        swarm.left(document.navigation)
+    }
+
+    // MARK: - What it asks for
+
+    func userContentController(_: WKUserContentController, didReceive message: WKScriptMessage) {
+        let sender = message.frameInfo.securityOrigin
+        guard message.frameInfo.isMainFrame, let provider = Provider(rawValue: message.name), let document,
+              let body = message.body as? [String: Any], let id = body["id"] as? Int, (1..<(1 << 53)).contains(id),
+              let method = body["method"] as? String, let params = body["params"] as? String else {
+            return log.notice("dropped a message from \(sender.protocol, privacy: .public)://\(sender.host, privacy: .private)")
+        }
+        // A document that WebKit keeps apart from its own address, as in a
+        // sandbox, is nobody's.
+        guard BridgePageGate.sameOrigin(
+            senderProtocol: sender.protocol, senderHost: sender.host, senderPort: sender.port, pageURL: address
+        ) else {
+            return answer(provider, id, PageRefusal.noAddress)
+        }
+        switch provider {
+        case .ethereum:
+            guard Self.mayUseWallet(document.site) else {
+                return answer(provider, id, PageRefusal(4100, "A page has to be encrypted (https) to use a wallet"))
+            }
+            guard let params = JSONValue(ofPage: params) else { return answer(provider, id, PageRefusal.invalid) }
+            Task {
+                let answer = await pages.request(method, params, from: self)
+                guard self.document == document else { return }
+                switch answer {
+                case .result(let result): self.answer(provider, id, ["result": result])
+                case .error(let refusal): self.answer(provider, id, refusal)
+                }
+            }
+        case .swarm:
+            let parts = body["parts"] as? [String] ?? []
+            Task {
+                let asked = await SwarmAsked(params, parts)
+                guard self.document == document else { return }
+                guard let asked else { return self.answer(provider, id, PageRefusal.invalid) }
+                swarm.request(method, asked.params, parts: asked.parts, from: self) { [weak self] answer in
+                    guard let self, self.document == document else { return }
+                    switch answer {
+                    case .result(let json): call(provider, "answer", id, #"{"result":\#(String(decoding: json, as: UTF8.self))}"#)
+                    case .error(let refusal): self.answer(provider, id, refusal)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Anyone between here and the server could write what is on an
+    /// unencrypted page.
+    static func mayUseWallet(_ site: SiteIdentity?) -> Bool {
+        guard case .page(let origin)? = site, origin.scheme == .http else { return true }
+        #if DEBUG
+        return !origin.isUnencryptedRemote
+        #else
+        return false
+        #endif
+    }
+
+    // MARK: - What it hears
+
+    func hear(_ event: PageEvent) {
+        switch event {
+        case .accountsChanged(let accounts): tell(.ethereum, "accountsChanged", .array(accounts.map(JSONValue.string)))
+        case .chainChanged(let chain): tell(.ethereum, "chainChanged", .string(Self.hex(chain)))
+        case .connect(let chain): tell(.ethereum, "connect", ["chainId": .string(Self.hex(chain))])
+        case .swarm(let name, let data): tell(.swarm, name, data)
+        }
+    }
+
+    private static func hex(_ chain: Int) -> String { "0x" + String(chain, radix: 16) }
+
+    private func tell(_ provider: Provider, _ event: String, _ data: JSONValue) {
+        call(provider, "tell", event, Self.json(data))
+    }
+
+    private func answer(_ provider: Provider, _ id: Int, _ refusal: PageRefusal) {
+        var error: [String: JSONValue] = ["code": .number(Double(refusal.code)), "message": .string(refusal.message)]
+        error["data"] = refusal.data
+        answer(provider, id, ["error": .object(error)])
+    }
+
+    private func answer(_ provider: Provider, _ id: Int, _ answer: JSONValue) {
+        call(provider, "answer", id, Self.json(answer))
+    }
+
+    /// Numbers and strings are written the same in JSON and in a script.
+    private func call(_ provider: Provider, _ function: String, _ first: some Encodable, _ json: String) {
+        let object = "window.__\(provider.rawValue)"
+        webView?.evaluateJavaScript("\(object) && \(object).\(function)(\(Self.json(first)), \(Self.json(json)));")
+    }
+
+    private static func json(_ value: some Encodable) -> String {
+        guard let json = try? JSONEncoder().encode(value) else { return "null" }
+        return String(decoding: json, as: UTF8.self)
+    }
+}
+
+/// What a page's `window.swarm` sends, once it is read. The page's script
+/// keeps to these limits; a page that goes around it is turned away.
+nonisolated private struct SwarmAsked: Sendable {
+    let params: TypedValue
+    let parts: [Data]
+
+    private static let mostParams = 900 << 10
+    /// All bytes of one request, as many as `swarm_publishFiles` takes.
+    private static let mostBytes = 50 << 20 + 64 << 10
+
+    @concurrent
+    init?(_ params: String, _ parts: [String]) async {
+        guard params.utf8.count <= Self.mostParams, parts.reduce(0, { $0 + $1.utf8.count }) / 4 * 3 <= Self.mostBytes,
+              let json = JSONValue(ofPage: params) else { return nil }
+        let bytes = parts.compactMap { Data(base64Encoded: $0) }
+        guard bytes.count == parts.count else { return nil }
+        (self.params, self.parts) = (TypedValue(json: json), bytes)
+    }
+}

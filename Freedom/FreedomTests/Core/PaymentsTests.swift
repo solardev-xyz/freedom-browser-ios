@@ -62,7 +62,7 @@ final class PaymentsTests: XCTestCase {
         XCTAssertEqual(row.status, .pending)
         XCTAssertEqual(payments.waiting.map(\.attention), [.sent])
         XCTAssertEqual(payments.waiting.map(\.nonce), [7])
-        XCTAssertFalse(payments.hasUnresolved(of: draft.account, chainID: 100))
+        XCTAssertFalse(payments.hasUnresolved(ofAccount: draft.account.index, chainID: 100))
         XCTAssertNil(payments.blocker(of: draft.account, chainID: 100))
 
         // It isn't final, so it comes back.
@@ -128,7 +128,7 @@ final class PaymentsTests: XCTestCase {
         let draft = try await draft()
         let sent = try await payments.send(draft, feeIsAgreed: false)
         XCTAssertFalse(sent.isCertain)
-        XCTAssertTrue(payments.hasUnresolved(of: draft.account, chainID: 100))
+        XCTAssertTrue(payments.hasUnresolved(ofAccount: draft.account.index, chainID: 100))
         XCTAssertEqual(payments.history.map(\.status), [.pending])
         let waiting = try XCTUnwrap(payments.waiting.first)
         XCTAssertEqual(waiting.attention, .uncertain)

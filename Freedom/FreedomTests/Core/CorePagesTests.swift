@@ -13,11 +13,10 @@ final class CorePagesTests: XCTestCase {
         var heard: [PageEvent] = []
         var asked: (CorePrompt) -> Void = { _ in XCTFail("nothing to ask") }
 
-        init(_ url: String?, _ navigation: Int, chainID: Int? = nil) { load(url, navigation, chainID: chainID) }
+        init(_ url: String?, _ navigation: Int) { load(url, navigation) }
 
-        func load(_ url: String?, _ navigation: Int, chainID: Int? = nil) {
-            let origin = url.flatMap(URL.init(string:)).flatMap(OriginIdentity.from(displayURL:))
-            document = PageDocument(navigation: navigation, site: origin.map(SiteIdentity.page), chainID: chainID)
+        func load(_ url: String?, _ navigation: Int) {
+            document = PageDocument(navigation: navigation, at: url.flatMap(URL.init(string:)))
         }
 
         func hear(_ event: PageEvent) { heard.append(event) }
@@ -63,7 +62,7 @@ final class CorePagesTests: XCTestCase {
 
         tab.asked = { $0.decide(.rejected) }
         answer = await pages.request("eth_requestAccounts", nil, from: tab)
-        guard case .error(4001, _, _) = answer else { return XCTFail("\(answer)") }
+        guard case .error(let refusal) = answer, refusal.code == 4001 else { return XCTFail("\(answer)") }
         XCTAssertEqual(sites.all, [])
 
         try await wallet.addAccount(named: "Savings")
@@ -106,7 +105,7 @@ final class CorePagesTests: XCTestCase {
         let tab = Tab("https://app.example", 1)
         let hello: JSONValue = ["0x68656c6c6f", .string(TestPhrase.address)]
         var answer = await pages.request("personal_sign", hello, from: tab)
-        guard case .error(4100, _, _) = answer else { return XCTFail("\(answer)") }
+        guard case .error(let refusal) = answer, refusal.code == 4100 else { return XCTFail("\(answer)") }
         try await connect(tab)
 
         tab.asked = { prompt in
@@ -122,7 +121,7 @@ final class CorePagesTests: XCTestCase {
 
         tab.asked = { $0.decide(.rejected) }
         answer = await pages.request("personal_sign", hello, from: tab)
-        guard case .error(4001, _, _) = answer else { return XCTFail("\(answer)") }
+        guard case .error(let refusal) = answer, refusal.code == 4001 else { return XCTFail("\(answer)") }
 
         // "Always allow", which the user can take back.
         tab.asked = { $0.decide(.approved(["alwaysAllow": true])) }
@@ -174,7 +173,7 @@ final class CorePagesTests: XCTestCase {
             prompt.decide(.rejected)
         }
         let answer = await pages.request("eth_signTypedData_v4", [.string(TestPhrase.address), .string(data)], from: tab)
-        guard case .error(4001, _, _) = answer else { return XCTFail("\(answer)") }
+        guard case .error(let refusal) = answer, refusal.code == 4001 else { return XCTFail("\(answer)") }
     }
 
     /// The question ends with its page, whatever the user says then.
@@ -209,7 +208,7 @@ final class CorePagesTests: XCTestCase {
         async let first = pages.request("eth_requestAccounts", nil, from: tab)
         try await eventually("it is asked") { open != nil }
         let second = await pages.request("eth_requestAccounts", nil, from: tab)
-        guard case .error(-32002, _, _) = second else { return XCTFail("\(second)") }
+        guard case .error(let refusal) = second, refusal.code == -32002 else { return XCTFail("\(second)") }
         open?.decide(.approved(["walletIndex": 0]))
         let answer = await first
         XCTAssertEqual(answer, .result(accounts))
@@ -217,7 +216,7 @@ final class CorePagesTests: XCTestCase {
 
     func testAnotherNetwork() async throws {
         let tab = Tab("https://app.example", 1)
-        let contract = Tab("web3://0x0000000000000000000000000000000000000abc", 2, chainID: 1)
+        let contract = Tab("web3://0x0000000000000000000000000000000000000abc.eip155-1/", 2)
         try await connect(tab)
         var answer = await pages.request("eth_chainId", nil, from: contract)
         XCTAssertEqual(answer, .result("0x1"))
@@ -227,7 +226,7 @@ final class CorePagesTests: XCTestCase {
         XCTAssertEqual(tab.heard, [.chainChanged(1)])
         XCTAssertEqual(contract.heard, [], "an app in a contract has its own")
         answer = await pages.request("wallet_switchEthereumChain", [["chainId": "0x2"]], from: tab)
-        guard case .error(4902, _, _) = answer else { return XCTFail("\(answer)") }
+        guard case .error(let refusal) = answer, refusal.code == 4902 else { return XCTFail("\(answer)") }
         XCTAssertEqual(phone.selected, 1)
     }
 
@@ -258,7 +257,7 @@ final class CorePagesTests: XCTestCase {
 
         tab.asked = { $0.decide(.rejected) }
         let no = await pages.request("eth_sendTransaction", payment, from: tab)
-        guard case .error(4001, _, _) = no else { return XCTFail("\(no)") }
+        guard case .error(let refusal) = no, refusal.code == 4001 else { return XCTFail("\(no)") }
         XCTAssertEqual(phone.node.sent.count, 1)
     }
 
@@ -268,7 +267,7 @@ final class CorePagesTests: XCTestCase {
         var answer = await pages.request("eth_accounts", nil, from: tab)
         XCTAssertEqual(answer, .result([]))
         answer = await pages.request("eth_requestAccounts", nil, from: tab)
-        guard case .error(4100, _, _) = answer else { return XCTFail("\(answer)") }
+        guard case .error(let refusal) = answer, refusal.code == 4100 else { return XCTFail("\(answer)") }
     }
 
     // MARK: - Words

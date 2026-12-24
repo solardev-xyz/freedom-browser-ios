@@ -245,7 +245,7 @@ final class CoreAdaptersTests: XCTestCase {
         _ shell: CoreShell, _ method: String, _ params: String, _ endpoints: CoreEndpoints = .init()
     ) async throws -> String {
         let handler = try XCTUnwrap(shell.handlers(endpoints)[method])
-        let result = try await handler(CoreRequest(method: method, params: Data(params.utf8)))
+        let result = try await handler(CoreRequest(id: 1, method: method, params: Data(params.utf8)))
         if let json = result as? CoreJSON { return String(decoding: json.data, as: UTF8.self) }
         return String(decoding: try JSONEncoder().encode(AnyEncodable(result)), as: UTF8.self)
     }

@@ -72,10 +72,10 @@ final class Payments: CoreListener {
         waiting.first { $0.gap && $0.account == account.index && $0.chain_id == chainID }
     }
 
-    /// Whether one of `account` may still go through that nobody saw go out.
-    /// The next one could be the same payment once more.
-    func hasUnresolved(of account: WalletAccount, chainID: Int) -> Bool {
-        waiting.contains { $0.mayBeOut && $0.account == account.index && $0.chain_id == chainID }
+    /// Whether one of this account's may still go through that nobody saw go
+    /// out. The next one could be the same payment once more.
+    func hasUnresolved(ofAccount index: Int, chainID: Int) -> Bool {
+        waiting.contains { $0.mayBeOut && $0.account == index && $0.chain_id == chainID }
     }
 
     // MARK: - The user's own

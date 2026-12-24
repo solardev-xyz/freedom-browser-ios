@@ -13,6 +13,7 @@ final class CorePrompt: Identifiable {
         case send(SendView)
         /// An "Always allow" would answer, and the wallet is locked.
         case unlock
+        case swarm(SwarmQuestion)
     }
 
     enum Decision: Equatable {
@@ -30,6 +31,8 @@ final class CorePrompt: Identifiable {
     let kind: Kind
     private var decided: Decision?
     private var waiting: CheckedContinuation<Decision, Never>?
+    /// Each ends when this is decided.
+    private var watchers: [AsyncStream<Never>.Continuation] = []
 
     init(id: String, site: SiteIdentity, kind: Kind) {
         self.id = id
@@ -43,6 +46,17 @@ final class CorePrompt: Identifiable {
         decided = decision
         waiting?.resume(returning: decision)
         waiting = nil
+        watchers.forEach { $0.finish() }
+        watchers = []
+    }
+
+    /// Returns when it is decided, whoever asked, or when the task is
+    /// cancelled.
+    func over() async {
+        guard decided == nil else { return await Task.yield() }
+        let (end, watcher) = AsyncStream.makeStream(of: Never.self)
+        watchers.append(watcher)
+        for await _ in end {}
     }
 
     /// Asked for once, by whoever shows it.
@@ -64,6 +78,17 @@ nonisolated enum SiteIdentity: Equatable, Sendable {
         case .page(let origin): origin.key
         case .pairedBrowser: "openlv://remote"
         }
+    }
+}
+
+nonisolated extension OriginIdentity {
+    /// Of the page the user sees under this address. The engine says what
+    /// its permissions are kept under; nil for a page that can't be told
+    /// from others.
+    init?(page address: URL) {
+        guard let key = CorePageKey.key(of: address.absoluteString) else { return nil }
+        let scheme = key.range(of: "://").map { Scheme(rawValue: String(key[..<$0.lowerBound])) ?? .other }
+        self.init(key: key, scheme: scheme ?? (TezosDomains.isName(key) ? .tez : .ens))
     }
 }
 

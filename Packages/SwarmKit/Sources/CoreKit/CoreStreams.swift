@@ -31,15 +31,19 @@ extension CoreFrame {
 public struct CoreStreamError: Error, Codable, Sendable, Equatable {
     public let code: String
     public let message: String
+    /// What the system says of the file it was read from.
+    let error_code: String?
 
     public static let cancelled = CoreStreamError("cancelled")
     /// Whoever it came from had nothing more to say for a minute.
     public static let stalled = CoreStreamError("stalled")
     public static let failed = CoreStreamError("body_stream_error")
+    /// The file it is read from can't be.
+    public static let unreadable = CoreStreamError("body_stream_error", "EIO")
     /// More than was asked for.
     public static let tooLarge = CoreStreamError("too_large")
 
-    private init(_ code: String) { (self.code, message) = (code, code) }
+    private init(_ code: String, _ file: String? = nil) { (self.code, message, error_code) = (code, code, file) }
 
     init(json: Data) throws {
         guard (1...1024).contains(json.count) else { throw CoreMalformed() }
@@ -75,4 +79,8 @@ public final class CoreBody: Sendable {
     /// The next piece, or nil at the end. Throws a `CoreStreamError` for a
     /// body that broke off, or the run's `CoreEnd`.
     public func next() async throws -> Data? { try await session.next(ofBody: id) }
+
+    /// Tells the engine to stop, now: it hears nothing about the body after
+    /// this has returned.
+    public func stop() async { await session.retire(body: id) }
 }

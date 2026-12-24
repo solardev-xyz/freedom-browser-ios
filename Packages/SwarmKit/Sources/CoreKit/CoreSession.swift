@@ -257,9 +257,10 @@ public actor CoreSession {
         _ method: String,
         _ params: some Encodable & Sendable = Nothing(),
         as caller: CoreCaller = .chrome,
-        deadline: CoreDeadline
+        deadline: CoreDeadline,
+        begun: (@Sendable (UInt64) -> Void)? = nil
     ) async throws -> CoreMembers {
-        try await ask(method, params, caller, deadline) { try $0.members() }
+        try await ask(method, params, caller, deadline, begun) { try $0.members() }
     }
 
     private nonisolated func ask<Result>(
@@ -414,10 +415,10 @@ public actor CoreSession {
         case .response(let id, let outcome):
             guard id != arriving?.id else { throw CoreMalformed() }
             try answer(id, outcome)
-        case .request(let id, let request):
-            guard id > lastServedID else { throw CoreMalformed() }
-            lastServedID = id
-            serve(id, request)
+        case .request(let request):
+            guard request.id > lastServedID else { throw CoreMalformed() }
+            lastServedID = request.id
+            serve(request)
         case .cancel(let id):
             if let served = serving[id] {
                 served.task.cancel()
@@ -508,12 +509,13 @@ public actor CoreSession {
 
     // MARK: - Doing what the engine asks
 
-    private func serve(_ id: UInt64, _ request: CoreRequest) {
+    private func serve(_ request: CoreRequest) {
         guard case .running = state else { return }
+        let id = request.id
         let handler = handlers[request.method]
         let task = Task { [weak self] in
             var body: CoreStreamedReply?
-            let reply = await Self.reply(to: request, id, handler, &body)
+            let reply = await Self.reply(to: request, handler, &body)
             guard await self?.served(id, reply, body) == true, let body else { return }
             await self?.send(body, id)
         }
@@ -521,8 +523,9 @@ public actor CoreSession {
     }
 
     private nonisolated static func reply(
-        to request: CoreRequest, _ id: UInt64, _ handler: Handler?, _ body: inout CoreStreamedReply?
+        to request: CoreRequest, _ handler: Handler?, _ body: inout CoreStreamedReply?
     ) async -> Data {
+        let id = request.id
         guard let handler else {
             log.fault("nothing does \(request.method, privacy: .public)")
             return CoreMessage.refusal(id, .refused)
