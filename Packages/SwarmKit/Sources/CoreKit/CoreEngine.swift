@@ -191,3 +191,14 @@ private extension CoreEnd {
         }
     }
 }
+
+/// What a page's permissions are kept under.
+public enum CorePageKey {
+    /// Of the page the app shows at `address`; nil for one that can't be
+    /// told from others. It needs no engine that runs.
+    public static func key(of address: String) -> String? {
+        guard let key = address.withCString({ freedom_core_page_key($0) }) else { return nil }
+        defer { freedom_core_free_string(key) }
+        return String(cString: key)
+    }
+}

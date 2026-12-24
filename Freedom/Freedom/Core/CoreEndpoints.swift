@@ -91,6 +91,22 @@ nonisolated final class CoreEndpoints: Sendable {
         }
     }
 
+    /// `text` without the address of any server beyond its host, and without
+    /// the keys that are in the user's. A server quotes both at times.
+    func withoutSecrets(_ text: String) -> String {
+        let urls = state.withLock { state in (Array(state.names.values) + Array(state.chains.values)).map(\.url) }
+        var secrets: Set<String> = []
+        for url in urls {
+            var parts = url.pathComponents
+            parts += url.query()?.split { "&=".contains($0) }.map(String.init) ?? []
+            parts += [url.user(), url.password()].compactMap(\.self)
+            secrets.formUnion(parts.filter { $0.count >= 12 })
+        }
+        // The longest first, or one that is in another leaves its rest.
+        let without = secrets.sorted { $0.count > $1.count }.reduce(text) { $0.replacingOccurrences(of: $1, with: "…") }
+        return without.replacing(/(https?|wss?):\/\/(?:[^\s\/?#@"'<>]*@)?([^\s\/?#"'<>]+)[^\s"'<>]*/) { "\($0.1)://\($0.2)" }
+    }
+
     // MARK: - Generations
 
     var generations: NamingGenerations { state.withLock(\.naming) }
