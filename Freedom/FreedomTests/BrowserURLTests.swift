@@ -163,6 +163,7 @@ final class BrowserURLTests: XCTestCase {
             ("foo.eth?ü", "?%C3%BC"), ("foo.eth#ü#ü", "#%C3%BC%23%C3%BC"), ("ens://foo.eth", ""),
             ("foo.eth/a%20b/ü", "/a%20b/%C3%BC"), ("foo.eth/x?c=d%2Fü#%23ü", "/x?c=d%2F%C3%BC#%23%C3%BC"),
             ("foo.eth/%zzü", "/%25zz%C3%BC"), ("foo.eth/%", "/%25"), ("foo.eth/?a[]=1", "/?a%5B%5D=1"),
+            ("foo.tez/path?#a", "/path?#a"), ("ens://foo.eth/ü?#a", "/%C3%BC?#a"), ("foo.eth/a/../b?", "/a/../b?"),
         ] {
             let url = try XCTUnwrap(BrowserURL.parse(typed), typed)
             let path = switch url {
