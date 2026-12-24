@@ -895,7 +895,7 @@ final class ChainDataRouter {
                 chainID: chainID, method: method, params: params, policy: policy, options: options,
                 wait: wait, allowDirectFallback: allowDirectFallback, urls: urls, logRange: range
             )
-            if outcome.isDisputed { logRanges.noteDispute(chainID: chainID) }
+            if outcome.isDisputed || outcome.contradicts(fallback) { logRanges.noteDispute(chainID: chainID) }
             guard case .failed(let reason, let kind, let answer, _, let errors) = outcome else { return outcome }
             asked += urls.filter { !asked.contains($0) }
             fallback = answer ?? fallback
@@ -911,14 +911,18 @@ final class ChainDataRouter {
     }
 
     /// One endpoint's word settles a scan only where every other one of the
-    /// chain has refused so wide a span. One that is down, slow, throttled
-    /// or not asked yet might say otherwise, so it is waited for; the scan
-    /// goes on in narrower spans that two can serve. So it does where two
-    /// have just answered differently.
+    /// chain refuses so wide a span, and has answered none in a while. One
+    /// that is down, slow, throttled or not asked yet might say otherwise, and
+    /// one that served such a span a moment ago may have; so the scan goes on
+    /// in narrower spans that two can serve. So it does where two have just
+    /// answered differently.
     private func onlyOneServes(_ range: LogScanRange, chainID: Int) -> Bool {
-        !logRanges.isDisputed(chainID: chainID) && registry.configuredRPCURLs(forChainID: chainID).filter {
-            !logRanges.refuses(chainID: chainID, url: $0, span: range.span)
-        }.count <= 1
+        let refusing = registry.configuredRPCURLs(forChainID: chainID).filter {
+            logRanges.refuses(chainID: chainID, url: $0, span: range.span)
+        }
+        return refusing.count >= registry.configuredRPCURLs(forChainID: chainID).count - 1
+            && !refusing.contains { logRanges.hasServed(chainID: chainID, url: $0, span: range.span) }
+            && !logRanges.isDisputed(chainID: chainID)
     }
 
     static func directTrust(endpoint: URL, userConfigured: Bool) -> ENSTrust {

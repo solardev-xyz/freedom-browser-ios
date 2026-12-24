@@ -49,6 +49,17 @@ enum QuorumOutcome {
         case .refused: false
         }
     }
+
+    /// Whether its answer is another one than an earlier round's.
+    func contradicts(_ earlier: DirectFallback?) -> Bool {
+        let answer: QuorumLegAnswer? = switch self {
+        case .agreed(let answer, _): answer
+        case .failed(_, _, let fallback, _, _): fallback?.answer
+        case .refused: nil
+        }
+        guard let earlier, let answer else { return false }
+        return answer.bucketKey != earlier.answer.bucketKey
+    }
 }
 
 /// One leg's result as the router's transport reports it.

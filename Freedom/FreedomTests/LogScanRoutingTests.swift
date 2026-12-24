@@ -241,6 +241,84 @@ final class LogScanRoutingTests: XCTestCase {
         XCTAssertNotNil(later["result"], "\(later)")
     }
 
+    /// Six endpoints in two rounds. The first one answers, and then refuses:
+    /// what it said is neither its successor's word nor nobody's.
+    func testAnAnswerOfOneThatThenRefusesSettlesNothing() async throws {
+        let from = transfers[1].block - 100, scan = scanRequest(from: from, to: from + 4_999)
+        for isListed in [false, true] {
+            for (count, m) in [(6, 2), (4, 2)] {
+                let hosts = ["a", "b", "c", "d", "e", "f"].prefix(count).map { "https://\($0).example" }
+                bundle.chainStore.updateRPCURLs(forChainID: gnosis, Array(hosts))
+                bundle.registry.policyOverrides[gnosis] = ChainAccessPolicy(
+                    readOrder: [.quorum, .direct], broadcastOrder: [.direct], quorumK: 3, quorumM: m
+                )
+                now += 3_600
+                pass(1)
+                router = ChainDataRouter(registry: bundle.registry, transport: transport.closure, clock: { [unowned self] in now })
+                bridge = AntChainBridge(router: router)
+                let last = count == 6 ? "f.example" : "d.example"
+                var first = true
+                transport.respond = { [unowned self] host, _, _ in
+                    switch host {
+                    case "a.example" where first:
+                        first = false
+                        return .success(result(isListed ? [rpcLog(transfers[1])] : []))
+                    case "a.example": return .failure(RPCError.httpStatus(400))
+                    case last: return .success(result(isListed ? [] : [rpcLog(transfers[1])]))
+                    default: return .success(rpcError(-32701, "exceed maximum block range: 100"))
+                    }
+                }
+                for _ in 0..<2 {
+                    let response = try await serve(scan)
+                    XCTAssertNil(response["result"], "\(count): \(response)")
+                }
+                XCTAssertFalse(first)
+            }
+        }
+    }
+
+    /// Two that agree on a span, and a second later one of them doesn't serve
+    /// it any more: the other one can't take back what both have said.
+    func testOneCannotTakeBackWhatTwoHaveSaid() async throws {
+        let from = transfers[1].block - 100, scan = scanRequest(from: from, to: from + 4_999)
+        var logs: [Any] = [rpcLog(transfers[1])], hasCap = false
+        transport.respond = { [unowned self] host, _, _ in
+            switch host {
+            case "full.example": .success(result(logs))
+            case "capped.example" where !hasCap: .success(result([rpcLog(transfers[1])]))
+            case "capped.example": .success(rpcError(-32701, "exceed maximum block range: 100"))
+            default: .failure(RPCError.httpStatus(400))
+            }
+        }
+        let both = try await serve(scan)
+        XCTAssertEqual((both["result"] as? [Any])?.count, 1, "\(both)")
+        (logs, hasCap) = ([], true)
+        now += 1
+        for _ in 0..<2 {
+            let response = try await serve(scan)
+            XCTAssertNil(response["result"], "\(response)")
+        }
+    }
+
+    /// Two rounds that answer differently are a disagreement, for a wider
+    /// span too.
+    func testRoundsThatDisagree() async throws {
+        let from = transfers[1].block - 100
+        bundle.chainStore.updateRPCURLs(forChainID: gnosis, ["a", "b", "c", "d"].map { "https://\($0).example" })
+        transport.respond = { [unowned self] host, _, _ in
+            switch host {
+            case "a.example" where transport.hits(host) == 1: .success(result([rpcLog(transfers[1])]))
+            case "a.example": .failure(RPCError.httpStatus(400))
+            case "d.example": .success(result([Any]()))
+            default: .success(rpcError(-32701, "exceed maximum block range: 100"))
+            }
+        }
+        for to in [from + 4_999, from + 39_999] {
+            let response = try await serve(scanRequest(from: from, to: to))
+            XCTAssertNil(response["result"], "\(response)")
+        }
+    }
+
     /// Whatever the user set: three answers wanted and the third missing,
     /// or "Direct RPC" read first. The one that lists the transfer answers
     /// last, and the one that is down is out of the pool the second time.
@@ -411,6 +489,18 @@ final class LogScanRoutingTests: XCTestCase {
         now += 20
         XCTAssertTrue(refuses(30_000))
         XCTAssertFalse(refuses(29_999))
+
+        // Nor does a narrower answer renew a wider one.
+        func serves(_ span: Int) -> Bool { memory.hasServed(chainID: gnosis, url: url, span: span) }
+        memory.noteAnswer(chainID: gnosis, url: url, span: 10_000)
+        XCTAssertTrue(refuses(30_000), "it says nothing of a wider one")
+        now += LogRangeMemory.capTTL - 10
+        memory.noteAnswer(chainID: gnosis, url: url, span: 5_000)
+        XCTAssertTrue(serves(10_000))
+        XCTAssertFalse(serves(10_001))
+        now += 20
+        XCTAssertTrue(serves(5_000))
+        XCTAssertFalse(serves(5_001))
     }
 
     /// One that finds a scan too wide still answers everything else.
@@ -425,7 +515,8 @@ final class LogScanRoutingTests: XCTestCase {
         XCTAssertEqual(read.source, .quorum)
     }
 
-    /// A span the quorum served once, before a provider lowered its limit.
+    /// A span the quorum served, before a provider lowered its limit. For a
+    /// while the scan goes on in the spans both serve.
     func testLoweredLimitGivesUpTheSpan() async throws {
         transport.respond = { [unowned self] host, from, to in
             host == "free.example" ? .failure(RPCError.httpStatus(400))
@@ -435,8 +526,11 @@ final class LogScanRoutingTests: XCTestCase {
         let before = await source(scanRequest(from: from, to: from + 39_999))
         XCTAssertEqual(before, .quorum)
         publicEndpoints(logs: transfers)
-        let after = await source(scanRequest(from: from, to: from + 39_999))
-        XCTAssertEqual(after, .direct)
+        let soon = try await serve(scanRequest(from: from, to: from + 39_999))
+        XCTAssertTrue(refusal(soon)?.message.contains("query exceeds max block range 10000") == true, "\(soon)")
+        pass(LogRangeMemory.capTTL + 1)
+        let later = await source(scanRequest(from: from, to: from + 39_999))
+        XCTAssertEqual(later, .direct)
     }
 
     /// The one that serves everything is waited for, also for a span that

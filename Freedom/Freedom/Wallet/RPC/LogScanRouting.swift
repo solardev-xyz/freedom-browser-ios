@@ -58,11 +58,18 @@ final class LogRangeMemory {
         var capUntil: Date = .distantPast
         /// An endpoint that failed for its own reasons sits out until then.
         var coolUntil: Date = .distantPast
-        /// The smallest span the endpoint refused for its width: by a range
-        /// limit, or as a bad request. A timeout or a throttle is neither.
-        /// Refusing a wider one later doesn't confirm it.
-        var tooWideFrom: Int?
-        var tooWideUntil: Date = .distantPast
+        /// The spans the endpoint refused for their width: by a range limit,
+        /// or as a bad request. A timeout or a throttle is neither. Each says
+        /// it of the wider ones too.
+        var refused: [Recent] = []
+        /// The spans it answered. Each says it of the narrower ones too.
+        var answered: [Recent] = []
+    }
+
+    /// A span, and until when what an endpoint said to it counts.
+    struct Recent {
+        let span: Int
+        let until: Date
     }
 
     /// How long a learned cap holds. After that the endpoint is asked for
@@ -111,9 +118,15 @@ final class LogRangeMemory {
 
     /// Whether `url` has said that it doesn't serve so wide a span.
     func refuses(chainID: Int, url: URL, span: Int) -> Bool {
-        guard let entry = entries[Self.key(chainID, url)], let from = entry.tooWideFrom,
-              entry.tooWideUntil > clock() else { return false }
-        return span >= from
+        let now = clock()
+        return entries[Self.key(chainID, url)]?.refused.contains { $0.span <= span && $0.until > now } ?? false
+    }
+
+    /// Whether `url` has answered a scan of so wide a span in the last
+    /// `capTTL`, whatever it says to one now.
+    func hasServed(chainID: Int, url: URL, span: Int) -> Bool {
+        let now = clock()
+        return entries[Self.key(chainID, url)]?.answered.contains { $0.span >= span && $0.until > now } ?? false
     }
 
     /// Two endpoints have answered a scan differently. One of them is wrong,
@@ -134,7 +147,10 @@ final class LogRangeMemory {
         var entry = entries[key] ?? Entry()
         entry.coolUntil = .distantPast
         if let refused = entry.refusedFrom, span >= refused { entry.refusedFrom = nil }
-        if let refused = entry.tooWideFrom, span >= refused { entry.tooWideFrom = nil }
+        let now = clock()
+        entry.refused.removeAll { $0.span <= span }
+        entry.answered.removeAll { $0.span <= span || $0.until <= now }
+        entry.answered.append(Recent(span: span, until: now.addingTimeInterval(Self.capTTL)))
         entries[key] = entry
     }
 
@@ -157,9 +173,9 @@ final class LogRangeMemory {
             // dRPC's free plan above 100 blocks.
             tooWideFrom = range.span
         }
-        if let tooWideFrom, entry.tooWideUntil <= now || tooWideFrom <= entry.tooWideFrom ?? .max {
-            entry.tooWideFrom = tooWideFrom
-            entry.tooWideUntil = now.addingTimeInterval(Self.capTTL)
+        if let tooWideFrom {
+            entry.refused.removeAll { $0.span >= tooWideFrom || $0.until <= now }
+            entry.refused.append(Recent(span: tooWideFrom, until: now.addingTimeInterval(Self.capTTL)))
         }
         if refusedFrom == nil, !clientTimeout, rank >= .timeout {
             refusedFrom = range.span
