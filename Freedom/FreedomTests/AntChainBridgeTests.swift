@@ -232,6 +232,7 @@ final class AntChainBridgeTests: XCTestCase {
         XCTAssertEqual(cap(35, "ranges over 10000 blocks are not supported on free plan"), 10_000)
         XCTAssertEqual(cap(-32602, "Block range 50000 exceeds the maximum of 10000 blocks per logs request"), 10_000)
         XCTAssertEqual(cap(-32600, "You can make eth_getLogs requests with up to a 2K block range"), 2_000)
+        XCTAssertEqual(cap(-32602, "Logs request reads 20481 blocks without the log index, over the maximum of 10000 per request. Use a narrower fromBlock/toBlock range or increase Receipt.MaxBlockDepth."), 10_000)
         XCTAssertEqual(cap(-32005, "max block range is 1,000"), 1_000)
         XCTAssertNil(cap(-32005, "query returned more than 10000 results"), "a result-count cap is not a block range")
         XCTAssertNil(cap(-32005, "rate limit exceeded: maximum of 100 blocks per second"), "a throttle names no range")

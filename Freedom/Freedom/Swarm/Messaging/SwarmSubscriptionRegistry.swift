@@ -77,6 +77,10 @@ final class SwarmSubscriptionRegistry {
             self.kind = kind
             self.key = key
         }
+
+        // A page that is left lets go of it in one of WebKit's callbacks,
+        // where an isolated deinit can crash.
+        nonisolated deinit {}
     }
 
     private let connect: Connect

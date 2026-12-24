@@ -938,9 +938,11 @@ final class BrowserTab {
     /// isn't shown (another tab is, or the app is in the background)
     /// reloads when it's shown again.
     fileprivate func pageProcessDied() {
-        // The page that asked for these is gone.
+        // The page that asked for these is gone, and a hidden tab reloads
+        // only when it's shown.
         cancelDialog()
         cancelPermissionPrompts()
+        swarmBridge?.cancelSubscriptions()
         endFind()
         endRefreshing()
         let now = Date()
