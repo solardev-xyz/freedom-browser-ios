@@ -208,6 +208,37 @@ final class LogScanRoutingTests: XCTestCase {
         }
     }
 
+    /// Whatever the user set: three answers wanted and the third missing,
+    /// or "Direct RPC" read first.
+    func testDisagreementIsNeverSettledWhateverThePolicy() async throws {
+        let from = transfers[1].block - 100
+        let scan = scanRequest(from: from, to: from + 4_999)
+        for policy in [
+            ChainAccessPolicy(readOrder: [.quorum, .direct], broadcastOrder: [.direct], quorumK: 3, quorumM: 3),
+            ChainAccessPolicy(readOrder: [.direct, .quorum], broadcastOrder: [.direct], quorumK: 3, quorumM: 2),
+        ] {
+            bundle.registry.policyOverrides[gnosis] = policy
+            router = ChainDataRouter(registry: bundle.registry, transport: transport.closure, clock: { [unowned self] in now })
+            bridge = AntChainBridge(router: router)
+            transport.respond = { [unowned self] host, _, _ in
+                switch host {
+                case "full.example": .success(result([Any]()))
+                case "capped.example": .success(result([rpcLog(transfers[1])]))
+                default: .failure(URLError(.cannotConnectToHost))
+                }
+            }
+            for _ in 0..<2 {
+                let response = try await serve(scan)
+                XCTAssertNil(response["result"], "\(response)")
+            }
+        }
+        // Agreeing answers are a quorum's, also with "Direct RPC" first.
+        publicEndpoints(logs: transfers)
+        now += LogRangeMemory.cooldown
+        let tier = await source(scan)
+        XCTAssertEqual(tier, .quorum)
+    }
+
     /// The lone endpoint left must not settle a span two have served,
     /// also while the failed one is quarantined and out of the pool.
     func testVerifiableSpanStaysVerifiedWhileAMemberIsDown() async throws {
