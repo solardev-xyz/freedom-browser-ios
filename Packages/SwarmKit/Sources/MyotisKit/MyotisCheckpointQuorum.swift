@@ -469,9 +469,9 @@ public struct MyotisCheckpointAcquirer: Sendable {
         // A verifier that never asked for a checkpoint root bypassed the
         // independently selected authority — unsupported, not success.
         guard !observations.isEmpty else { throw MyotisCheckpointError.incompatible }
-        // iOS binding caveat: the Colibri Swift package exposes no proof
-        // decoder, so the checkpoint header's slot/root cannot be
-        // re-hashed here as desktop does. The binding instead relies on
+        // iOS binding caveat: the checkpoint header's slot/root is not
+        // re-hashed here as desktop does (the Colibri Swift package has a
+        // proof decoder only since 3.2.5). The binding instead relies on
         // the verifier having Merkle-verified its committee against
         // exactly the root we answered for exactly the slot it asked —
         // so there must be ONE such (slot, root), or the binding is
