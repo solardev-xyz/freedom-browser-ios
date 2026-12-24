@@ -310,13 +310,25 @@ extension URL {
     func isWritten(like other: URL) -> Bool {
         func parts(_ url: URL) -> [String?] {
             let parts = URLComponents(url: url, resolvingAgainstBaseURL: true)
-            let path = parts?.percentEncodedPath ?? ""
             return [
                 parts?.scheme?.lowercased(), parts?.percentEncodedHost?.lowercased(), parts?.port.map(String.init),
-                path.isEmpty ? "/" : path, parts?.percentEncodedQuery, parts?.percentEncodedFragment,
+                Self.withoutDots(parts?.percentEncodedPath ?? ""), parts?.percentEncodedQuery, parts?.percentEncodedFragment,
             ]
         }
         return parts(self) == parts(other)
+    }
+
+    /// The path as WebKit has it: `/a/../b`, also with `%2e` for a dot, is `/b`.
+    private static func withoutDots(_ path: String) -> String {
+        var kept: [Substring] = []
+        let segments = path.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
+        for (index, segment) in zip(segments.indices, segments) {
+            let dots = segment.lowercased().replacingOccurrences(of: "%2e", with: ".")
+            guard dots == "." || dots == ".." else { kept.append(segment); continue }
+            if dots == ".." { _ = kept.popLast() }
+            if index == segments.indices.last { kept.append("") }
+        }
+        return "/" + kept.joined(separator: "/")
     }
 }
 
