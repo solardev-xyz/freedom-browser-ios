@@ -70,6 +70,11 @@ final class ChainRegistry {
         pool(for: id).availableProviders()
     }
 
+    /// The chain's whole pool, quarantined endpoints included.
+    func configuredRPCURLs(forChainID id: Int) -> [URL] {
+        pool(for: id).configuredProviders()
+    }
+
     func markSuccess(url: URL, on chain: Chain) {
         markSuccess(url: url, chainID: chain.id)
     }

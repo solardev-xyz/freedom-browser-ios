@@ -40,6 +40,26 @@ enum QuorumOutcome {
     /// A range-capped log scan no quorum can serve: the range limit the
     /// caller narrows to, which ends the walk.
     case refused(WalletRPC.Error)
+
+    /// Whether two members answered differently.
+    var isDisputed: Bool {
+        switch self {
+        case .agreed(_, let trust): !trust.dissented.isEmpty
+        case .failed(_, _, let fallback, _, _): fallback.map { !$0.dissentedURLs.isEmpty } ?? false
+        case .refused: false
+        }
+    }
+
+    /// Whether its answer is another one than an earlier round's.
+    func contradicts(_ earlier: DirectFallback?) -> Bool {
+        let answer: QuorumLegAnswer? = switch self {
+        case .agreed(let answer, _): answer
+        case .failed(_, _, let fallback, _, _): fallback?.answer
+        case .refused: nil
+        }
+        guard let earlier, let answer else { return false }
+        return answer.bucketKey != earlier.answer.bucketKey
+    }
 }
 
 /// One leg's result as the router's transport reports it.
@@ -64,6 +84,7 @@ final class QuorumRun {
     private let urls: [URL]
     private let m: Int
     private let allowDirectFallback: Bool
+    private let waitsForAll: Bool
     private var groups: [String: Group] = [:]
     private var fulfilled: [URL] = []
     private var candidates: [(index: Int, url: URL, answer: QuorumLegAnswer)] = []
@@ -79,10 +100,11 @@ final class QuorumRun {
     private var legs: [Task<Void, Never>] = []
     private var timer: Task<Void, Never>?
 
-    init(urls: [URL], m: Int, allowDirectFallback: Bool) {
+    init(urls: [URL], m: Int, allowDirectFallback: Bool, waitsForAll: Bool = false) {
         self.urls = urls
         self.m = m
         self.allowDirectFallback = allowDirectFallback
+        self.waitsForAll = waitsForAll
         self.pending = urls.count
     }
 
@@ -151,7 +173,7 @@ final class QuorumRun {
     private func rejectIfImpossible() {
         guard !finished else { return }
         let largest = groups.values.map(\.urls.count).max() ?? 0
-        if largest + pending >= m { return }
+        if largest + pending >= m || waitsForAll && pending > 0 { return }
         verificationImpossible = true
         // If every completed member failed, let an already-running member
         // finish within the direct tier's budget: its answer cannot

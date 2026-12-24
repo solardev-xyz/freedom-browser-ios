@@ -204,14 +204,14 @@ public final class SwarmNode {
     /// in every mode: storage can be bought while the node still browses
     /// ultra-light.
     public var storageRPC: String = "https://rpc.gnosischain.com"
-    /// Explicitly unverified source for a wallet scan span the chain
-    /// transport can't serve in a few windows (a first scan, a long time
-    /// offline): ant reads it once from here, reports
-    /// `walletScan.state = confirming` and re-confirms it in the
-    /// background through the transport (`ant_set_unverified_logs_rpc`,
-    /// ant v0.5.59 #143). That one `eth_getLogs` goes to this URL
-    /// directly, not through the transport. Set before `start(_:)`; nil
-    /// leaves it unset.
+    /// Explicitly unverified source ant reads directly, not through the
+    /// chain transport (`ant_set_unverified_logs_rpc`), for two scans:
+    /// the postage contract's whole log history, which finds batches
+    /// another address paid for (ant #344, tens of megabytes on the first
+    /// run), and a wallet scan span the transport can't serve in a few
+    /// windows. Ant reports the latter as `walletScan.state = confirming`
+    /// and re-confirms it in the background through the transport (ant
+    /// v0.5.59 #143). Set before `start(_:)`; nil leaves it unset.
     public var unverifiedLogsRPC: String?
     /// Bee's swap-enable: pay peers with SWAP cheques from the chequebook
     /// for downloads and uploads past the free tier (ant v0.5.57). ant

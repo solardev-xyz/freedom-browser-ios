@@ -56,6 +56,7 @@ nonisolated final class ColibriCheckpointCorroborator: MyotisCheckpointCorrobora
         client.zkProof = true
         client.privacyMode = .basic
         client.maxLatestAgeSeconds = 60
+        client.skipForkSchedule = ColibriDiskStorage.skipForkSchedule
         // The interception origin. `requestHandler` answers EVERY request
         // the verifier makes, so no server in these lists is contacted;
         // they only shape the URL the handler is asked to serve.
