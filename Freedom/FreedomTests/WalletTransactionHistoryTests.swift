@@ -46,30 +46,30 @@ final class WalletTransactionHistoryTests: XCTestCase {
     /// It is there before it is sent, and says so if nobody knows more.
     func testAnEntryBeforeItIsSent() throws {
         let entry = store.begin(txHash: "0xaa", chainID: 100, from: sender, context: native())
-        XCTAssertFalse(store.hasUncertain(from: sender, chainID: 100), "it is on its way")
+        XCTAssertTrue(store.hasUnresolved(from: sender, chainID: 100))
         // The app ended here.
         let later = WalletTransactionHistoryStore(context: container.mainContext)
         keep.append(later)
-        XCTAssertTrue(later.hasUncertain(from: sender.uppercased(), chainID: 100))
-        XCTAssertFalse(later.hasUncertain(from: sender, chainID: 1))
-        XCTAssertFalse(later.hasUncertain(from: recipient.asString(), chainID: 100))
+        XCTAssertTrue(later.hasUnresolved(from: sender.uppercased(), chainID: 100))
+        XCTAssertFalse(later.hasUnresolved(from: sender, chainID: 1))
+        XCTAssertFalse(later.hasUnresolved(from: recipient.asString(), chainID: 100))
 
         XCTAssertNotNil(store.end(entry, wasSent: .maybe))
-        XCTAssertTrue(store.hasUncertain(from: sender, chainID: 100))
+        XCTAssertTrue(store.hasUnresolved(from: sender, chainID: 100))
         // The same transaction once more.
         let again = store.begin(txHash: "0xaa", chainID: 100, from: sender, context: native())
         XCTAssertNil(store.end(again, wasSent: .no))
-        XCTAssertTrue(store.hasUncertain(from: sender, chainID: 100), "the first may still be out")
+        XCTAssertTrue(store.hasUnresolved(from: sender, chainID: 100), "the first may still be out")
         XCTAssertEqual(store.entries.count, 1)
         let row = try XCTUnwrap(store.end(store.begin(txHash: "0xaa", chainID: 100, from: sender, context: native()), wasSent: .yes))
-        XCTAssertFalse(store.hasUncertain(from: sender, chainID: 100))
+        XCTAssertFalse(store.hasUnresolved(from: sender, chainID: 100))
         XCTAssertEqual(row.status, .pending)
 
         let refused = store.begin(txHash: "0xbb", chainID: 100, from: sender, context: native())
         XCTAssertNil(store.end(refused, wasSent: .no))
         let mined = try XCTUnwrap(store.end(store.begin(txHash: "0xcc", chainID: 100, from: sender, context: native()), wasSent: .maybe))
         XCTAssertTrue(store.apply(receipt(status: "0x1"), to: mined))
-        XCTAssertFalse(store.hasUncertain(from: sender, chainID: 100))
+        XCTAssertFalse(store.hasUnresolved(from: sender, chainID: 100))
         XCTAssertEqual(store.entries.map(\.txHash), ["0xcc", "0xaa"])
 
         let cleared = store.begin(txHash: "0xdd", chainID: 100, from: sender, context: native())

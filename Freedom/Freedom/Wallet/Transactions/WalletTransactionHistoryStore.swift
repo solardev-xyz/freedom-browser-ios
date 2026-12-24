@@ -26,8 +26,6 @@ final class WalletTransactionHistoryStore {
 
     @ObservationIgnored private let context: ModelContext
     @ObservationIgnored private var trackers: [UUID: Task<Void, Never>] = [:]
-    /// What is being sent right now.
-    @ObservationIgnored private var sending: Set<UUID> = []
     private(set) var entries: [WalletTransactionRecord] = []
 
     init(context: ModelContext) {
@@ -55,14 +53,12 @@ final class WalletTransactionHistoryStore {
     func begin(txHash: String, chainID: Int, from: String, context: WalletTransactionContext) -> Entry {
         let known = entries.first { $0.txHash == txHash && $0.chainID == chainID }
         let row = known ?? record(txHash: txHash, chainID: chainID, from: from, context: context, isUncertain: true)
-        sending.insert(row.id)
         return Entry(id: row.id, isNew: known == nil)
     }
 
     /// The row, if there still is one: the user may have cleared the history.
     @discardableResult
     func end(_ entry: Entry, wasSent: WasSent) -> WalletTransactionRecord? {
-        sending.remove(entry.id)
         guard let row = self.entry(id: entry.id) else { return nil }
         if wasSent == .no {
             if entry.isNew { delete(id: entry.id) }
@@ -74,9 +70,10 @@ final class WalletTransactionHistoryStore {
         return row
     }
 
-    func hasUncertain(from sender: String, chainID: Int) -> Bool {
+    /// One that is being sent counts as well.
+    func hasUnresolved(from sender: String, chainID: Int) -> Bool {
         entries.contains {
-            $0.isUncertain && $0.status == .pending && $0.chainID == chainID && !sending.contains($0.id)
+            $0.isUncertain && $0.status == .pending && $0.chainID == chainID
                 && $0.fromAddress.lowercased() == sender.lowercased()
         }
     }

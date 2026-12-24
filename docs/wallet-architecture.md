@@ -79,7 +79,7 @@ Wallet/
 │   └── WalletRPC.swift              ✅ typed reads, over freedom-core
 ├── Transactions/                    ✅ WP6
 │   ├── TransactionService.swift     ✅ @Observable orchestrator
-│   ├── NonceTracker.swift           ✅ per-(account,chain) optimistic cache
+│   ├── NonceTracker.swift           ✅ the nonces in use, per account and chain
 │   ├── GasOracle.swift              ✅ eth_gasPrice + base-fee floor (EIP-1559 ⇒ M5.7)
 │   └── HDKeyStorage.swift           ✅ web3.swift signing adapter
 ├── Hex.swift                        ✅ shared 0x-hex parser
@@ -323,7 +323,7 @@ Three sheets, shared visual language:
 
 **freedom-core does the reading** ([chain-data.md](chain-data.md)): the chain's order of sources (Myotis, Colibri, RPC quorum, direct on Ethereum and Gnosis; quorum, direct elsewhere) with provenance on every answer. `WalletRPC` is the typed façade. A page's reads (the dapp bridge, onchain apps) give a slow source two seconds, then the next is asked.
 
-**freedom-core sends too** (`ChainAccess.send`): Myotis over devp2p first where it can, then one direct endpoint at a time. An outcome nobody knows is no failure: the transaction keeps its nonce and its place in the history, and the wallet says "Maybe sent". The fee quote takes gas price and header from one source, and the floor under it comes from the latest block's own base fee.
+**freedom-core sends too** (`ChainAccess.send`): Myotis over devp2p first where it can, then one direct endpoint at a time. An outcome nobody knows is no failure: the transaction keeps its nonce and its place in the history, and the wallet says "Maybe sent". While one like that, or one being sent, stands in the history, the account's next payment comes with a note and no "Always allow" rule approves it. That ends with its receipt, or when the user deletes the entry in Activity; its nonce stays taken until the app starts again. The same transaction asked for twice at once is sent once. The fee quote takes gas price and header from one source, and the floor under it comes from the latest block's own base fee.
 
 - **Names** ([ens-resolution.md](ens-resolution.md)): freedom-core resolves a recipient's name and looks up the name of an address, both with CCIP-Read. An address's name counts only if that name leads back to it (ENSIP-1). `AddressNameLabel` shows how far each can be trusted.
 

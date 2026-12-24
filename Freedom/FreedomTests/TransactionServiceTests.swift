@@ -152,13 +152,14 @@ final class TransactionServiceTests: XCTestCase {
 
     private let sender = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
 
-    private func send(_ service: TransactionService, nonce: Int) async throws -> SentTransaction {
+    private func send(_ service: TransactionService, nonce: Int, isNonceGiven: Bool = false) async throws -> SentTransaction {
         try await service.send(
             to: EthereumAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"),
             valueWei: BigUInt("de0b6b3a7640000", radix: 16)!,
             data: Data(),
             quote: TransactionService.Quote(
-                from: EthereumAddress(sender), nonce: nonce, gasPrice: BigUInt(2_000_000_000), gasLimit: BigUInt(21_000)
+                from: EthereumAddress(sender), nonce: nonce, gasPrice: BigUInt(2_000_000_000), gasLimit: BigUInt(21_000),
+                isNonceGiven: isNonceGiven
             ),
             on: .gnosis,
             record: WalletTransactionContext(
@@ -182,7 +183,7 @@ final class TransactionServiceTests: XCTestCase {
         XCTAssertFalse(sent.isCertain)
         XCTAssertEqual(history.entries.map(\.txHash), [sent.hash])
         XCTAssertEqual(history.entries.first?.status, .pending)
-        XCTAssertTrue(service.hasUncertain(from: EthereumAddress(sender), on: .gnosis))
+        XCTAssertTrue(service.hasUnresolved(from: EthereumAddress(sender), on: .gnosis))
         var next = try await service.nonceTracker.next(for: sender, on: .gnosis)
         XCTAssertEqual(next, 8)
         // Prepared before that one was sent, it would take its place.
@@ -203,6 +204,40 @@ final class TransactionServiceTests: XCTestCase {
         history.clearAll()
     }
 
+    /// A page may send the same one twice at once. It is one payment, so it
+    /// is sent once and ends one way.
+    func testTheSameTransactionTwiceAtOnce() async throws {
+        let service = makeService(vault: try await makeUnlockedVault())
+        let container = try inMemoryContainer(for: WalletTransactionRecord.self)
+        let history = WalletTransactionHistoryStore(context: container.mainContext)
+        service.history = history
+        chains.answers = ["eth_getTransactionCount": ["0x7"], "eth_getTransactionReceipt": [.null]]
+        chains.whenSending = { try? await Task.sleep(for: .milliseconds(100)) }
+        for (sending, rows) in [
+            (Result<Bool, ChainFailure>.failure(ChainFailure(message: "nonce too low", code: -32000)), 0), (.success(false), 1),
+        ] {
+            chains.sending = sending
+            let count = chains.sent.count
+            async let first = send(service, nonce: 7, isNonceGiven: true)
+            async let second = send(service, nonce: 7, isNonceGiven: true)
+            let ends = [try? await first, try? await second]
+            XCTAssertEqual(ends[0]?.hash, ends[1]?.hash)
+            XCTAssertEqual(ends[0] == nil, rows == 0)
+            XCTAssertEqual(chains.sent.count, count + 1)
+            XCTAssertEqual(history.entries.count, rows)
+            let next = try await service.nonceTracker.next(for: sender, on: .gnosis)
+            XCTAssertEqual(next, 7 + rows)
+        }
+        // Later it is sent once more, and a refusal doesn't undo the first.
+        chains.sending = .failure(ChainFailure(message: "nonce too low", code: -32000))
+        let again = try? await send(service, nonce: 7, isNonceGiven: true)
+        XCTAssertNil(again)
+        XCTAssertTrue(service.hasUnresolved(from: EthereumAddress(sender), on: .gnosis))
+        let next = try await service.nonceTracker.next(for: sender, on: .gnosis)
+        XCTAssertEqual(next, 8)
+        history.clearAll()
+    }
+
     /// While it is on its way, its nonce is taken and it can be found.
     func testATransactionOnItsWay() async throws {
         let service = makeService(vault: try await makeUnlockedVault())
@@ -213,14 +248,17 @@ final class TransactionServiceTests: XCTestCase {
         let nonce = try await service.nonceTracker.next(for: sender, on: .gnosis)
         var seen: [String] = []
         var next: Int?
+        var isUnresolved = false
         chains.whenSending = { [sender] in
             seen = history.entries.map(\.txHash)
             next = try? await service.nonceTracker.next(for: sender, on: .gnosis)
+            isUnresolved = service.hasUnresolved(from: EthereumAddress(sender), on: .gnosis)
         }
         let sent = try await send(service, nonce: nonce)
         XCTAssertEqual(seen, [sent.hash])
         XCTAssertEqual(next, 8)
-        XCTAssertFalse(service.hasUncertain(from: EthereumAddress(sender), on: .gnosis))
+        XCTAssertTrue(isUnresolved)
+        XCTAssertFalse(service.hasUnresolved(from: EthereumAddress(sender), on: .gnosis))
         history.clearAll()
     }
 

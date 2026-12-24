@@ -41,7 +41,7 @@ struct SendReviewView: View {
             VStack(alignment: .leading, spacing: 20) {
                 switch stage {
                 case .form(let isBroadcasting):
-                    if !isBroadcasting, txService.hasUncertain(from: quote.from, on: chain) { UncertainTransactionNote() }
+                    if !isBroadcasting, txService.hasUnresolved(from: quote.from, on: chain) { UncertainTransactionNote() }
                     details
                     PrimaryActionButton(
                         title: "Confirm send",

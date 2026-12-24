@@ -42,6 +42,8 @@ final class TransactionService {
     /// Where broadcasts are recorded (desktop's tx-recorder). Optional so
     /// the service stays constructible without a store in tests.
     @ObservationIgnored var history: WalletTransactionHistoryStore?
+    /// What is being sent, by hash.
+    @ObservationIgnored private var underWay: [String: Task<SentTransaction, any Swift.Error>] = [:]
 
     init(vault: Vault, rpc: WalletRPC) {
         self.vault = vault
@@ -153,7 +155,8 @@ final class TransactionService {
     /// is taken and it is in the history before anyone else has it, so it is
     /// found again even if the app ends meanwhile. One that may have been
     /// sent is kept like one that was, and its receipt is waited for. If it
-    /// surely wasn't sent, this throws, and nothing of it is left.
+    /// surely wasn't sent, this throws, and nothing of it is left. The very
+    /// same transaction twice at once is sent once, and ends one way for both.
     func send(
         to: EthereumAddress,
         valueWei: BigUInt,
@@ -186,14 +189,19 @@ final class TransactionService {
         guard let raw = signed.raw else { throw Error.broadcastMalformed }
 
         let hash = raw.web3.keccak256.web3.hexString
+        if let same = underWay[hash] { return try await same.value }
+        try Task.checkCancellation()
         let hasTakenNonce = nonceTracker.take(quote.nonce, for: sender, on: chain)
         let entry = history?.begin(txHash: hash, chainID: chain.id, from: sender, context: context)
+        // `raw.web3.hexString` already includes the `0x` prefix;
+        // prepending another is how we shipped "0x0x..." as the RPC
+        // param and got -32602 back. Don't.
+        let sending = Task { [rpc] in try await rpc.chains.send(raw.web3.hexString, chainID: chain.id) }
+        underWay[hash] = sending
+        defer { underWay[hash] = nil }
         let sent: SentTransaction
         do {
-            // `raw.web3.hexString` already includes the `0x` prefix;
-            // prepending another is how we shipped "0x0x..." as the RPC
-            // param and got -32602 back. Don't.
-            sent = try await rpc.chains.send(raw.web3.hexString, chainID: chain.id)
+            sent = try await sending.value
         } catch {
             if hasTakenNonce { nonceTracker.giveBack(quote.nonce, for: sender, on: chain) }
             if let entry { history?.end(entry, wasSent: .no) }
@@ -207,11 +215,11 @@ final class TransactionService {
         return sent
     }
 
-    /// Whether a transaction of this account may be out that nobody could
-    /// vouch for. The next one may then be the same payment once more, so
-    /// the user has to decide about it.
-    func hasUncertain(from sender: EthereumAddress, on chain: Chain) -> Bool {
-        history?.hasUncertain(from: sender.asString(), chainID: chain.id) ?? false
+    /// Whether a transaction of this account is being sent, or may be out
+    /// though nobody could vouch for it. The next one may then be the same
+    /// payment once more, so the user has to decide about it.
+    func hasUnresolved(from sender: EthereumAddress, on chain: Chain) -> Bool {
+        history?.hasUnresolved(from: sender.asString(), chainID: chain.id) ?? false
     }
 
     /// Polls for the receipt until it says how the transaction ended, or

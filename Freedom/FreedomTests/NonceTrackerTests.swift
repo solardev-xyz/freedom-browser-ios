@@ -33,10 +33,14 @@ final class NonceTrackerTests: XCTestCase {
         XCTAssertTrue(tracker.isTaken(5, for: address, on: .gnosis))
         var next = try await tracker.next(for: address, on: .gnosis)
         XCTAssertEqual(next, 6)
-        // One a page named itself, before or after it.
-        for other in [3, 5, 1_000_000] { XCTAssertFalse(tracker.take(other, for: address, on: .gnosis)) }
+        // One a page names itself: again, long used, next, and far ahead.
+        XCTAssertFalse(tracker.take(5, for: address, on: .gnosis))
+        for other in [3, 6, 1_000_000] { XCTAssertTrue(tracker.take(other, for: address, on: .gnosis)) }
         next = try await tracker.next(for: address, on: .gnosis)
-        XCTAssertEqual(next, 6)
+        XCTAssertEqual(next, 7)
+        XCTAssertTrue(tracker.isTaken(3, for: address, on: .gnosis))
+        XCTAssertTrue(tracker.isTaken(6, for: address, on: .gnosis))
+        XCTAssertFalse(tracker.isTaken(7, for: address, on: .gnosis))
     }
 
     func testChainCatchUpSupersedesCache() async throws {
@@ -45,12 +49,24 @@ final class NonceTrackerTests: XCTestCase {
         let tracker = tracker("0x5", "0x7")
         _ = try await tracker.next(for: address, on: .gnosis)
         XCTAssertTrue(tracker.take(5, for: address, on: .gnosis))
-        let next = try await tracker.next(for: address, on: .gnosis)
+        var next = try await tracker.next(for: address, on: .gnosis)
+        XCTAssertEqual(next, 7)
+        // A server behind the others.
+        chainStack.chains.answers["eth_getTransactionCount"] = ["0x5"]
+        next = try await tracker.next(for: address, on: .gnosis)
         XCTAssertEqual(next, 7)
     }
 
-    /// One that wasn't sent leaves its nonce to the next, but takes none
-    /// from those before and after it.
+    /// Before the app has asked the chain: a page's own, and complete.
+    func testANonceTakenFirst() async throws {
+        let tracker = tracker("0x5")
+        XCTAssertTrue(tracker.take(5, for: address, on: .gnosis))
+        let next = try await tracker.next(for: address, on: .gnosis)
+        XCTAssertEqual(next, 6)
+    }
+
+    /// One that wasn't sent leaves its nonce to the next, in whatever order
+    /// they end: a gap would hold up those after it.
     func testANonceGivenBack() async throws {
         let tracker = tracker("0x5")
         _ = try await tracker.next(for: address, on: .gnosis)
@@ -62,7 +78,13 @@ final class NonceTrackerTests: XCTestCase {
         XCTAssertTrue(tracker.take(6, for: address, on: .gnosis))
         tracker.giveBack(5, for: address, on: .gnosis)
         next = try await tracker.next(for: address, on: .gnosis)
+        XCTAssertEqual(next, 5)
+        XCTAssertTrue(tracker.take(5, for: address, on: .gnosis))
+        next = try await tracker.next(for: address, on: .gnosis)
         XCTAssertEqual(next, 7)
+        for nonce in [5, 6] { tracker.giveBack(nonce, for: address, on: .gnosis) }
+        next = try await tracker.next(for: address, on: .gnosis)
+        XCTAssertEqual(next, 5)
     }
 
     func testSeparateAccountsDontShareCache() async throws {

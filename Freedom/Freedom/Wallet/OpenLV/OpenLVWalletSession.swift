@@ -347,8 +347,7 @@ final class OpenLVWalletSession {
             valueWei: decoded.valueWei,
             data: decoded.data,
             quote: quote,
-            chain: chain,
-            followsUncertain: services.transactionService.hasUncertain(from: decoded.from, on: chain)
+            chain: chain
         )
 
         switch await parkAndAwait(kind: .sendTransaction(details)) {
