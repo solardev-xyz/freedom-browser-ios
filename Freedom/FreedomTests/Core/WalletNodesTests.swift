@@ -316,7 +316,7 @@ final class WalletNodesTests: XCTestCase {
     func testWhatItGetsWhileItIsOffIsAskedAbout() async throws {
         try hasOwnSwarm()
         settings.radicleNodeEnabled = false
-        // The engine's word that it is gone may be lost.
+        // The engine's word that it is gone may be lost, and so may the next.
         for (isGone, isHeard) in [(false, true), (true, false), (true, true)] {
             hasWallet()
             settings.swarmNodeEnabled = true
@@ -329,12 +329,14 @@ final class WalletNodesTests: XCTestCase {
             do {
                 try await nodes.whileStopped {
                     if isGone { hasNoWallet() }
+                    engine.fails = isGone && isHeard
                     if !isGone || !isHeard { throw Failed() }
                 }
             } catch is Failed {}
             await nodes.settled()
             holdings.now = WalletNodes.Holdings(xdai: 5, xbzz: 0, hasChequebook: false, batches: 1)
             hasWallet()
+            engine.fails = false
             settings.swarmNodeEnabled = true
             await nodes.settled()
             if isGone {

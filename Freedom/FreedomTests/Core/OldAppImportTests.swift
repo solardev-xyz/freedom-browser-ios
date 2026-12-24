@@ -352,15 +352,15 @@ final class OldAppImportTests: XCTestCase {
         let connected = SwarmPermission(origin: "app.eth", connectedAt: time)
         context.insert(connected)
         context.insert(SwarmFeedIdentity(origin: "app.eth", identityMode: .beeWallet, grantedAt: time))
-        let feeds = try OldAppImport.digest(stores.rows(of: .feeds))
+        let before = try OldAppImport.digest(stores.rows(of: .swarm))
         connected.feedGrantedAt = time
         try context.save()
         // Also if the app ended before it had removed what was taken. Then
         // one changed store keeps the others: they are about each other.
-        let swarm = try OldAppImport.digest(stores.rows(of: .swarm))
+        let swarm = try OldAppImport.digest(stores.rows(of: .swarm) + stores.notInRows(of: .swarm))
         for left in [
             nil, ["swarm": "other rows", "radicle": "other rows"], ["swarm": swarm, "radicle": "other rows"],
-            ["swarm": swarm, "feeds": feeds],
+            ["swarm": before],
         ] {
             left.map { defaults.set($0, forKey: "oldAppTakenRows") }
             start()
@@ -374,13 +374,18 @@ final class OldAppImportTests: XCTestCase {
         }
     }
 
-    /// What can't be removed at once is tried again.
-    func testWhatCannotGoYetGoesLater() async throws {
+    /// What can't be removed at once is tried again, if nothing has come to
+    /// what was.
+    func testWhatCannotGoYetGoesLater() async throws { try await removeTwice(writes: false) }
+    func testWhatComesInBetweenStays() async throws { try await removeTwice(writes: true) }
+
+    private func removeTwice(writes: Bool) async throws {
         try XCTSkipUnless(Items("com.freedom.wallet").hadNone, "this simulator has a wallet of its own")
         let claims = folder.appending(path: "swarm-storage-claims.json")
         let claim = #"{"version":1,"claims":{"\#(batch)":{"origin":"app.eth","addedAt":"\#(time.ISO8601Format())"}}}"#
         try Data(claim.utf8).write(to: claims)
         context.insert(SwarmPermission(origin: "app.eth", connectedAt: time))
+        context.insert(RadiclePermission(origin: site, connectedAt: time))
         try context.save()
         // Nothing leaves the folder for now.
         try FileManager.default.createDirectory(at: folder.appending(path: "core"), withIntermediateDirectories: true)
@@ -391,10 +396,21 @@ final class OldAppImportTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(500))
         XCTAssertTrue(FileManager.default.fileExists(atPath: claims.path))
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<SwarmPermission>()), 1)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<RadiclePermission>()), 0)
         _ = await door.shut(runtime)
         chmod(folder.path, 0o700)
+        if writes {
+            context.insert(RadiclePermission(origin: site, connectedAt: time))
+            try context.save()
+        }
         start()
         try await settled { $0 == .done }
+        if writes {
+            try await Task.sleep(for: .milliseconds(500))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: claims.path))
+            XCTAssertEqual(try context.fetchCount(FetchDescriptor<SwarmPermission>()), 1)
+            return
+        }
         for _ in 0..<100 where try context.fetchCount(FetchDescriptor<SwarmPermission>()) > 0 {
             try await Task.sleep(for: .milliseconds(50))
         }
@@ -485,10 +501,13 @@ final class OldAppImportTests: XCTestCase {
 
     /// The engine refuses all of the claims for one it can't read, and it
     /// doesn't go on without the store.
-    func testAClaimTheEngineDoesNotTake() async throws {
+    func testAClaimTheEngineDoesNotTake() async throws { try await goOnWithoutClaims("abc") }
+    func testAClaimNoRequestHolds() async throws { try await goOnWithoutClaims(String(repeating: "a", count: 1 << 20)) }
+
+    private func goOnWithoutClaims(_ bad: String) async throws {
         try XCTSkipUnless(Items("com.freedom.wallet").hadNone, "this simulator has a wallet of its own")
         let claims = folder.appending(path: "swarm-storage-claims.json")
-        let claim = #"{"version":1,"claims":{"abc":{"origin":"app.eth","addedAt":"\#(time.ISO8601Format())"}}}"#
+        let claim = #"{"version":1,"claims":{"\#(bad)":{"origin":"app.eth","addedAt":"\#(time.ISO8601Format())"}}}"#
         try Data(claim.utf8).write(to: claims)
         context.insert(SwarmPermission(origin: "app.eth", connectedAt: time))
         try context.save()
@@ -511,9 +530,6 @@ final class OldAppImportTests: XCTestCase {
         context.insert(SwarmPermission(origin: String(repeating: "a", count: 1 << 20), connectedAt: time))
         try context.save()
         start()
-        // It could as well be one of the claims.
-        try await settled { if case .failed(let failure) = $0 { failure.loss == .claims } else { false } }
-        takeover.skip()
         try await settled { if case .failed(let failure) = $0 { failure.loss == .store(.swarm) } else { false } }
         takeover.skip()
         try await settled { $0 == .done }

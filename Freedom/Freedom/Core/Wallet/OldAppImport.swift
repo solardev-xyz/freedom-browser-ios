@@ -194,7 +194,7 @@ final class OldAppImport: CoreListener {
                 // accounts wrongly.
                 skipped.insert(store)
             } catch {
-                failed(loss(of: store, error), error)
+                failed(error is OldStores.ClaimsUnreadable ? .claims : .store(store), error)
                 return false
             }
         }
@@ -204,14 +204,6 @@ final class OldAppImport: CoreListener {
         return true
     }
 
-    /// The engine takes no claims at all if there is one it can't read: it
-    /// can't say then which batch that is about.
-    private func loss(of store: OldStores.Store, _ error: Error) -> Failure.Loss {
-        let isRefused = ["invalid_argument", "too_large"].contains((error as? CoreError)?.code)
-        let isAboutClaims = store == .swarm && !claimsAreLost && isRefused
-        return error is OldStores.ClaimsUnreadable || isAboutClaims ? .claims : .store(store)
-    }
-
     private func take(_ store: OldStores.Store) async throws {
         // The engine doesn't go on without this one, as it has to know that
         // there may have been claims.
@@ -219,7 +211,7 @@ final class OldAppImport: CoreListener {
         let rows = try skipped.contains(store) ? [] : isLost ? stores.swarmWithoutClaims() : stores.rows(of: store)
         let isSamePhrase = store == .accounts && stores.defaults.bool(forKey: Self.samePhrase)
         var taken = takenRows
-        taken[store.rawValue] = try Self.digest(rows)
+        taken[store.rawValue] = try Self.digest(rows + stores.notInRows(of: store))
         takenRows = taken
         var from = 0
         repeat {
@@ -230,10 +222,18 @@ final class OldAppImport: CoreListener {
                 guard bytes < 512 * 1024 || to == from else { break }
                 to += 1
             }
-            let _: Answer = try await runtime.ask("old_app.take", Take(
-                store: store.rawValue, from: from, rows: Array(rows[from..<to]), last: to == rows.count,
-                same_phrase: isSamePhrase ? true : nil, claims: isLost ? "unknown" : nil
-            ))
+            let part = Array(rows[from..<to])
+            do {
+                let _: Answer = try await runtime.ask("old_app.take", Take(
+                    store: store.rawValue, from: from, rows: part, last: to == rows.count,
+                    same_phrase: isSamePhrase ? true : nil, claims: isLost ? "unknown" : nil
+                ))
+            } catch let error as CoreError where ["invalid_argument", "too_large"].contains(error.code)
+                && part.contains(where: { $0["claim"] != nil }) {
+                // It takes no claims at all if there is one it can't read: it
+                // can't say then which batch that is about.
+                throw OldStores.ClaimsUnreadable(error: error)
+            }
             from = to
         } while from < rows.count
     }
@@ -248,7 +248,7 @@ final class OldAppImport: CoreListener {
     /// The app may end before the accounts are taken.
     private static let samePhrase = "oldWalletHasSamePhrase"
 
-    /// What each store's rows were when they were taken.
+    /// What each store's rows were when they were taken, or removed.
     private var takenRows: [String: String] {
         get { stores.defaults.dictionary(forKey: "oldAppTakenRows") as? [String: String] ?? [:] }
         set { stores.defaults.set(newValue, forKey: "oldAppTakenRows") }
@@ -276,18 +276,18 @@ final class OldAppImport: CoreListener {
         let whole = OldStores.Store.allCases.reversed().filter {
             taken[$0.rawValue] != nil && status.taken[$0.rawValue]?.left?.isEmpty == true
         }
-        // A connection says which feeds its site may write, and that is with
-        // the feeds' rows.
-        let compared = Set(whole).union(taken["feeds"] == nil ? [] : [.feeds])
+        func now(_ store: OldStores.Store) throws -> String {
+            try Self.digest(stores.rows(of: store) + stores.notInRows(of: store))
+        }
         // What doesn't read or go now may at the next start.
         do {
-            guard try compared.allSatisfy({ try Self.digest(stores.rows(of: $0)) == taken[$0.rawValue] }) else {
+            guard try whole.allSatisfy({ try now($0) == taken[$0.rawValue] }) else {
                 takenRows = [:]
                 return
             }
             for store in whole {
                 try stores.remove(store)
-                takenRows[store.rawValue] = nil
+                takenRows[store.rawValue] = try now(store)
             }
             takenRows = [:]
         } catch {}

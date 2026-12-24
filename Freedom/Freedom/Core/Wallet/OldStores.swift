@@ -143,7 +143,7 @@ struct OldStores {
 
     struct ClaimsUnreadable: LocalizedError {
         let error: any Error
-        var errorDescription: String? { error.localizedDescription }
+        var errorDescription: String? { WalletFailure.text(error) }
     }
 
     /// For a file of claims that doesn't read. The engine then says of every
@@ -157,10 +157,20 @@ struct OldStores {
         return file.records.sorted { $0.key < $1.key }.map { ["origin": .string($0), "record": $1] }
     }
 
+    /// What goes with a store, and is in another one's rows: which feeds a
+    /// site may write is with its connection.
+    func notInRows(of store: Store) throws -> [JSONValue] {
+        store == .swarm ? try mayWriteFeeds().map { .string($0) } : []
+    }
+
+    private func mayWriteFeeds() throws -> Set<String> {
+        Set(try all(SwarmPermission.self).filter { $0.feedGrantedAt != nil }.map(\.origin))
+    }
+
     private func feeds() throws -> [JSONValue] {
         // That a site has a key is no permission: it outlives one that was
         // taken back.
-        let mayWrite = Set(try all(SwarmPermission.self).filter { $0.feedGrantedAt != nil }.map(\.origin))
+        let mayWrite = try mayWriteFeeds()
         let sites = try all(SwarmFeedIdentity.self).map { site -> JSONValue in
             ["site": [
                 "origin": .string(site.origin), "key": .init(Self.key(of: site)),

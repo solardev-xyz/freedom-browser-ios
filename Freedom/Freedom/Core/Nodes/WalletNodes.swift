@@ -168,7 +168,9 @@ final class WalletNodes: CoreListener {
             isHeld = false
             settle()
         }
-        return try await body()
+        let result = try await body()
+        forgetAgreements()
+        return result
     }
 
     // MARK: - What the user decides
@@ -198,6 +200,10 @@ final class WalletNodes: CoreListener {
         settle()
     }
 
+    /// Without a wallet the node may get something again, after the user said
+    /// that what it had can be out of reach.
+    private func forgetAgreements() { defaults.removeObject(forKey: Self.agreed) }
+
     // MARK: - How
 
     private func settleOnce() async {
@@ -211,15 +217,13 @@ final class WalletNodes: CoreListener {
             (radicleWait, oldRadicle, isRadicleTheWallets) = (nil, nil, false)
             await radicle.shutdown()
         }
-        // Also with both off, the user's word about a wallet ends with it.
+        // Also with both off: that the wallet is gone may not have been heard.
         guard isSwarmOn || isRadicleOn || defaults.object(forKey: Self.agreed) != nil else { return }
         defer { if swarmWait == .later || radicleWait == .later { tryAgain() } }
         do {
             let session = try await runtime.run().session
             let who: Identities = try await runtime.ask("nodes.identities")
-            // Without a wallet the node may get something again, after the
-            // user said that what it had can be out of reach.
-            if who.swarm.from == .own { defaults.removeObject(forKey: Self.agreed) }
+            if who.swarm.from == .own { forgetAgreements() }
             async let swarm: Void = isSwarmOn ? settle(who.swarm, session) : ()
             async let radicle: Void = isRadicleOn ? settle(who.radicle, session) : ()
             _ = await (swarm, radicle)
