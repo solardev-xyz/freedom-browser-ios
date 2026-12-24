@@ -6,53 +6,53 @@ import SwiftUI
 /// next one under the recovery phrase.
 @MainActor
 struct WalletsListView: View {
-    @Environment(UserWalletStore.self) private var wallets
+    @Environment(PhoneWallet.self) private var wallet
     @Environment(\.dismiss) private var dismiss
     @Environment(\.editMode) private var editMode
-    @State private var renaming: UserWallet?
+    @State private var renaming: WalletAccount?
     @State private var isAdding = false
     @State private var nameDraft = ""
+    @State private var failure: String?
 
     var body: some View {
         List {
             Section {
-                ForEach(wallets.visibleWallets) { wallet in
+                ForEach(wallet.visibleAccounts) { account in
                     Button {
                         if editMode?.wrappedValue.isEditing == true { return }
-                        wallets.setActive(index: wallet.index)
-                        dismiss()
+                        act(thenDismiss: true) { try await wallet.activate(account.index) }
                     } label: {
-                        row(wallet)
+                        row(account)
                     }
                     .buttonStyle(.plain)
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        if !wallet.isMain {
-                            Button { wallets.hide(index: wallet.index) } label: { Label("Hide", systemImage: "eye.slash") }
+                        if !account.isMain {
+                            Button { act { try await wallet.hide(account) } } label: { Label("Hide", systemImage: "eye.slash") }
                                 .tint(.orange)
                         }
                         Button {
-                            nameDraft = wallet.name
-                            renaming = wallet
+                            nameDraft = account.name
+                            renaming = account
                         } label: {
                             Label("Rename", systemImage: "pencil")
                         }
                         .tint(.blue)
                     }
-                    .moveDisabled(wallet.isMain)
+                    .moveDisabled(account.isMain)
                 }
                 .onMove { source, destination in
-                    wallets.move(fromOffsets: source, toOffset: destination)
+                    act { try await wallet.move(fromOffsets: source, toOffset: destination) }
                 }
             } footer: {
-                Text("Every wallet comes from your recovery phrase. Main Wallet stays first.")
+                Text("Every wallet comes from your recovery phrase. The main one stays first. Hiding one disconnects its sites.")
             }
 
-            if !wallets.hiddenWallets.isEmpty {
+            if !wallet.hiddenAccounts.isEmpty {
                 Section("Hidden wallets") {
-                    ForEach(wallets.hiddenWallets) { wallet in
+                    ForEach(wallet.hiddenAccounts) { account in
                         HStack {
-                            row(wallet)
-                            Button("Show") { wallets.unhide(index: wallet.index) }
+                            row(account)
+                            Button("Show") { act { try await wallet.show(account) } }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                         }
@@ -68,20 +68,20 @@ struct WalletsListView: View {
                     Label("Add wallet", systemImage: "plus")
                 }
             } footer: {
-                Text("Derives \(UserWallet.defaultName(for: (wallets.wallets.map(\.index).max() ?? 0) + 1)) from the same recovery phrase. Hidden wallets keep their place; a new one never reuses it.")
+                Text("Derives \(WalletAccount.defaultName(for: (wallet.accounts.map(\.index).max() ?? 0) + 1)) from the same recovery phrase. Hidden wallets keep their place; a new one never reuses it.")
             }
         }
         .navigationTitle("Wallets")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                if wallets.visibleWallets.count > 2 { EditButton() }
+                if wallet.visibleAccounts.count > 2 { EditButton() }
             }
         }
         .alert("Rename wallet", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $nameDraft)
             Button("Save") {
-                if let renaming { wallets.rename(index: renaming.index, to: nameDraft) }
+                if let renaming { act { try await wallet.rename(renaming, to: nameDraft) } }
                 renaming = nil
             }
             Button("Cancel", role: .cancel) { renaming = nil }
@@ -89,28 +89,42 @@ struct WalletsListView: View {
         .alert("New wallet", isPresented: $isAdding) {
             TextField("Name", text: $nameDraft)
             Button("Add") {
-                wallets.addWallet(name: nameDraft)
-                dismiss()
+                act(thenDismiss: true) { try await wallet.addAccount(named: nameDraft) }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("A new wallet under the same recovery phrase. It becomes the active one.")
         }
+        .alert(
+            "That didn't work", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } }),
+            presenting: failure
+        ) { _ in Button("OK", role: .cancel) {} } message: { Text($0) }
     }
 
-    private func row(_ wallet: UserWallet) -> some View {
+    private func act(thenDismiss: Bool = false, _ body: @escaping () async throws -> Void) {
+        Task {
+            do {
+                try await body()
+                if thenDismiss { dismiss() }
+            } catch {
+                failure = WalletFailure.text(error)
+            }
+        }
+    }
+
+    private func row(_ account: WalletAccount) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: wallet.isMain ? "wallet.bifold.fill" : "wallet.bifold")
+            Image(systemName: account.isMain ? "wallet.bifold.fill" : "wallet.bifold")
                 .font(.title3)
-                .foregroundStyle(wallet.hidden ? .secondary : .primary)
+                .foregroundStyle(account.hidden ? .secondary : .primary)
                 .frame(width: 28)
             VStack(alignment: .leading, spacing: 2) {
-                Text(wallet.name).font(.callout.weight(.semibold)).foregroundStyle(wallet.hidden ? .secondary : .primary)
-                Text(wallets.address(of: wallet)?.shortenedHex() ?? "Locked")
+                Text(account.name).font(.callout.weight(.semibold)).foregroundStyle(account.hidden ? .secondary : .primary)
+                Text(Hex.checksummed(account.address).shortenedHex())
                     .font(.caption2).monospaced().foregroundStyle(.secondary)
             }
             Spacer()
-            if wallet.index == wallets.activeIndex {
+            if account.index == wallet.activeIndex {
                 Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundStyle(Color.accentColor)
             }
         }

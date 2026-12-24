@@ -10,6 +10,8 @@ nonisolated struct SiteConnection: Decodable, Identifiable, Equatable, Sendable 
         let chainId: Int
         let maxValue: String?
         let grantedAt: Double?
+
+        var id: String { "\(chainId) \(to) \(selector)" }
     }
 
     private struct Always: Decodable, Equatable, Sendable {

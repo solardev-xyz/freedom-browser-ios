@@ -9,18 +9,9 @@ struct RevealedPrivateKey: Hashable {
     let hex: String
 }
 
-enum PrivateKeyExport {
-    /// `0x` + 64 lowercase hex chars, the form every wallet's "import
-    /// private key" field accepts.
-    static func hex(_ key: Data) -> String {
-        "0x" + key.map { String(format: "%02x", $0) }.joined()
-    }
-}
-
 /// Displays one account's private key. Reached only via
-/// `Vault.revealPrivateKey(at:)`, which forces a fresh biometric prompt
-/// (desktop "Export Private Key" unlocks first too) — landing here means
-/// the user just re-authenticated for this view. Same posture as
+/// `PhoneWallet.privateKey(of:)`, for which iOS asks for a face each time.
+/// Same posture as
 /// `RecoveryPhraseView`: hidden until tapped, hidden again when the app
 /// leaves the foreground, pasteboard copy expires after a minute.
 @MainActor
@@ -95,9 +86,7 @@ struct PrivateKeyView: View {
     private var account: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text("Account").font(.caption).foregroundStyle(.secondary).textCase(.uppercase)
-            Text(key.address)
-                .font(.system(.footnote, design: .monospaced))
-                .textSelection(.enabled)
+            ExactText(text: key.address)
         }
     }
 
@@ -124,9 +113,9 @@ struct PrivateKeyView: View {
     }
 
     private var keyCard: some View {
-        Text(key.hex)
-            .font(.system(.body, design: .monospaced))
-            .textSelection(.enabled)
+        // `Text` would put a hyphen into it, which nobody could tell from
+        // a part of it.
+        ExactText(text: key.hex, style: .body)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
             .background(Color(.secondarySystemBackground))

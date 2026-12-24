@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 @testable import Freedom
 import Security
@@ -12,10 +13,37 @@ nonisolated enum TestPhrase {
     static let radicleKey = Data(base64Encoded: "smLmL8alWP0EXKaN1wAOMKE19ni8CBaTXhPr5ql+FL0=")!
 }
 
-/// A phone with a passcode, for the old app's code.
-struct Passcode: BiometricPrompter {
-    func canPrompt() -> Bool { true }
-    func prompt(reason: String) async throws {}
+/// The wallet as the app kept it before the engine did: the phrase, sealed
+/// with a key that lies beside it, both in the iCloud Keychain or both on the
+/// phone. (The third way, with a key in the Secure Enclave, no version had.)
+nonisolated enum OldVault: String {
+    case cloudSynced = "cloud-synced", deviceBound = "device-bound"
+
+    func keep(_ phrase: String) throws {
+        let key = SymmetricKey(size: .bits256)
+        let sealed = try AES.GCM.seal(
+            JSONSerialization.data(withJSONObject: ["version": 1, "mnemonic": phrase]), using: key
+        )
+        for (account, data) in [
+            ("dek", key.withUnsafeBytes { Data($0) }), ("blob", sealed.combined!), ("level", Data(rawValue.utf8)),
+        ] {
+            try Self.keep(data, as: account, of: "com.freedom.wallet", inCloud: self == .cloudSynced)
+        }
+    }
+
+    /// The key of its Radicle node.
+    static func keepRadicle(_ key: Data) throws {
+        try keep(key, as: "radicle.node-key", of: "freedom.radicle", inCloud: false)
+    }
+
+    private static func keep(_ data: Data, as account: String, of service: String, inCloud: Bool) throws {
+        let status = SecItemAdd([
+            kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account,
+            kSecValueData: data, kSecAttrSynchronizable: inCloud,
+            kSecAttrAccessible: inCloud ? kSecAttrAccessibleWhenUnlocked : kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        ] as CFDictionary, nil)
+        guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
+    }
 }
 
 /// A phone's owner who says yes to everything.

@@ -36,7 +36,6 @@ final class WebViewOpenLVEngine: NSObject, OpenLVSessionEngine {
     var requestHandler: ((_ method: String, _ params: [Any]) async -> OpenLVResponse)?
     var statusHandler: ((OpenLVEngineStatus) -> Void)?
 
-    private let replies: BridgeReplyChannel
     private var isReady = false
     private var loadFailure: String?
     private var readyWaiters: [UUID: (continuation: CheckedContinuation<Void, Swift.Error>, timeout: Task<Void, Never>)] = [:]
@@ -63,7 +62,6 @@ final class WebViewOpenLVEngine: NSObject, OpenLVSessionEngine {
             configuration: configuration
         )
         webView.isHidden = true
-        replies = BridgeReplyChannel(jsGlobal: "__freedomOpenLV", webView: webView)
         super.init()
         configuration.userContentController.add(
             WeakMessageHandler(engine: self), name: Self.messageHandlerName
@@ -88,12 +86,12 @@ final class WebViewOpenLVEngine: NSObject, OpenLVSessionEngine {
     func start(uri: String) async throws {
         attachToWindowIfNeeded()
         try await waitUntilReady()
-        replies.emit(event: "start", data: uri)
+        tell("__handleEvent", "start", uri)
     }
 
     func stop() {
         if isReady {
-            replies.emit(event: "stop", data: NSNull())
+            tell("__handleEvent", "stop", NSNull())
         }
         webView.removeFromSuperview()
     }
@@ -180,9 +178,21 @@ final class WebViewOpenLVEngine: NSObject, OpenLVSessionEngine {
     private func send(_ response: OpenLVResponse, forRequest id: Int) {
         switch response {
         case .result(let value):
-            replies.reply(id: id, result: value)
+            tell("__handleResponse", id, value, NSNull())
         case .error(let code, let message):
-            replies.reply(id: id, errorObject: ["code": code, "message": message])
+            tell("__handleResponse", id, NSNull(), ["code": code, "message": message])
         }
+    }
+
+    /// Calls the shim. `JSONSerialization` quotes and escapes, so nothing in
+    /// the arguments can become code.
+    private func tell(_ function: String, _ arguments: Any...) {
+        let literals = arguments.map { argument in
+            (try? JSONSerialization.data(withJSONObject: argument, options: .fragmentsAllowed))
+                .map { String(decoding: $0, as: UTF8.self) } ?? "null"
+        }
+        webView.evaluateJavaScript(
+            "window.__freedomOpenLV && window.__freedomOpenLV.\(function)(\(literals.joined(separator: ", ")));"
+        )
     }
 }

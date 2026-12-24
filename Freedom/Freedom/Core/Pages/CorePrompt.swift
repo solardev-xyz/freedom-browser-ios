@@ -41,6 +41,8 @@ final class CorePrompt: Identifiable {
         self.kind = kind
     }
 
+    var isDecided: Bool { decided != nil }
+
     /// The first answer counts. A sheet that is swiped away answers too.
     func decide(_ decision: Decision) {
         guard decided == nil else { return }
@@ -79,17 +81,6 @@ nonisolated enum SiteIdentity: Equatable, Sendable {
         case .page(let origin): origin.key
         case .pairedBrowser: "openlv://remote"
         }
-    }
-}
-
-nonisolated extension OriginIdentity {
-    /// Of the page the user sees under this address. The engine says what
-    /// its permissions are kept under; nil for a page that can't be told
-    /// from others.
-    init?(page address: URL) {
-        guard let key = CorePageKey.key(of: address.absoluteString) else { return nil }
-        let scheme = key.range(of: "://").map { Scheme(rawValue: String(key[..<$0.lowerBound])) ?? .other }
-        self.init(key: key, scheme: scheme ?? (TezosDomains.isName(key) ? .tez : .ens))
     }
 }
 

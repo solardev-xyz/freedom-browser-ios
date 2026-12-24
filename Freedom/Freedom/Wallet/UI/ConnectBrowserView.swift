@@ -7,7 +7,7 @@ import SwiftUI
 /// state, and a new scan supersedes whatever session was live.
 @MainActor
 struct ConnectBrowserView: View {
-    @Environment(OpenLVWalletSession.self) private var session
+    @Environment(PairedBrowser.self) private var session
     @Environment(\.closeWalletSheet) private var closeWalletSheet
 
     @State private var pastedLink = ""
@@ -91,7 +91,7 @@ struct ConnectBrowserView: View {
 
     private func connect(raw: String) {
         guard !isStarting else { return }
-        guard let uri = OpenLVWalletSession.extractOpenLVURI(from: raw) else {
+        guard let uri = PairedBrowser.link(in: raw) else {
             inputError = "That doesn't look like a Freedom connection link."
             return
         }
@@ -104,7 +104,7 @@ struct ConnectBrowserView: View {
                 // sheet would sit on top of them, so get out of the way.
                 closeWalletSheet()
             } catch {
-                inputError = "Couldn't start the session: \(error.localizedDescription)"
+                inputError = if case .failed(let why) = session.status { why } else { "Couldn't start the connection." }
             }
             isStarting = false
         }

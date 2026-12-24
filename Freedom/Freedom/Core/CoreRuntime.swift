@@ -48,34 +48,34 @@ final class CoreRuntime {
         self.open = open
     }
 
-    /// The engine on the app's own files.
-    convenience init(shell: CoreShell, root: URL = .applicationSupportDirectory.appending(path: "freedom-core")) {
-        // The app still keeps the wallet and all that goes with it itself. So
-        // there is always something to take over, and saying otherwise once
-        // would end that before it began.
-        let profile = CoreProfile(root: root, swarmFolder: SwarmNode.defaultDataDir(), hasOldApp: true)
+    /// The app's own, on the app's files. A process has room for one engine,
+    /// and in the one that runs the tests it is theirs.
+    ///
+    /// `hasOldApp` says whether the app has kept anything itself. The engine
+    /// loads nothing until it has that too, and takes the first "no" for
+    /// good.
+    static func ofTheApp(
+        _ shell: CoreShell, handlers: [String: CoreSession.Handler], hasOldApp: @escaping @MainActor () -> Bool
+    ) -> CoreRuntime {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return CoreRuntime { _, _ in throw CoreEnd.failed }
+        }
+        #endif
+        let root = URL.applicationSupportDirectory.appending(path: "freedom-core")
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-        self.init { endpoints, events in
+        return CoreRuntime { endpoints, events in
+            let profile = CoreProfile(root: root, swarmFolder: SwarmNode.defaultDataDir(), hasOldApp: hasOldApp())
             do {
                 return try await CoreSession.open(
-                    profile, appVersion: version, handlers: shell.handlers(endpoints), events: events
+                    profile, appVersion: version, handlers: shell.handlers(endpoints).merging(handlers) { $1 },
+                    events: events
                 )
             } catch let error as CoreStartError {
                 // One that is still there after its end can't end.
                 throw error == .running ? CoreEnd.hung : .failed
             }
         }
-    }
-
-    /// The app's own. A process has room for one engine, and in the one that
-    /// runs the tests it is theirs.
-    static func ofTheApp(_ shell: CoreShell) -> CoreRuntime {
-        #if DEBUG
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
-            return CoreRuntime { _, _ in throw CoreEnd.failed }
-        }
-        #endif
-        return CoreRuntime(shell: shell)
     }
 
     /// The engine that runs, or a new one.

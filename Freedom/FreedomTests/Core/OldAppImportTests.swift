@@ -5,8 +5,7 @@ import web3
 import XCTest
 
 /// The update on a phone that has everything the app kept before the engine
-/// did (freedom-core's design 0021), written by that app's own code. The
-/// real engine has all of it afterwards.
+/// did (freedom-core's design 0021). The real engine has all of it afterwards.
 @MainActor
 final class OldAppImportTests: XCTestCase {
     private var context: ModelContext!
@@ -65,11 +64,10 @@ final class OldAppImportTests: XCTestCase {
     // MARK: - A phone with everything
 
     private func fill() throws {
-        let accounts = [
-            UserWallet(index: 0, name: "Main Wallet"), UserWallet(index: 2, name: "Savings"),
-            UserWallet(index: 1, name: "Old one", hidden: true),
-        ]
-        defaults.set(try JSONEncoder().encode(accounts), forKey: WalletDefaults.userWallets)
+        defaults.set(Data("""
+        [{"index":0,"name":"Main Wallet","hidden":false},{"index":2,"name":"Savings","hidden":false},\
+        {"index":1,"name":"Old one","hidden":true}]
+        """.utf8), forKey: WalletDefaults.userWallets)
         defaults.set(2, forKey: WalletDefaults.activeUserWalletIndex)
         defaults.set(100, forKey: WalletDefaults.activeChainID)
 
@@ -80,8 +78,9 @@ final class OldAppImportTests: XCTestCase {
         swarm.messagingGrantedAt = time
         swarm.feedGrantedAt = time
         context.insert(swarm)
-        let claims = SwarmStorageClaimStore(fileURL: folder.appending(path: "swarm-storage-claims.json"))
-        XCTAssertTrue(claims.record(batchId: batch, origin: "app.eth", relay: nil, now: time))
+        try Data("""
+        {"version":1,"claims":{"\(batch)":{"origin":"app.eth","addedAt":"\(time.ISO8601Format())"}}}
+        """.utf8).write(to: folder.appending(path: "swarm-storage-claims.json"))
 
         let identity = SwarmFeedIdentity(origin: "app.eth", identityMode: .beeWallet, grantedAt: time)
         context.insert(identity)
@@ -112,17 +111,15 @@ final class OldAppImportTests: XCTestCase {
         return try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: XCTUnwrap(file)))
     }
 
-    /// The old wallet as the old app's code writes it.
-    private func keep(_ level: VaultSecurityLevel) throws -> (old: Items, radicle: Items) {
+    private func keep(_ level: OldVault) throws -> (old: Items, radicle: Items) {
         let old = Items("com.freedom.wallet"), radicle = Items("freedom.radicle")
         try XCTSkipUnless(old.hadNone && radicle.hadNone, "this simulator has a wallet of its own")
         addTeardownBlock {
             old.removeNew()
             radicle.removeNew()
         }
-        let vault = VaultCrypto(preferred: level, prompter: Passcode())
-        XCTAssertEqual(try vault.store(mnemonic: Mnemonic(phrase: TestPhrase.words)), level)
-        try RadicleIdentityStore.shared.save(TestPhrase.radicleKey)
+        try level.keep(TestPhrase.words)
+        try OldVault.keepRadicle(TestPhrase.radicleKey)
         return (old, radicle)
     }
 
@@ -260,7 +257,7 @@ final class OldAppImportTests: XCTestCase {
         try Data("[]".utf8).write(to: manifests)
         start()
         func failed(at store: OldStores.Store) -> (OldAppImport.State) -> Bool {
-            { if case .failed(let failure) = $0 { failure.store == store && failure.canSkip } else { false } }
+            { if case .failed(let failure) = $0 { failure.store == store } else { false } }
         }
         try await settled(isIt: failed(at: .swarm))
         takeover.tryAgain()

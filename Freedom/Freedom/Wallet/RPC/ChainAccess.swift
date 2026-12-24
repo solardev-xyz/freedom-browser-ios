@@ -1,12 +1,9 @@
-import BigInt
 import Foundation
 
 /// A chain, whoever answers for it.
 @MainActor
 protocol ChainAccess: AnyObject {
     func read(_ ask: ChainAsk) async throws -> ChainAnswer
-    /// What a transaction pays for gas now.
-    func fees(chainID: Int) async throws -> ChainFees
     /// The web page a contract holds.
     func document(of app: OnchainAppRef) async throws -> ChainDocument
     /// Sends a signed transaction. Throws a `ChainFailure` if it surely
@@ -53,14 +50,6 @@ nonisolated struct ChainAnswer: Sendable {
         guard let value = try? JSONDecoder().decode(Value.self, from: json) else { throw ChainFailure.unreadable }
         return value
     }
-}
-
-nonisolated struct ChainFees: Equatable, Sendable {
-    /// What a transaction in the next block should pay for each unit of gas.
-    let gasPrice: BigUInt
-    /// What each unit of gas costs in the latest block. Nil on a chain
-    /// without a base fee.
-    let baseFee: BigUInt?
 }
 
 /// A contract's page, and who vouches for it.

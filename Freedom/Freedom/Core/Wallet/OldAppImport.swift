@@ -36,11 +36,9 @@ final class OldAppImport: CoreListener {
     }
 
     struct Failure: Equatable {
-        /// Nil where it is none of them.
+        /// The user can go on without it. Nil where it is none of them.
         let store: OldStores.Store?
         let why: String
-        /// The user can go on without what doesn't read.
-        var canSkip: Bool { store != nil }
     }
 
     private(set) var state = State.unknown
@@ -208,7 +206,7 @@ final class OldAppImport: CoreListener {
     }
 
     private func failed(_ store: OldStores.Store?, _ error: Error) {
-        state = .failed(Failure(store: store, why: (error as? CoreError)?.message ?? error.localizedDescription))
+        state = .failed(Failure(store: store, why: WalletFailure.text(error) ?? "It was stopped."))
     }
 
     // MARK: - Afterwards
@@ -220,6 +218,7 @@ final class OldAppImport: CoreListener {
         for (name, answer) in status.taken where answer.left?.isEmpty == true {
             if let store = OldStores.Store(rawValue: name) { try? stores.remove(store) }
         }
+        OldKeychain.removeSwarmPassword()
     }
 
     /// Whether the user wanted a copy of the wallet that was taken over.

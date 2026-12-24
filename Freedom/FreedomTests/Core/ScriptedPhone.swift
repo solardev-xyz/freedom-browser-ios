@@ -53,10 +53,11 @@ final class ScriptedPhone {
     private let folder: URL
     private let stack: ChainStackBundle
 
-    init() async throws {
+    /// With a server, the chain is that one's.
+    init(phrase: String = TestPhrase.words, server: String? = nil) async throws {
         stack = try ChainStackBundle()
         stack.light.isReady = false
-        stack.chainStore.updateRPCURLs(forChainID: 100, ["https://node.example"])
+        stack.chainStore.updateRPCURLs(forChainID: 100, [server ?? "https://node.example"])
         var policy = stack.chainStore.policy(forChainID: 100)
         (policy.readOrder, policy.broadcastOrder) = ([.direct], [.direct])
         stack.chainStore.updatePolicy(forChainID: 100, policy)
@@ -64,7 +65,7 @@ final class ScriptedPhone {
         folder = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appending(path: "phone-\(UUID().uuidString)", directoryHint: .isDirectory)
         let profile = CoreProfile(root: folder, swarmFolder: folder.appending(path: "swarm"), hasOldApp: false)
-        let http = StubHTTP.client { [node] in await node.answer($0, $1) }
+        let http = server == nil ? StubHTTP.client { [node] in await node.answer($0, $1) } : CoreHTTP()
         let shell = CoreShell(settings: stack.settings, myotis: stack.light, prover: ScriptedProver(), http: http)
         let choice = choice
         let pages = CorePages(settings: .init(
@@ -130,7 +131,7 @@ final class ScriptedPhone {
             pages: pages, sites: radicleSites, node: repositories, fetches: repositories,
             whyNot: { [repositories] in repositories.whyNot }, whyNoRoom: { [repositories] _ in repositories.whyNoRoom }
         )
-        _ = try await wallet.restore(phrase: TestPhrase.words, withCopy: false)
+        _ = try await wallet.restore(phrase: phrase, withCopy: false)
     }
 
     /// The wallet's key is in the simulator's Keychain until it is deleted.

@@ -1,64 +1,42 @@
-import SwiftData
 import SwiftUI
 
-/// `permissionStore.revoke(origin:)` cascades `accountsChanged: []` +
-/// `disconnect` to the live tab via `.walletPermissionRevoked`, so the
-/// dapp learns it lost access without the user re-navigating.
+/// What a site may do with the wallet. Its pages hear of a change at once.
 @MainActor
 struct ConnectedSiteDetailView: View {
-    @Environment(PermissionStore.self) private var permissions
-    @Environment(AutoApproveStore.self) private var autoApproveStore
+    @Environment(SiteConnections.self) private var sites
+    @Environment(PhoneWallet.self) private var wallet
+    @Environment(ChainStore.self) private var chainStore
     @Environment(\.dismiss) private var dismiss
 
     let origin: OriginIdentity
     let host: String?
-    let grant: DappPermission
-
-    /// Predicate can't capture `origin.key` (runtime), so fetch all and
-    /// filter in body. Sort moves to SwiftData via `@Query(sort:)`.
-    @Query(sort: \AutoApproveRule.grantedAt, order: .reverse)
-    private var allRules: [AutoApproveRule]
-
-    private var rules: [AutoApproveRule] {
-        allRules.filter { $0.origin == origin.key }
-    }
 
     @State private var isShowingRevokeConfirm = false
+    @State private var failure: String?
 
     var body: some View {
         List {
-            Section {
-                originRow
-            }
-            Section("Connection") {
-                accountRow
-                ApprovalLabeledRow(
-                    label: "Granted",
-                    value: Self.formatter.localizedString(for: grant.grantedAt, relativeTo: .now)
-                )
-                ApprovalLabeledRow(
-                    label: "Last used",
-                    value: Self.formatter.localizedString(for: grant.lastUsedAt, relativeTo: .now)
-                )
-            }
-            if !rules.isEmpty {
+            Section { originRow }
+            if let site = sites[origin.key] {
+                Section("Connection") {
+                    accountRow(site)
+                    ApprovalLabeledRow(
+                        label: "Connected",
+                        value: Self.formatter.localizedString(for: site.connected, relativeTo: .now)
+                    )
+                    ApprovalLabeledRow(
+                        label: "Last used",
+                        value: Self.formatter.localizedString(for: site.used, relativeTo: .now)
+                    )
+                }
+                if site.signsAlways || !site.rules.isEmpty { always(site) }
                 Section {
-                    ForEach(rules) { rule in
-                        ruleRow(rule)
-                    }
-                    .onDelete { offsets in
-                        offsets.forEach { autoApproveStore.revoke(rules[$0]) }
-                    }
-                } header: {
-                    Text("Auto-approve rules")
+                    Button("Disconnect", role: .destructive) { isShowingRevokeConfirm = true }
                 } footer: {
-                    Text("Swipe a rule to remove it.")
+                    if let failure { Text(failure).foregroundStyle(.red) }
                 }
-            }
-            Section {
-                Button("Revoke connection", role: .destructive) {
-                    isShowingRevokeConfirm = true
-                }
+            } else {
+                Text("This site isn't connected to your wallet.").foregroundStyle(.secondary)
             }
         }
         .listStyle(.insetGrouped)
@@ -70,12 +48,46 @@ struct ConnectedSiteDetailView: View {
             titleVisibility: .visible
         ) {
             Button("Disconnect", role: .destructive) {
-                permissions.revoke(origin: origin.key)
-                dismiss()
+                act(thenDismiss: true) { try await sites.disconnect(origin.key) }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("The site loses wallet access immediately. It can request a new connection any time.")
+            Text("The site loses access to the wallet at once. It can ask for a new connection at any time.")
+        }
+    }
+
+    private func act(thenDismiss: Bool = false, _ body: @escaping () async throws -> Void) {
+        Task {
+            failure = nil
+            do {
+                try await body()
+                if thenDismiss { dismiss() }
+            } catch {
+                failure = WalletFailure.text(error)
+            }
+        }
+    }
+
+    private func always(_ site: SiteConnection) -> some View {
+        Section {
+            if site.signsAlways {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Signatures").font(.callout)
+                    Text("Messages and data").font(.caption2).foregroundStyle(.secondary)
+                }
+                .swipeActions {
+                    Button("Remove", role: .destructive) { act { try await sites.stopSigning(origin.key) } }
+                }
+            }
+            ForEach(site.rules, id: \.id) { rule in
+                ruleRow(rule).swipeActions {
+                    Button("Remove", role: .destructive) { act { try await sites.remove(rule, of: origin.key) } }
+                }
+            }
+        } header: {
+            Text("Allowed without asking")
+        } footer: {
+            Text("For 30 days each. Swipe one to take it back.")
         }
     }
 
@@ -96,24 +108,20 @@ struct ConnectedSiteDetailView: View {
         .padding(.vertical, 4)
     }
 
-    private var accountRow: some View {
+    private func accountRow(_ site: SiteConnection) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Connected account").font(.caption).foregroundStyle(.secondary)
-            Text(grant.account)
-                .font(.system(.footnote, design: .monospaced))
-                .textSelection(.enabled)
-                .lineLimit(1)
-                .truncationMode(.middle)
+            Text(wallet.accounts.first { $0.index == site.walletIndex }?.name ?? "Connected account")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if let address = sites.address(of: site) { ExactText(text: Hex.checksummed(address)) }
         }
         .padding(.vertical, 2)
     }
 
-    private func ruleRow(_ rule: AutoApproveRule) -> some View {
-        let label = ERC20Selectors.label(for: rule.selector).map { $0.capitalized }
-            ?? "Custom call"
-        return VStack(alignment: .leading, spacing: 4) {
-            Text(label).font(.callout)
-            Text("\(rule.contract.shortenedHex()) · \(rule.selector)")
+    private func ruleRow(_ rule: SiteConnection.Rule) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(ERC20Selectors.label(for: rule.selector).map(\.capitalized) ?? "Contract call").font(.callout)
+            Text("\(rule.to.shortenedHex()) · \(rule.selector) · \(chainStore.chain(id: rule.chainId)?.displayName ?? "Chain \(rule.chainId)")")
                 .font(.caption2.monospaced())
                 .foregroundStyle(.secondary)
                 .lineLimit(1)

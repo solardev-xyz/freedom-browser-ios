@@ -560,7 +560,7 @@ final class CoreAdaptersTests: XCTestCase {
         async let two = runtime.run()
         let (first, second) = try await (one, two)
         XCTAssertTrue(first === second, "whoever comes while it starts gets the same")
-        XCTAssertEqual(first.oldApp, .open)
+        XCTAssertEqual(first.oldApp, .done, "there never was one")
         await first.session.close()
         async let three = runtime.run()
         async let four = runtime.run()

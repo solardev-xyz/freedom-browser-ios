@@ -13,35 +13,19 @@ struct FreedomApp: App {
     @State private var ipfs: IPFSNode
     @State private var myotis: MyotisNode
     @State private var radicle: RadicleNode
-    @State private var radiclePermissionStore: RadiclePermissionStore
     @State private var radicleSeedTracker: RadicleSeedTracker
+    /// freedom-core's engine, and all that has to do with it.
+    @State private var core: AppCore
     @State private var settings: SettingsStore
     @State private var historyStore: HistoryStore
     @State private var bookmarkStore: BookmarkStore
     @State private var faviconStore: FaviconStore
     @State private var tabStore: TabStore
-    @State private var nameResolver: NameResolver
-    @State private var vault: Vault
-    @State private var userWallets: UserWalletStore
-    @State private var walletRPC: WalletRPC
     @State private var chainStore: ChainStore
-    @State private var transactionService: TransactionService
-    @State private var permissionStore: PermissionStore
-    @State private var autoApproveStore: AutoApproveStore
-    @State private var openlvSession: OpenLVWalletSession
-    @State private var beeIdentity: BeeIdentityCoordinator
-    @State private var radicleIdentity = RadicleIdentityCoordinator()
     @State private var beeReadiness: BeeReadiness
     @State private var stampService: StampService
     @State private var storageFunding: StorageFundingController
     @State private var beeWalletInfo: BeeWalletInfo
-    @State private var swarmPermissionStore: SwarmPermissionStore
-    @State private var swarmFeedStore: SwarmFeedStore
-    @State private var swarmPublishHistoryStore: SwarmPublishHistoryStore
-    @State private var swarmManifestStore: SwarmManifestStore
-    @State private var swarmStorageClaims: SwarmStorageClaimStore
-    @State private var swarmUserPublisher: SwarmUserPublisher
-    @State private var walletTransactionHistory: WalletTransactionHistoryStore
     @State private var walletBalances: WalletBalanceStore
     @State private var adblock: AdblockService
     @State private var adblockUpdate: AdblockUpdateService
@@ -52,8 +36,7 @@ struct FreedomApp: App {
         do {
             let container = try ModelContainer(
                 for: TabRecord.self, HistoryEntry.self, Bookmark.self, Favicon.self,
-                DappPermission.self, AutoApproveRule.self,
-                SwarmPermission.self, SwarmFeedRecord.self, SwarmFeedIdentity.self,
+                DappPermission.self, SwarmPermission.self, SwarmFeedRecord.self, SwarmFeedIdentity.self,
                 SwarmPublishHistoryRecord.self, RadiclePermission.self, WalletTransactionRecord.self,
                 ChainRecord.self
             )
@@ -79,63 +62,11 @@ struct FreedomApp: App {
             // parity). Without it a stale anchor blocks as unsupported.
             myotisInstance.checkpointCorroborator = ColibriCheckpointCorroborator()
             self._myotis = State(wrappedValue: myotisInstance)
-            // freedom-core's engine, opened by whoever needs it first.
-            let core = CoreRuntime.ofTheApp(CoreShell(
-                settings: settings, myotis: myotisInstance, prover: ColibriProver(chains: chainStore)
-            ))
-            let nameResolver = NameResolver(
-                runtime: core, settings: settings, chains: chainStore, myotis: myotisInstance
-            )
-            let chains = CoreChain(
-                runtime: core, setups: Derived { ChainSetup.all(in: chainStore, settings) }, myotis: myotisInstance
-            )
-            let walletRPC = WalletRPC(chains: chains)
-            myotisInstance.onAvailabilityChange = { [weak nameResolver] chain, _ in
-                nameResolver?.lightClientChanged(chainId: chain)
-            }
-            let favicons = FaviconStore(context: container.mainContext, ensResolver: nameResolver)
             self._historyStore = State(wrappedValue: history)
             self._bookmarkStore = State(wrappedValue: bookmarks)
-            self._faviconStore = State(wrappedValue: favicons)
             self._settings = State(wrappedValue: settings)
-            self._nameResolver = State(wrappedValue: nameResolver)
-            let vault = Vault()
-            let userWallets = UserWalletStore(vault: vault)
-            self._userWallets = State(wrappedValue: userWallets)
-            let permissions = PermissionStore(context: container.mainContext)
-            let autoApprove = AutoApproveStore(context: container.mainContext)
-            let txService = TransactionService(vault: vault, rpc: walletRPC)
-            let txHistory = WalletTransactionHistoryStore(context: container.mainContext)
-            self._walletBalances = State(wrappedValue: WalletBalanceStore(rpc: walletRPC))
-            txService.history = txHistory
-            self._walletTransactionHistory = State(wrappedValue: txHistory)
-            let wallet = WalletServices(
-                vault: vault,
-                rpc: walletRPC,
-                chainStore: chainStore,
-                permissionStore: permissions,
-                autoApproveStore: autoApprove,
-                transactionService: txService,
-                nameResolver: nameResolver
-            )
-            let openlv = OpenLVWalletSession(
-                services: wallet,
-                activeChain: { WalletDefaults.activeChain(in: chainStore) }
-            )
-            self._openlvSession = State(wrappedValue: openlv)
-            self._vault = State(wrappedValue: vault)
-            self._walletRPC = State(wrappedValue: walletRPC)
             self._chainStore = State(wrappedValue: chainStore)
-            self._permissionStore = State(wrappedValue: permissions)
-            self._autoApproveStore = State(wrappedValue: autoApprove)
-            self._transactionService = State(wrappedValue: txService)
-            let beeIdentity = BeeIdentityCoordinator()
-            self._beeIdentity = State(wrappedValue: beeIdentity)
             let swarmInstance = SwarmNode()
-            // Ant's Gnosis reads and broadcasts go where the wallet's do
-            // (desktop PR #419 parity) instead of to the pinned RPC in
-            // `BeeBootConfig`.
-            swarmInstance.chainTransport = AntChainBridge(chains: chains).transport
             // The postage contract's log history (tens of megabytes, once)
             // is read straight from this explicitly unverified source, past
             // freedom-core. The wallet scan falls back to it when the bridge
@@ -174,134 +105,45 @@ struct FreedomApp: App {
             }
             storageFunding.onSettlementSetUp = adoptChainState
             self._storageFunding = State(wrappedValue: storageFunding)
-            let swarmPermissions = SwarmPermissionStore(context: container.mainContext)
-            let feedStore = SwarmFeedStore(context: container.mainContext)
-            let publishHistory = SwarmPublishHistoryStore(context: container.mainContext)
-            self._swarmPermissionStore = State(wrappedValue: swarmPermissions)
-            self._swarmFeedStore = State(wrappedValue: feedStore)
-            self._swarmPublishHistoryStore = State(wrappedValue: publishHistory)
-            let manifestFetcher = SwarmManifestFetcher(ensResolver: nameResolver)
-            let manifestStore = SwarmManifestStore(
-                fileURL: SwarmManifestStore.defaultFileURL(),
-                permissionStore: swarmPermissions,
-                feedStore: feedStore,
-                discover: { await manifestFetcher.discover(committedURL: $0) }
-            )
-            self._swarmManifestStore = State(wrappedValue: manifestStore)
-            let storageClaims = SwarmStorageClaimStore()
-            self._swarmStorageClaims = State(wrappedValue: storageClaims)
-            // Once: the feeds and signing tiers split (separate feed grant,
-            // signing auto-approve). Grants carry over, nothing re-prompts.
-            if swarmPermissions.migrateToSplitFeedTiers(hasIdentity: { feedStore.feedIdentity(origin: $0) != nil }) {
-                manifestStore.migrateToSplitFeedTiers()
-            }
-            // Composed once; closure reads the three observables live so a
-            // sync tick / stamp purchase is reflected on the next
-            // swarm_getCapabilities without rebuilding anything.
-            let nodePhase: @MainActor () -> SwarmNodePhase = {
-                SwarmNodePhase.of(
-                    status: swarmInstance.status,
-                    identitySwapping: beeIdentity.status == .swapping,
-                    enabled: settings.swarmNodeEnabled
-                )
-            }
-            let nodeFailureReason: @MainActor () -> String? = {
-                // SWIP §"4900 reasons": a node that is starting or being
-                // restarted is `node-not-ready`; `node-stopped` is one that
-                // is off, has failed or doesn't answer.
-                switch nodePhase() {
-                case .comingUp: return SwarmRouter.ErrorPayload.Reason.nodeNotReady
-                case .off: return SwarmRouter.ErrorPayload.Reason.nodeStopped
-                case .ready: break
-                }
-                if readiness.state != .ready {
-                    return SwarmRouter.ErrorPayload.Reason.nodeNotReady
-                }
-                // Storage not read yet: not "no stamps".
-                if !stamps.hasLoaded {
-                    return SwarmRouter.ErrorPayload.Reason.nodeNotReady
-                }
-                // Still looking for storage the wallet owns (desktop #534).
-                if WalletScanCopy.looking(swarmInstance.walletScan, hasUsableStorage: stamps.hasUsableStamps) != nil {
-                    return SwarmRouter.ErrorPayload.Reason.nodeNotReady
-                }
-                if !stamps.hasUsableStamps {
-                    return SwarmRouter.ErrorPayload.Reason.noUsableStamps
-                }
-                return nil
-            }
-            let swarmBee = BeeAPIClient()
-            let swarmChunkService = SwarmChunkService.live(bee: swarmBee)
-            let swarmServices = SwarmServices(
-                permissionStore: swarmPermissions,
-                feedStore: feedStore,
-                manifestStore: manifestStore,
-                publishHistoryStore: publishHistory,
-                bee: swarmBee,
-                publishService: SwarmPublishService.live(bee: swarmBee),
-                feedService: SwarmFeedService.live(bee: swarmBee),
-                chunkService: swarmChunkService,
-                readBudget: SwarmReadBudget(),
-                messagingService: SwarmMessagingService.live(
-                    bee: swarmBee, chunkService: swarmChunkService
-                ),
-                subscriptionRegistry: SwarmSubscriptionRegistry(),
-                vault: vault,
-                tagOwnership: TagOwnership(),
-                feedWriteLock: SwarmFeedWriteLock(),
-                nodeFailureReason: nodeFailureReason,
-                currentStamps: { stamps.stamps },
-                getTag: { try await swarmBee.getTag(uid: $0) },
-                nodePhase: nodePhase,
-                storage: .live(bee: swarmBee, chain: chains, vault: vault),
-                storageClaims: storageClaims
-            )
-            self._swarmUserPublisher = State(wrappedValue: SwarmUserPublisher(
-                publishService: swarmServices.publishService,
-                history: publishHistory,
-                currentStamps: { stamps.stamps },
-                getTag: { try await swarmBee.getTag(uid: $0) }
-            ))
-            // Embedded Radicle node (publish-capable: the no-spawn build
-            // serves fetches in-process, so peers replicate the phone's
-            // COB writes back). Provider gate mirrors desktop's
-            // experimental setting via `nodeFailureReason`.
             let radicleInstance = RadicleNode()
             self._radicle = State(wrappedValue: radicleInstance)
-            let radiclePermissions = RadiclePermissionStore(context: container.mainContext)
-            self._radiclePermissionStore = State(wrappedValue: radiclePermissions)
             let radicleTracker = RadicleSeedTracker(node: radicleInstance)
             self._radicleSeedTracker = State(wrappedValue: radicleTracker)
-            let radicleServices = RadicleServices(
-                node: radicleInstance,
-                permissionStore: radiclePermissions,
-                seedTracker: radicleTracker,
-                nodeFailureReason: {
-                    if !settings.radicleNodeEnabled {
-                        return RadicleBridge.ErrorPayload.Reason.integrationDisabled
-                    }
-                    switch radicleInstance.status {
-                    case .running: return nil
-                    case .starting: return RadicleBridge.ErrorPayload.Reason.nodeNotReady
-                    default: return RadicleBridge.ErrorPayload.Reason.nodeStopped
-                    }
+            let core = AppCore(
+                context: container.mainContext, settings: settings, chainStore: chainStore, myotis: myotisInstance,
+                swarm: swarmInstance, radicle: radicleInstance, fetches: radicleTracker,
+                whyNoStorage: {
+                    // What hasn't been read yet isn't missing, nor is what
+                    // the node still looks for (desktop #534).
+                    guard readiness.state == .ready, stamps.hasLoaded,
+                          WalletScanCopy.looking(swarmInstance.walletScan, hasUsableStorage: stamps.hasUsableStamps) == nil
+                    else { return "node-not-ready" }
+                    return stamps.hasUsableStamps ? nil : "no-usable-stamps"
                 }
             )
+            self._core = State(wrappedValue: core)
+            // Ant's Gnosis reads and broadcasts go where the wallet's do
+            // (desktop PR #419 parity) instead of to the pinned RPC.
+            swarmInstance.chainTransport = AntChainBridge(chains: core.chains).transport
+            self._walletBalances = State(wrappedValue: WalletBalanceStore(rpc: WalletRPC(chains: core.chains)))
+            myotisInstance.onAvailabilityChange = { [weak names = core.names] chain, _ in
+                names?.lightClientChanged(chainId: chain)
+            }
+            let favicons = FaviconStore(context: container.mainContext, ensResolver: core.names)
+            self._faviconStore = State(wrappedValue: favicons)
             let adblockService = AdblockService(settings: settings)
             self._adblock = State(wrappedValue: adblockService)
             self._adblockUpdate = State(wrappedValue: AdblockUpdateService(
                 settings: settings,
-                io: .live(adblock: adblockService, bee: swarmBee)
+                io: .live(adblock: adblockService, bee: BeeAPIClient())
             ))
             self._tabStore = State(wrappedValue: TabStore(
                 context: container.mainContext,
                 historyStore: history,
                 faviconStore: favicons,
-                ensResolver: nameResolver,
+                ensResolver: core.names,
                 settings: settings,
-                wallet: wallet,
-                swarm: swarmServices,
-                radicle: radicleServices,
+                services: core.pages,
                 adblock: adblockService,
                 ipfs: ipfsInstance
             ))
@@ -317,37 +159,31 @@ struct FreedomApp: App {
                 .environment(ipfs)
                 .environment(myotis)
                 .environment(radicle)
-                .environment(radiclePermissionStore)
                 .environment(radicleSeedTracker)
                 .environment(settings)
                 .environment(tabStore)
                 .environment(historyStore)
                 .environment(bookmarkStore)
                 .environment(faviconStore)
-                .environment(nameResolver)
-                .environment(vault)
-                .environment(userWallets)
-                .environment(radicleIdentity)
+                .environment(core)
+                .environment(core.names)
+                .environment(core.wallet)
+                .environment(core.oldApp)
+                .environment(core.payments)
+                .environment(core.sites)
+                .environment(core.pairedBrowser)
+                .environment(core.nodes)
+                .environment(core.swarmSites)
+                .environment(core.publisher)
+                .environment(core.radicleSites)
                 .environment(chainStore)
-                .environment(transactionService)
-                .environment(walletTransactionHistory)
                 .environment(walletBalances)
-                .environment(permissionStore)
-                .environment(autoApproveStore)
-                .environment(beeIdentity)
                 .environment(beeReadiness)
                 .environment(stampService)
                 .environment(storageFunding)
                 .environment(beeWalletInfo)
-                .environment(swarmPermissionStore)
-                .environment(swarmFeedStore)
-                .environment(swarmPublishHistoryStore)
-                .environment(swarmManifestStore)
-                .environment(swarmStorageClaims)
-                .environment(swarmUserPublisher)
                 .environment(adblock)
                 .environment(adblockUpdate)
-                .environment(openlvSession)
                 // URLs from outside: the phone-signing pairing link
                 // (`freedom://…#openlv://…`; universal links on the bridge
                 // origin once an AASA file + the Associated Domains
@@ -357,7 +193,7 @@ struct FreedomApp: App {
                 .onOpenURL { url in
                     switch IncomingLink.classify(url) {
                     case .openLV(let uri):
-                        Task { try? await openlvSession.start(uri: uri) }
+                        Task { try? await core.pairedBrowser.start(uri: uri) }
                     case .page(let browserURL):
                         tabStore.openFromOutside(browserURL)
                     case .payment(let url):
@@ -369,16 +205,13 @@ struct FreedomApp: App {
                     }
                 }
                 .modelContainer(modelContainer)
-                .task { await startNodeIfNeeded() }
-                .task { await repollPendingTransactions() }
+                .task { core.start() }
                 .task { startIpfsIfNeeded() }
                 .task { startMyotisIfNeeded() }
                 .task { await debugResolveIfRequested() }
                 .task { await debugAccountIfRequested() }
                 .task { await debugOpenURLIfRequested() }
                 .task { await debugVaultIfRequested() }
-                .task { debugSwarmGrantIfRequested() }
-                .task { await startRadicleIfNeeded() }
                 .task { beeReadiness.start() }
                 .task { stampService.start() }
                 .task { beeWalletInfo.start() }
@@ -395,26 +228,15 @@ struct FreedomApp: App {
                     try? await Task.sleep(for: .seconds(30))
                     await adblockUpdate.checkIfDue()
                 }
-                // Foreground retry: the 6h gate makes this a cheap no-op most
-                // of the time, and it picks up checks the launch task missed
-                // (node not up yet, app long-suspended).
-                .onChange(of: userWallets.activeIndex) { _, _ in
-                    // One active wallet: every dapp grant follows it, and
-                    // each connected tab's bridge emits accountsChanged.
-                    if let address = try? vault.activeAddress() {
-                        permissionStore.reassignAllGrants(to: address)
-                    }
-                }
                 .onChange(of: swarm.status) { _, status in
                     // Earlier builds let the chunk cache grow far past
                     // what an iPhone can map; shrink it back once.
                     guard status == .running else { return }
                     Task { await SwarmCache.shrinkOversizedOnce(swarm: swarm) }
                 }
-                .onChange(of: vault.state) { _, state in
-                    // A new or wiped vault starts over with Main Wallet.
-                    if state == .empty { userWallets.reset() }
-                }
+                // Foreground retry: the 6h gate makes this a cheap no-op most
+                // of the time, and it picks up checks the launch task missed
+                // (node not up yet, app long-suspended).
                 .onChange(of: scenePhase) { _, phase in
                     guard phase == .active else { return }
                     Task { await adblockUpdate.checkIfDue() }
@@ -430,19 +252,12 @@ struct FreedomApp: App {
                         }
                     }
                 }
-                // Process-killed-mid-publish rows have no in-memory state
-                // to resume from; flip them to `failed` once on cold start.
-                // Off the init critical path — fetch is unbounded and
-                // shouldn't block first frame on a power user's history.
-                .task { swarmPublishHistoryStore.sweepOrphans() }
         }
     }
 
-    /// Brings the Rust IPFS reader up alongside bee. Runs in parallel
-    /// with `startNodeIfNeeded` so a slow ENS / RPC / chequebook
-    /// bring-up on the bee side doesn't block IPFS from coming online
-    /// (and vice versa). `IPFSNode.start` is fire-and-forget — actual
-    /// gateway bringup happens on a detached task inside the wrapper.
+    /// Brings the Rust IPFS reader up, beside the other nodes.
+    /// `IPFSNode.start` is fire-and-forget — actual gateway bringup happens
+    /// on a detached task inside the wrapper.
     private func startIpfsIfNeeded() {
         guard settings.ipfsNodeEnabled else { return }
         guard ipfs.status == .idle else { return }
@@ -467,11 +282,11 @@ struct FreedomApp: App {
         // Six attempts, 30 s apart, caches swept between them: shows
         // whether a tier failure is a warm-up transient or persistent.
         for attempt in 1...6 {
-            nameResolver.invalidate()
+            core.names.invalidate()
             let chain = myotis.chainStatus[1]
             log.notice("[debug-resolve] attempt \(attempt) \(name, privacy: .public) myotisReady=\(myotis.isReady(chainId: 1), privacy: .public) snapPeers=\(chain?.snapPeers ?? -1) serving=\(chain?.snapServingPeers ?? -1) head=\(chain?.executionBlockNumber ?? 0) finalized=\(chain?.finalizedBlockNumber ?? 0)")
             do {
-                let content = try await nameResolver.resolveContent(name)
+                let content = try await core.names.resolveContent(name)
                 log.notice("[debug-resolve] attempt \(attempt) → \(content.uri.absoluteString, privacy: .public) method=\(content.trust.method.rawValue, privacy: .public) level=\(String(describing: content.trust.level), privacy: .public)")
             } catch {
                 log.notice("[debug-resolve] attempt \(attempt) failed: \(String(describing: error), privacy: .public)")
@@ -481,15 +296,32 @@ struct FreedomApp: App {
         #endif
     }
 
-    /// Desktop `repollPending`: a transaction left pending by an earlier
-    /// run gets one receipt lookup at launch.
-    private func repollPendingTransactions() async {
-        let rpc = walletRPC
-        let store = chainStore
-        await walletTransactionHistory.repollPending { hash, chainID in
-            guard let chain = store.chain(id: chainID) else { return nil }
-            return try await rpc.getTransactionReceipt(hash: hash, on: chain)
+    /// Smoke-test hook (DEBUG, simulator only): `FREEDOM_DEBUG_VAULT=import:<phrase>`
+    /// makes the wallet from a phrase at launch when there is none, then says
+    /// for a minute who the nodes run as (`log stream --predicate 'category == "DebugVault"'`).
+    /// `FREEDOM_DEBUG_VAULT=wipe` deletes the wallet. Never on a device.
+    private func debugVaultIfRequested() async {
+        #if DEBUG && targetEnvironment(simulator)
+        guard let raw = ProcessInfo.processInfo.environment["FREEDOM_DEBUG_VAULT"], !raw.isEmpty else { return }
+        let log = Logger(subsystem: "com.browser.Freedom", category: "DebugVault")
+        do {
+            try await core.wallet.read()
+            if raw == "wipe" {
+                try await core.nodes.whileStopped { try await core.wallet.delete() }
+                return log.notice("[debug-vault] deleted")
+            }
+            guard raw.hasPrefix("import:") else { return }
+            if core.wallet.state == .none {
+                _ = try await core.wallet.restore(phrase: String(raw.dropFirst("import:".count)), withCopy: false)
+            }
+            for tick in 1...30 {
+                try? await Task.sleep(for: .seconds(2))
+                log.notice("[debug-vault] t=\(tick * 2)s wallet=\(core.wallet.accounts.first?.address ?? "-", privacy: .public) swarm=\(swarm.status.rawValue, privacy: .public) \(core.nodes.swarmAddress ?? "not the wallet's", privacy: .public) radicle=\(radicle.identity?.did ?? "-", privacy: .public) wallet's=\(core.nodes.isRadicleTheWallets, privacy: .public)")
+            }
+        } catch {
+            log.notice("[debug-vault] failed: \(error.localizedDescription, privacy: .public)")
         }
+        #endif
     }
 
     /// Smoke-test hook (DEBUG builds only): `FREEDOM_DEBUG_ACCOUNT=<chainId>:<address>`
@@ -499,66 +331,6 @@ struct FreedomApp: App {
     /// served/failed with the time taken — the Gnosis twin of the resolve
     /// hook, used to probe seed peers
     /// (`log stream --predicate 'category == "DebugAccount"'`).
-    /// Screenshot hook (DEBUG, simulator only):
-    /// `FREEDOM_DEBUG_SWARM_GRANT=<origin>[,<origin>…]` connects each
-    /// origin to the Swarm node with the feed, messaging and storage
-    /// grants and some auto-approvals, so Settings → Swarm → Connected sites
-    /// (`FREEDOM_DEBUG_SETTINGS=swarm-sites`) can be checked without
-    /// tapping through consent sheets. Never on a device.
-    private func debugSwarmGrantIfRequested() {
-        #if DEBUG && targetEnvironment(simulator)
-        guard let raw = ProcessInfo.processInfo.environment["FREEDOM_DEBUG_SWARM_GRANT"], !raw.isEmpty else { return }
-        for origin in raw.split(separator: ",").map(String.init) {
-            swarmPermissionStore.grant(origin: origin)
-            swarmPermissionStore.grantFeeds(origin: origin)
-            swarmPermissionStore.grantMessaging(origin: origin)
-            swarmPermissionStore.setAutoApprovePublish(origin: origin, enabled: true)
-            swarmPermissionStore.setAutoApproveSigning(origin: origin, enabled: true)
-            swarmPermissionStore.grantStorage(origin: origin)
-            swarmPermissionStore.setAutoApproveStorage(origin: origin, enabled: true)
-        }
-        #endif
-    }
-
-    /// Smoke-test hook (DEBUG, simulator only): `FREEDOM_DEBUG_VAULT=import:<phrase>`
-    /// creates the vault from a phrase at launch when none exists, then
-    /// reports for a minute whether the Radicle node's DID has moved to
-    /// the one that phrase derives (`log stream --predicate 'category == "DebugVault"'`).
-    /// `FREEDOM_DEBUG_VAULT=wipe` wipes an existing vault. Never on a device.
-    private func debugVaultIfRequested() async {
-        #if DEBUG && targetEnvironment(simulator)
-        guard let raw = ProcessInfo.processInfo.environment["FREEDOM_DEBUG_VAULT"], !raw.isEmpty else { return }
-        let log = Logger(subsystem: "com.browser.Freedom", category: "DebugVault")
-        try? await Task.sleep(nanoseconds: 2_000_000_000)
-        if raw == "wipe" {
-            do { try await vault.wipe(); log.notice("[debug-vault] wiped") } catch { log.notice("[debug-vault] wipe failed: \(error.localizedDescription, privacy: .public)") }
-            return
-        }
-        guard raw.hasPrefix("import:") else { return }
-        let phrase = String(raw.dropFirst("import:".count))
-        guard vault.state == .empty else {
-            // An existing (locked) vault: report what the node booted as.
-            try? await Task.sleep(nanoseconds: 12_000_000_000)
-            log.notice("[debug-vault] vault exists (\(String(describing: vault.state), privacy: .public)); radicle=\(String(describing: radicle.status), privacy: .public) did=\(radicle.identity?.did ?? "-", privacy: .public)")
-            return
-        }
-        do {
-            let mnemonic = try Mnemonic(phrase: phrase)
-            try await vault.create(mnemonic: mnemonic)
-            let expected = try RadicleIdentityKey.derive(fromSeed: mnemonic.seed()).did
-            log.notice("[debug-vault] imported; expecting radicle DID \(expected, privacy: .public)")
-            for tick in 1...30 {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                let did = radicle.identity?.did ?? "-"
-                log.notice("[debug-vault] t=\(tick * 2)s radicle=\(String(describing: radicle.status), privacy: .public) did=\(did, privacy: .public) match=\(did == expected, privacy: .public)")
-                if did == expected { break }
-            }
-        } catch {
-            log.notice("[debug-vault] import failed: \(error.localizedDescription, privacy: .public)")
-        }
-        #endif
-    }
-
     private func debugAccountIfRequested() async {
         #if DEBUG
         guard let raw = ProcessInfo.processInfo.environment["FREEDOM_DEBUG_ACCOUNT"],
@@ -639,41 +411,5 @@ struct FreedomApp: App {
         guard !networks.isEmpty else { return }
         guard myotis.status == .idle else { return }
         myotis.start(networks: networks)
-    }
-
-    /// Brings the embedded Radicle node up alongside the other nodes.
-    /// Same XCTest guard as Myotis: never boot a live P2P node inside
-    /// the unit-test host. Seeds are dialed once after start; radicle's
-    /// own connection maintenance takes over from there.
-    private func startRadicleIfNeeded() async {
-        guard NSClassFromString("XCTestCase") == nil else { return }
-        guard settings.radicleNodeEnabled else { return }
-        guard radicle.status == .idle else { return }
-        await RadicleRuntime.start(radicle)
-        guard radicle.status == .running else { return }
-        await radicle.connectSeeds()
-    }
-
-    private func startNodeIfNeeded() async {
-        guard settings.swarmNodeEnabled else { return }
-        guard swarm.status == .idle else { return }
-        do {
-            // Legacy installs encrypted the keystore with the old hardcoded
-            // password and can't be decrypted with the new random one.
-            // Detected by Keychain absence; runs once per install.
-            let isLegacyInstall = try BeePassword.readExisting() == nil
-            if isLegacyInstall {
-                try BeeStateDirs.wipeAll(at: SwarmNode.defaultDataDir())
-                // ant rediscovers owned batches and a chequebook the node
-                // wallet ever funded at the next gateway start; nothing
-                // is deployed until the user buys storage again.
-            }
-            let password = try BeePassword.loadOrCreate()
-            let config = await BeeBootConfig.build(password: password)
-            swarm.start(config)
-        } catch {
-            // SwarmNode stays `.idle`; a future scenePhase resume retries.
-            print("startNodeIfNeeded failed: \(error)")
-        }
     }
 }

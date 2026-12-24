@@ -1,4 +1,6 @@
+import CoreKit
 import Foundation
+import FreedomMobile
 import Observation
 
 /// `RadicleNode` is a thin Swift facade over the embedded **Radicle**
@@ -111,15 +113,28 @@ public final class RadicleNode {
 
     // MARK: - Lifecycle
 
-    /// Boot the profile + node runtime. Idempotent per process: a second
-    /// call while running reports the Rust layer's "already started".
-    /// `key`: the node's Ed25519 secret seed (32 bytes) supplied by the
-    /// host — the identity derived from the wallet's recovery phrase.
-    /// Handed to libradicle in memory (`start_with_key`); it never
-    /// becomes a key file. nil starts with the profile's own key, which
-    /// radicle generates on first run.
-    public func start(home: String = RadicleNode.defaultHome(), alias: String, key: Data? = nil) async {
-        guard status == .idle || status == .stopped || status == .failed else { return }
+    /// Starts and ends the node, one after the other.
+    private static let lifecycle = DispatchQueue(label: "com.browser.Freedom.radicle")
+
+    private static func inTurn<Result: Sendable>(_ work: @escaping @Sendable () -> Result) async -> Result {
+        await withCheckedContinuation { done in lifecycle.async { done.resume(returning: work()) } }
+    }
+
+    /// An answer of libradicle's that the engine's library passes on.
+    private nonisolated static func take(_ answer: UnsafeMutablePointer<CChar>?) -> String {
+        guard let answer else { return "{}" }
+        defer { freedom_core_free_string(answer) }
+        return String(cString: answer)
+    }
+
+    /// Starts the node with the identity the engine says: the wallet's, or
+    /// without a wallet the profile's own, which radicle makes on its first
+    /// run. The wallet's never becomes a key file.
+    @discardableResult
+    public func start(
+        home: String = RadicleNode.defaultHome(), alias: String, session: CoreSession
+    ) async -> CoreNodeStart {
+        guard status == .idle || status == .stopped || status == .failed else { return .failed }
         status = .starting
         lastError = nil
 
@@ -138,26 +153,28 @@ public final class RadicleNode {
             setenv("RAD_SOCKET", socketPath, 1)
         }
 
-        let result = await Self.blocking {
-            if let key { RadicleKit.startWithKey(home: home, alias: alias, secretKey: key) } else { RadicleKit.start(home: home, alias: alias) }
+        let engine = session.engine
+        let (start, answer) = await Self.inTurn { () -> (CoreNodeStart, String) in
+            var answer: UnsafeMutablePointer<CChar>?
+            let start = CoreNodeStart(freedom_core_start_radicle(engine, home, alias, &answer))
+            return (start, Self.take(answer))
         }
-        let decoded = Self.decode(result)
-        if let did = decoded["did"] as? String, !did.isEmpty {
+        if start.runs {
             status = .running
             await refreshIdentity()
-            _ = did
         } else {
-            status = .failed
-            lastError = decoded["error"] as? String ?? "start failed"
+            status = start == .failed ? .failed : .stopped
+            lastError = start == .failed ? Self.decode(answer)["error"] as? String ?? "start failed" : nil
         }
+        return start
     }
 
     /// Gracefully stop the node and join its thread.
     public func shutdown() async {
         guard status == .running else { return }
         status = .stopping
-        let result = await Self.blocking { RadicleKit.shutdown() }
-        let decoded = Self.decode(result)
+        let decoded = Self.decode(await Self.inTurn { Self.take(freedom_core_stop_radicle()) })
+        identity = nil
         if decoded["ok"] as? Bool == true {
             status = .stopped
             connectedPeers = 0

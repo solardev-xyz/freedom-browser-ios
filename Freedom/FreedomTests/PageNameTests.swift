@@ -390,36 +390,30 @@ final class NamedPageTabTests: XCTestCase {
     private var tab: BrowserTab!
     private var makeTab: ((WKWebViewConfiguration?, Bool) -> BrowserTab)!
     private var settings: SettingsStore!
+    private var pages: CorePages!
     private var keep: [Any] = []
 
     override func setUp() async throws {
         URLProtocol.registerClass(Gateway.self)
         let stack = try ChainStackBundle()
         stack.settings.blockUnverifiedEns = false
-        let swarm = try await SwarmBridgeTestFixture()
-        let wallet = try makeWalletServices(vault: swarm.vault, bundle: stack)
-        let radicle = RadicleNode()
-        let permissions = try inMemoryContainer(for: RadiclePermission.self)
         settings = stack.settings
-        let services = RadicleServices(
-            node: radicle, permissionStore: RadiclePermissionStore(context: permissions.mainContext),
-            seedTracker: RadicleSeedTracker(node: radicle), nodeFailureReason: { nil }
-        )
+        let services = pageServices(stack)
+        pages = services.pages
         makeTab = { [resolver] popup, isPrivate in
             BrowserTab(
                 isPrivate: isPrivate, popupConfiguration: popup, ensResolver: resolver, settings: stack.settings,
-                wallet: wallet.services, swarm: swarm.services, radicle: services,
-                adblock: AdblockService(settings: stack.settings), ipfs: IPFSNode()
+                services: services, adblock: AdblockService(settings: stack.settings), ipfs: IPFSNode()
             )
         }
         tab = makeTab(nil, false)
-        keep = [stack, swarm, wallet, permissions, wallet.services.permissionStore]
+        keep = [stack, services]
     }
 
     override func tearDown() async throws {
         URLProtocol.unregisterClass(Gateway.self)
         tab.stop()
-        (tab, makeTab) = (nil, nil)
+        (tab, makeTab, pages) = (nil, nil, nil)
         keep = []
     }
 
@@ -1043,12 +1037,11 @@ final class NamedPageTabTests: XCTestCase {
         XCTAssertNil(tab.pendingGate)
     }
 
-    /// Events are for the page that is there.
+    /// The page that is there hears of events until another has taken its
+    /// place, and each of them once.
     func testWhoHearsOfEvents() async throws {
-        let permissions = try XCTUnwrap(keep.last as? PermissionStore)
-        permissions.grant(origin: "third.eth", account: "0x1111111111111111111111111111111111111111")
         func heard() async throws -> Int? {
-            NotificationCenter.default.post(name: .walletActiveChainChanged, object: nil, userInfo: ["chainID": 100])
+            pages.networkChanged(to: 100)
             try await Task.sleep(for: .milliseconds(100))
             return try await tab.webView.evaluateJavaScript("window.heard") as? Int
         }
@@ -1062,26 +1055,20 @@ final class NamedPageTabTests: XCTestCase {
         open("third.eth", "/late")
         await until("asked") { _ in pause.isOn }
         var count = try await heard()
-        XCTAssertEqual(count, 0, "looked up")
+        XCTAssertEqual(count, 1, "looked up")
         pause.end()
         await until("a question") { $0.pendingGate != nil }
         count = try await heard()
-        XCTAssertEqual(count, 0, "asked about")
+        XCTAssertEqual(count, 2, "asked about")
         tab.continuePastGate()
         await until("on its way") { $0.webView.url?.host() == "third.eth" }
         try await Task.sleep(for: .milliseconds(200))
         count = try await heard()
-        XCTAssertEqual(count, 0, "on its way")
+        XCTAssertEqual(count, 3, "on its way")
         await shows("bzz://third.eth/late", 2)
         await script(listen)
-        // It goes on hearing of them while the next one is looked up.
-        let next = Pause()
-        resolver.whileAsked = { await next.wait() }
-        open("site.eth")
-        await until("asked") { _ in next.isOn }
         count = try await heard()
         XCTAssertEqual(count, 1)
-        next.end()
     }
 
     /// WebKit comes to the first of two only when the second is asked for.

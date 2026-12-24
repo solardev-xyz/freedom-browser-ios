@@ -11,7 +11,8 @@ import UIKit
 @MainActor
 struct StorageFundingView: View {
     @Environment(StorageFundingController.self) private var funding
-    @Environment(Vault.self) private var vault
+    @Environment(WalletNodes.self) private var nodes
+    @Environment(PhoneWallet.self) private var wallet
     @Environment(SwarmNode.self) private var swarm
     @Environment(StampService.self) private var stampService
     @Environment(\.dismiss) private var dismiss
@@ -25,6 +26,7 @@ struct StorageFundingView: View {
 
     @State private var selectedPlanID: String = StoragePlan.all[StoragePlan.defaultIndex].id
     @State private var didCopy = false
+    @State private var isPaying = false
 
     var body: some View {
         Group {
@@ -36,6 +38,15 @@ struct StorageFundingView: View {
                 }
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
+            }
+        }
+        .navigationDestination(isPresented: $isPaying) {
+            if let nodeAddress, let quote = funding.quote {
+                SendFlowView(
+                    chain: .gnosis, recipient: nodeAddress, amount: StoragePayment.roundedUpXdai(quote.xdaiToSendDisplay)
+                )
+                // Back to here, where the payment is waited for.
+                .environment(\.closeWalletSheet, CloseWalletSheetAction { isPaying = false })
             }
         }
         .task {
@@ -188,14 +199,14 @@ struct StorageFundingView: View {
                 if let nodeAddress {
                     qrCard(uri: StoragePayment.paymentURI(nodeAddress: nodeAddress, xdai: amount))
                     nodeAddressRow(nodeAddress)
-                    NavigationLink {
-                        SendFlowView(chain: .gnosis, recipient: nodeAddress, amount: amount)
+                    Button {
+                        isPaying = true
                     } label: {
                         Label("Pay from Freedom wallet", systemImage: "arrow.up.right.circle.fill")
                     }
                     .buttonStyle(PrimaryActionStyle())
                 } else {
-                    stampStatusText("Unlock the wallet to see your node's address.", tint: .secondary)
+                    stampStatusText(whyNoAddress, tint: .secondary)
                 }
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -252,8 +263,15 @@ struct StorageFundingView: View {
         }
     }
 
-    private var nodeAddress: String? {
-        try? vault.signingKey(at: .beeWallet).ethereumAddress
+    /// Nil unless the node that runs is the wallet's: what is paid to any
+    /// other would go with it.
+    private var nodeAddress: String? { nodes.swarmAddress.map(Hex.prefixed) }
+
+    private var whyNoAddress: String {
+        if wallet.state == .none { return "Set up your wallet first: your node is paid from it, and belongs to it." }
+        if nodes.ownSwarm != nil { return "Your node isn't your wallet's yet. The Swarm node's page asks you about that." }
+        if nodes.swarmWait == .unlock { return "Unlock your wallet once, so that your node can start." }
+        return "Your node isn't ready yet."
     }
 
     private func qrCard(uri: String) -> some View {

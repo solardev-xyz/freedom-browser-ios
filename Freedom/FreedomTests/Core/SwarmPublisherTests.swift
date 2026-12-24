@@ -54,6 +54,15 @@ final class SwarmPublisherTests: XCTestCase {
         return publisher.state
     }
 
+    func testWhoPaidForABatch() async throws {
+        let payer = try await publisher.payer(ofBatch: "0x" + ScriptedSwarm.batch.uppercased())
+        XCTAssertNil(payer, "the user")
+        do {
+            _ = try await publisher.payer(ofBatch: String(repeating: "0", count: 64))
+            XCTFail("there is no such batch")
+        } catch {}
+    }
+
     func testTextAndAFile() async throws {
         var state = try await publish(.text("Grüezi"))
         XCTAssertEqual(state, .done(reference: ScriptedSwarm.reference, name: "Text"))

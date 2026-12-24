@@ -104,6 +104,9 @@ final class PhoneWallet: CoreListener {
 
     private func readAgain() { Task { try? await read() } }
 
+    /// Whether there is anything a key could ask the user for.
+    var hasPasscode: Bool { owner.hasPasscode }
+
     /// Asks for all there is to show. Whoever comes meanwhile waits for one
     /// that begins after this.
     func read() async throws {
@@ -178,6 +181,14 @@ final class PhoneWallet: CoreListener {
     /// else, so the user has to write it down.
     func create(withCopy: Bool) async throws -> Made {
         try await make("vault.create", Making(words: 24, policy: policy, copy: withCopy))
+    }
+
+    /// The main account's address under a phrase. Nothing of it is kept.
+    func address(ofPhrase phrase: String) async throws -> String {
+        let seen: Seen = try await runtime.ask(
+            "keys.preview_import", Seeing(mnemonic_b64: Data(phrase.utf8).base64EncodedString()), deadline: .immediate
+        )
+        return seen.address
     }
 
     func restore(phrase: String, withCopy: Bool) async throws -> Made {
@@ -411,6 +422,8 @@ nonisolated private struct Opened: Decodable {
     let durable: Bool?
 }
 
+nonisolated private struct Seeing: Encodable { let mnemonic_b64: String }
+nonisolated private struct Seen: Decodable { let address: String }
 nonisolated private struct Done: Decodable { let durable: Bool? }
 
 nonisolated private struct Making: Encodable {

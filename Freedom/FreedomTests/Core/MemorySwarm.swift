@@ -61,9 +61,21 @@ final class MemorySwarm {
     }
 
     private func keep(_ span: Data, _ payload: Data) throws -> Data {
-        let address = try SwarmSOC.makeCAC(span: span, payload: payload).address
+        guard !payload.isEmpty, payload.count <= 4096 else { throw CocoaError(.coderInvalidValue) }
+        let address = (span + Self.root(of: payload)).web3.keccak256
         chunks[address.web3.hexString.web3.noHexPrefix] = span + payload
         return address
+    }
+
+    /// What a chunk's address is made of, with its length: the hash of its
+    /// 4096 bytes, 32 at a time, in pairs.
+    private static func root(of payload: Data) -> Data {
+        let whole = payload + Data(count: 4096 - payload.count)
+        var level = stride(from: 0, to: 4096, by: 32).map { Data(whole.dropFirst($0).prefix(32)) }
+        while level.count > 1 {
+            level = stride(from: 0, to: level.count, by: 2).map { (level[$0] + level[$0 + 1]).web3.keccak256 }
+        }
+        return level[0]
     }
 
     /// As a tree of chunks, each with the addresses of up to 128 below it.
@@ -89,8 +101,7 @@ final class MemorySwarm {
     private static func hex(_ index: Int) -> String { String(format: "%016x", index) }
 
     private static func address(_ identifier: String, _ owner: String) -> String {
-        SwarmSOC.socAddress(identifier: Data(hex: identifier)!, ownerAddress: Data(hex: owner)!)
-            .web3.hexString.web3.noHexPrefix
+        (Data(hex: identifier)! + Data(hex: owner)!).web3.keccak256.web3.hexString.web3.noHexPrefix
     }
 
     private static func update(_ topic: String, _ owner: String, _ index: Int) -> String {

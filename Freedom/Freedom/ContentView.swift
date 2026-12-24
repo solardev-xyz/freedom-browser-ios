@@ -15,11 +15,10 @@ struct ContentView: View {
     @Environment(RadicleNode.self) private var radicle
     @Environment(TabStore.self) private var tabStore
     @Environment(BookmarkStore.self) private var bookmarkStore
-    @Environment(Vault.self) private var vault
-    @Environment(BeeIdentityCoordinator.self) private var beeIdentity
-    @Environment(RadicleIdentityCoordinator.self) private var radicleIdentity
+    @Environment(AppCore.self) private var core
+    @Environment(OldAppImport.self) private var oldApp
+    @Environment(PairedBrowser.self) private var pairedBrowser
     @Environment(SettingsStore.self) private var settings
-    @Environment(OpenLVWalletSession.self) private var openlvSession
     @Environment(ChainStore.self) private var chainStore
     @Environment(\.scenePhase) private var scenePhase
 
@@ -54,6 +53,9 @@ struct ContentView: View {
     /// A Send form the wallet sheet pushes once open — an `ethereum:`
     /// link from a page or the address bar.
     @State private var walletSendRequest: SendRequest? = nil
+    /// The wallet of the app before the engine has to be opened once. The
+    /// user is told so by itself, but only once.
+    @State private var hasShownOldWallet = false
     @State private var isShowingNode = false
     @State private var isShowingIpfsNode = false
     @State private var isShowingMyotisNode = false
@@ -79,21 +81,6 @@ struct ContentView: View {
     /// Nil while the user is asked about a page they haven't seen.
     private var pageURL: URL? { tabStore.activeTab?.pendingGate == nil ? activeURL : nil }
 
-    /// Sheet binding for a parked approval: swipe-dismiss (set to nil)
-    /// resolves it as denied — the single point that resumes the parked
-    /// continuation, for all three approval sources.
-    private func approvalBinding(
-        get: @escaping () -> ApprovalRequest?,
-        deny: @escaping () -> Void
-    ) -> Binding<ApprovalRequest?> {
-        Binding(
-            get: get,
-            set: { newValue in
-                if newValue == nil { deny() }
-            }
-        )
-    }
-
     /// Swipe-dismissing the permission prompt is a dismissal: denied
     /// once, counted toward the session embargo, nothing remembered.
     private var permissionBinding: Binding<SitePermissionRequest?> {
@@ -103,48 +90,6 @@ struct ContentView: View {
                 if newValue == nil, let request = tabStore.activeTab?.pendingPermissionRequest {
                     request.respond(.dismiss, false)
                 }
-            }
-        )
-    }
-
-    private var approvalBinding: Binding<ApprovalRequest?> {
-        approvalBinding(
-            get: { tabStore.activeTab?.pendingEthereumApproval },
-            deny: { tabStore.activeTab?.resolvePendingApproval(.denied) }
-        )
-    }
-
-    private var swarmApprovalBinding: Binding<ApprovalRequest?> {
-        approvalBinding(
-            get: { tabStore.activeTab?.pendingSwarmApproval },
-            deny: { tabStore.activeTab?.resolvePendingSwarmApproval(.denied) }
-        )
-    }
-
-    private var radicleApprovalBinding: Binding<ApprovalRequest?> {
-        approvalBinding(
-            get: { tabStore.activeTab?.pendingRadicleApproval },
-            deny: { tabStore.activeTab?.resolvePendingRadicleApproval(.denied) }
-        )
-    }
-
-    /// The openlv sheet presents a MIRROR of `pendingApproval`, not the
-    /// live value: desktop signing jobs send back-to-back requests
-    /// (chain-switch pre-flight → transaction), and the next request
-    /// parks faster than the previous sheet's dismiss animation. SwiftUI
-    /// silently drops a presentation started mid-dismissal, so the
-    /// mirror only advances when no dismissal is in flight; `onDismiss`
-    /// picks up whatever parked during the animation.
-    @State private var presentedOpenlvApproval: ApprovalRequest?
-    @State private var openlvSheetSettling = false
-
-    private var openlvApprovalBinding: Binding<ApprovalRequest?> {
-        approvalBinding(
-            get: { presentedOpenlvApproval },
-            deny: {
-                presentedOpenlvApproval = nil
-                openlvSheetSettling = true
-                openlvSession.resolvePendingApproval(.denied)
             }
         )
     }
@@ -291,58 +236,18 @@ struct ContentView: View {
         .sheet(isPresented: $isShowingDownloads) {
             DownloadsView()
         }
-        .sheet(item: approvalBinding) { approval in
-            EthereumApprovalSheet(approval: approval)
-        }
+        .modifier(PromptSheets(prompt: tabStore.activeTab?.bridge?.prompt))
+        // A sheet can't open over another one, and the user has just scanned
+        // the code in the wallet's.
+        .modifier(PromptSheets(prompt: pairedBrowser.prompt) { isShowingWallet = false })
+        .modifier(PublishingSetup())
         .sheet(item: permissionBinding) { request in
             SitePermissionPrompt(request: request)
         }
-        .sheet(item: openlvApprovalBinding, onDismiss: {
-            openlvSheetSettling = false
-            presentedOpenlvApproval = openlvSession.pendingApproval
-        }) { approval in
-            EthereumApprovalSheet(approval: approval)
-        }
-        .onChange(of: openlvSession.pendingApproval?.id) { _, approvalID in
-            guard approvalID != nil else { return }
-            // A sheet can't present over another — the wallet sheet
-            // (where the user just scanned) has to step aside first.
-            isShowingWallet = false
-            if presentedOpenlvApproval == nil, !openlvSheetSettling {
-                presentedOpenlvApproval = openlvSession.pendingApproval
-            }
-        }
-        .sheet(item: swarmApprovalBinding) { approval in
-            switch approval.kind {
-            case .swarmConnect:
-                SwarmConnectSheet(approval: approval)
-            case .swarmPublish(let details):
-                SwarmPublishSheet(approval: approval, details: details)
-            case .swarmFeedAccess(let details):
-                SwarmFeedAccessSheet(approval: approval, details: details)
-            case .swarmMessaging(let details):
-                SwarmMessagingSheet(approval: approval, details: details)
-            case .swarmManifest(let details):
-                SwarmManifestSheet(approval: approval, details: details)
-            case .swarmStorage(let details):
-                SwarmStorageSheet(approval: approval, details: details)
-            case .connect, .personalSign, .typedData,
-                 .sendTransaction, .switchChain,
-                 .radicleConnect, .radicleSeed, .radicleSigning:
-                EmptyView()  // routed via approvalBinding's / radicle's sheet
-            }
-        }
-        .sheet(item: radicleApprovalBinding) { approval in
-            switch approval.kind {
-            case .radicleConnect:
-                RadicleConnectSheet(approval: approval)
-            case .radicleSeed(let rid):
-                RadicleSeedSheet(approval: approval, rid: rid)
-            case .radicleSigning:
-                RadicleSigningSheet(approval: approval)
-            default:
-                EmptyView()  // other kinds route via their own bindings
-            }
+        .onChange(of: oldApp.state, initial: true) { _, state in
+            guard case .needsWallet = state, !hasShownOldWallet else { return }
+            hasShownOldWallet = true
+            isShowingWallet = true
         }
         .onChange(of: tabStore.activeTab?.addressURL) { _, new in
             // `isEditing` (synchronous, flipped by exitEditMode at submit)
@@ -393,13 +298,8 @@ struct ContentView: View {
             switch new {
             case .background:
                 Task { await tabStore.captureActive() }
-                // Auto-lock with a grace window: quick switch-outs
-                // (paste an address, read a 2FA code) come back
-                // unlocked; anything longer than
-                // `Vault.backgroundAutoLockGrace` relocks on return.
-                // A killed process relaunches locked regardless — the
-                // seed never leaves memory.
-                vault.noteBackgrounded()
+                // The wallet locks itself if this takes a while.
+                core.left()
                 // Hint the Rust reader to drop background work — bitswap
                 // chatter, idle DHT requests — so we don't eat suspended
                 // CPU budget.
@@ -409,7 +309,7 @@ struct ContentView: View {
                 // instead of letting the OS reap them mid-conversation.
                 myotis.pause()
             case .active:
-                vault.lockIfBackgroundGraceExpired()
+                core.returned()
                 ipfs.enterForeground()
                 // Un-wedge the Swarm node after a background suspension:
                 // the OS reaps its libp2p sockets without a FIN, so the
@@ -437,46 +337,6 @@ struct ContentView: View {
         }
         .task {
             await observeIpfsNetworkChanges()
-        }
-        // Self-heal hook: if a previous Swarm identity swap was
-        // interrupted (app crash, force-quit) the node could be
-        // running with a stale identity. Idempotent and gates
-        // internally. The IPFS reader has no per-user identity to
-        // sync, so it has no equivalent hook here.
-        .onChange(of: vault.state) { _, _ in
-            beeIdentity.checkAndHeal(vault: vault, swarm: swarm)
-            radicleIdentity.checkAndHeal(vault: vault, radicle: radicle)
-        }
-        .onChange(of: swarm.status) { _, _ in
-            beeIdentity.checkAndHeal(vault: vault, swarm: swarm)
-        }
-        .onChange(of: radicle.status) { _, _ in
-            radicleIdentity.checkAndHeal(vault: vault, radicle: radicle)
-        }
-        .modifier(BeeIdentityAlert(beeIdentity: beeIdentity))
-    }
-
-    /// Swarm-only identity-failure alert. Pulled out of the main body
-    /// so the type-checker doesn't blow its budget on the already-long
-    /// ZStack/sheet chain.
-    private struct BeeIdentityAlert: ViewModifier {
-        let beeIdentity: BeeIdentityCoordinator
-
-        func body(content: Content) -> some View {
-            content
-                .alert(
-                    "Swarm node update failed",
-                    isPresented: Binding(
-                        get: { beeIdentity.isFailed },
-                        set: { if !$0 { beeIdentity.dismissError() } }
-                    ),
-                    presenting: beeIdentity.failedMessage
-                ) { _ in
-                    Button("Retry") { beeIdentity.retry() }
-                    Button("Cancel", role: .cancel) { beeIdentity.dismissError() }
-                } message: { message in
-                    Text(message)
-                }
         }
     }
 

@@ -136,18 +136,15 @@ struct SiteAdblockSection: View {
 struct SiteAccessSections: View {
     let permissions: SitePermissionContext
 
-    @Environment(SwarmPermissionStore.self) private var swarmPermissions
-    @Environment(SwarmManifestStore.self) private var swarmManifests
+    @Environment(SwarmSites.self) private var swarmSites
 
     var body: some View {
-        let swarmOrigin = permissions.swarmOriginWithAccess(
-            permissionStore: swarmPermissions, manifestStore: swarmManifests
-        )
-        if swarmOrigin == nil || !permissions.entries.isEmpty {
+        let swarmSite = permissions.swarmSite(in: swarmSites)
+        if swarmSite == nil || !permissions.entries.isEmpty {
             SitePermissionsSection(permissions: permissions)
         }
-        if let swarmOrigin {
-            SwarmSiteSection(origin: swarmOrigin, placement: .pageSheet)
+        if let swarmSite {
+            SwarmSiteSection(site: swarmSite, placement: .pageSheet)
         }
     }
 }

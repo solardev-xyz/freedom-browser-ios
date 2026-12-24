@@ -361,6 +361,7 @@ final class RecordedLightClient: LightClient {
 nonisolated struct OverheardLink: CoreLink {
     let engine: CoreEngine
     let world: RecordedWorld
+    var number: UInt64 { engine.number }
 
     func send(kind: UInt8, _ payload: Data) {
         engine.send(kind: kind, payload)

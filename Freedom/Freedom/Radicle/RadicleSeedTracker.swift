@@ -46,13 +46,8 @@ final class RadicleSeedTracker {
     private let node: RadicleNode
     private var statuses: [String: Status] = [:]
     private var fetchTasks: [String: Task<Void, Never>] = [:]
-    /// Origins that called a push method (`seed` / `sync` /
-    /// `getSeedStatus`) this session — the only ones that receive
-    /// `seedStatus` events, per desktop's broadcaster model.
-    private(set) var followingOrigins: Set<String> = []
-    /// Bridges register here to relay events into their tab's page.
-    /// Keyed by an opaque token so deallocated tabs can unhook.
-    private var listeners: [UUID: (String, [String: Any]) -> Void] = [:]
+    /// Hears each change, for the pages that follow.
+    @ObservationIgnored var onChange: ([String: Any]) -> Void = { _ in }
 
     /// Per-fetch ceiling. Generous: a cold clone from a busy seed can
     /// take a while on cellular; cancellation via unseed stays instant.
@@ -60,22 +55,6 @@ final class RadicleSeedTracker {
 
     init(node: RadicleNode) {
         self.node = node
-    }
-
-    func addListener(_ token: UUID, _ handler: @escaping (String, [String: Any]) -> Void) {
-        listeners[token] = handler
-    }
-
-    func removeListener(_ token: UUID) {
-        listeners.removeValue(forKey: token)
-    }
-
-    func follow(origin: String) {
-        followingOrigins.insert(origin)
-    }
-
-    func unfollow(origin: String) {
-        followingOrigins.remove(origin)
     }
 
     /// Current snapshot; probes storage on first sight of a rid so
@@ -195,10 +174,7 @@ final class RadicleSeedTracker {
 
     private func emit(rid: String) {
         guard let status = statuses[rid] else { return }
-        let payload = status.payload(rid: rid)
-        for listener in listeners.values {
-            listener(rid, payload)
-        }
+        onChange(status.payload(rid: rid))
     }
 
     private func isInStorage(rid: String) async -> Bool {

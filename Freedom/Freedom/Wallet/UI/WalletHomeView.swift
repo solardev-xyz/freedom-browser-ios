@@ -1,49 +1,29 @@
 import BigInt
-import SwiftData
 import SwiftUI
-import web3
 
 @MainActor
 struct WalletHomeView: View {
-    @Environment(Vault.self) private var vault
+    @Environment(PhoneWallet.self) private var wallet
     @Environment(ChainStore.self) private var chainStore
-    @Environment(PermissionStore.self) private var permissions
+    @Environment(SiteConnections.self) private var sites
     @Environment(TabStore.self) private var tabStore
-    @Environment(OpenLVWalletSession.self) private var openlvSession
-    @Environment(WalletTransactionHistoryStore.self) private var txHistory
+    @Environment(PairedBrowser.self) private var pairedBrowser
+    @Environment(Payments.self) private var payments
     @Environment(WalletBalanceStore.self) private var balances
 
     @AppStorage(WalletDefaults.activeChainID) private var activeChainID: Int = Chain.defaultChain.id
 
-    // SwiftData refreshes on `context.save()`, so the card auto-hides if
-    // the dapp revokes from its own UI while the wallet sheet is open.
-    @Query(sort: \DappPermission.lastUsedAt, order: .reverse)
-    private var grants: [DappPermission]
+    /// For whom the user has heard that the phrase is worth writing down.
+    @AppStorage(PhraseReminder.key) private var phraseSettled = ""
+    @State private var reveal = PhraseReveal()
 
-    @Query private var autoApproveRules: [AutoApproveRule]
-
-    /// O(rules) once per body eval beats O(rules) per visible site row.
-    private var originsWithAutoApproveRules: Set<String> {
-        Set(autoApproveRules.map(\.origin))
+    /// The connection of the site in the active tab, if it has one.
+    private var activeSite: (origin: OriginIdentity, connection: SiteConnection)? {
+        guard let origin = tabStore.activeTab?.displayURL.flatMap(OriginIdentity.init(page:)),
+              let connection = sites[origin.key] else { return nil }
+        return (origin, connection)
     }
 
-    private var activeOrigin: OriginIdentity? {
-        guard let url = tabStore.activeTab?.displayURL,
-              let identity = OriginIdentity.from(displayURL: url),
-              identity.isEligibleForWallet else { return nil }
-        return identity
-    }
-
-    /// Filtering the in-memory `grants` array (bounded by a handful of
-    /// dapps) instead of running a scoped fetch — `@Query` predicates can't
-    /// reference runtime state, and this keeps SwiftData reactivity intact.
-    private var activeTabGrant: DappPermission? {
-        guard let key = activeOrigin?.key else { return nil }
-        return grants.first { $0.origin == key }
-    }
-
-    @Environment(UserWalletStore.self) private var wallets
-    @State private var address: String?
     @State private var assetsState: AssetsState = .loading
     @State private var balanceRefreshGeneration: Int = 0
 
@@ -65,6 +45,9 @@ struct WalletHomeView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                if let main = wallet.accounts.first, PhraseReminder.isDue(for: main.address, settled: phraseSettled) {
+                    phraseReminder(main.address)
+                }
                 walletRow
                 chainPicker
                 assetsCard
@@ -81,9 +64,26 @@ struct WalletHomeView: View {
         // No `.refreshable` here: pull-to-refresh inside an iOS sheet has a
         // gesture-arbiter conflict with drag-to-dismiss that cancels the
         // refresh task. Refresh is button-driven instead (see balanceCard).
-        .task(id: "\(activeChainID)/\(wallets.activeIndex)") {
+        .task(id: "\(activeChainID)/\(wallet.activeAccount?.address ?? "")") {
             await refreshAssets(force: false)
         }
+        .revealsPhrase(reveal)
+    }
+
+    private func phraseReminder(_ address: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Write down your recovery phrase", systemImage: "key.fill").font(.subheadline.weight(.semibold))
+            Text("It brings your wallet back without this phone and without iCloud. Keep it on paper, where nobody finds it.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack {
+                Button("Show it") { Task { await reveal.show(wallet) } }.buttonStyle(.borderedProminent)
+                Button("Not now") { PhraseReminder.settle(address) }.buttonStyle(.bordered)
+            }
+            .controlSize(.small)
+            if let failure = reveal.failure { Text(failure).font(.caption).foregroundStyle(.red) }
+        }
+        .promptCard()
     }
 
     private var sendReceiveButtons: some View {
@@ -103,8 +103,7 @@ struct WalletHomeView: View {
         }
     }
 
-    /// Desktop's payment history: every transaction this wallet
-    /// broadcast, with its status.
+    /// Every payment this wallet sent, and those that still wait.
     private var activityRow: some View {
         NavigationLink {
             WalletActivityView()
@@ -112,12 +111,12 @@ struct WalletHomeView: View {
             HStack {
                 Label("Activity", systemImage: "clock.arrow.circlepath")
                 Spacer()
-                if txHistory.pendingCount > 0 {
-                    Text("\(txHistory.pendingCount) pending")
+                if !payments.waiting.isEmpty {
+                    Text("\(payments.waiting.count) waiting")
                         .font(.footnote)
                         .foregroundStyle(.orange)
-                } else if let latest = txHistory.entries.first {
-                    Text(SwarmPublishHistoryFormatting.relativeTime(latest.createdAt))
+                } else if let latest = payments.history.first {
+                    Text(SwarmPublishHistoryFormatting.relativeTime(latest.created))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -140,7 +139,7 @@ struct WalletHomeView: View {
             HStack {
                 Label("Scan from Freedom desktop", systemImage: "qrcode.viewfinder")
                 Spacer()
-                if openlvSession.isActive {
+                if pairedBrowser.isActive {
                     Circle()
                         .fill(.green)
                         .frame(width: 8, height: 8)
@@ -167,12 +166,12 @@ struct WalletHomeView: View {
                 WalletsListView()
             } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: wallets.activeWallet.isMain ? "wallet.bifold.fill" : "wallet.bifold")
+                    Image(systemName: wallet.activeIndex == 0 ? "wallet.bifold.fill" : "wallet.bifold")
                         .font(.title3)
                         .frame(width: 28)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(wallets.activeWallet.name).font(.callout.weight(.semibold)).foregroundStyle(.primary)
-                        Text(wallets.address(of: wallets.activeWallet)?.shortenedHex() ?? "Locked")
+                        Text(wallet.activeAccount?.name ?? "").font(.callout.weight(.semibold)).foregroundStyle(.primary)
+                        Text(wallet.activeAccount.map { Hex.checksummed($0.address).shortenedHex() } ?? "")
                             .font(.caption2).monospaced().foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -184,14 +183,13 @@ struct WalletHomeView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Wallet: \(wallets.activeWallet.name)")
+            .accessibilityLabel("Wallet: \(wallet.activeAccount?.name ?? "")")
         }
     }
 
     private var chainPicker: some View {
         // Custom Binding routes the write through `WalletDefaults.setActiveChainID`
-        // so the notification posts from one place — same code path as the
-        // bridge's `wallet_switchEthereumChain` handler.
+        // so the notification posts from one place, as for a site's switch.
         let binding = Binding(
             get: { activeChainID },
             set: { WalletDefaults.setActiveChainID($0) }
@@ -264,21 +262,21 @@ struct WalletHomeView: View {
     }
 
     @ViewBuilder private var activeTabSiteCard: some View {
-        if let origin = activeOrigin, let grant = activeTabGrant {
+        if let (origin, site) = activeSite {
             let host = tabStore.activeTab?.displayURL?.host
             VStack(alignment: .leading, spacing: 8) {
                 Text("This site").font(.caption).foregroundStyle(.secondary)
                 NavigationLink {
-                    ConnectedSiteDetailView(origin: origin, host: host, grant: grant)
+                    ConnectedSiteDetailView(origin: origin, host: host)
                 } label: {
-                    siteCardRow(origin: origin, host: host)
+                    siteCardRow(origin: origin, host: host, isAuto: site.signsAlways || !site.rules.isEmpty)
                 }
                 .buttonStyle(.plain)
             }
         }
     }
 
-    private func siteCardRow(origin: OriginIdentity, host: String?) -> some View {
+    private func siteCardRow(origin: OriginIdentity, host: String?, isAuto: Bool) -> some View {
         HStack(spacing: 12) {
             FaviconView(host: host, size: 20)
             VStack(alignment: .leading, spacing: 2) {
@@ -290,7 +288,7 @@ struct WalletHomeView: View {
                 Text("Connected").font(.caption2).foregroundStyle(.secondary)
             }
             Spacer()
-            if originsWithAutoApproveRules.contains(origin.key) {
+            if isAuto {
                 Text("auto")
                     .font(.caption2.weight(.semibold))
                     .padding(.horizontal, 6)
@@ -313,14 +311,7 @@ struct WalletHomeView: View {
     /// unless nothing is cached yet. `force` skips the store's
     /// minimum-interval reuse (the refresh button).
     private func refreshAssets(force: Bool) async {
-        let addressString: String
-        do {
-            addressString = try vault.signingKey(at: vault.activeWalletPath).ethereumAddress
-        } catch {
-            // Derivation only throws if the seed is gone (lock mid-view).
-            assetsState = .failed
-            return
-        }
+        guard let addressString = wallet.activeAccount?.address else { return assetsState = .failed }
         // Snapshot chain so a mid-flight switch doesn't mis-format the
         // result against the new chain's tokens; generation token
         // discards stale terminal writes.
@@ -329,7 +320,6 @@ struct WalletHomeView: View {
         let chain = activeChain
         let tokens = TokenRegistry.tokens(for: chain)
 
-        self.address = addressString
         if balances.holder == addressString, let cached = balances.balances(on: chain) {
             assetsState = .loaded(Self.entries(from: cached, tokens: tokens))
         } else {

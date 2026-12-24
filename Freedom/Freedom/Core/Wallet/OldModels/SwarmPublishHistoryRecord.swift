@@ -1,6 +1,9 @@
 import Foundation
 import SwiftData
 
+/// Of the app before the engine: only `OldStores` reads it, for the engine to
+/// take over. A change of its properties would change the database.
+///
 /// One `window.swarm` publish — recorded the moment the bridge accepts
 /// the request, updated to `completed`/`failed` once bee replies. The
 /// row sticks around after the publish settles so the user can later
@@ -61,13 +64,6 @@ final class SwarmPublishHistoryRecord {
         self.startedAt = startedAt
         self.completedAt = nil
         self.errorMessage = nil
-    }
-
-    /// `bzz://{reference}` once the publish succeeds. Computed rather
-    /// than stored — desktop persists it but it's a pure function of
-    /// `reference`, and persisting both lets the two drift.
-    var bzzUrl: String? {
-        reference.map { "bzz://\($0)" }
     }
 }
 

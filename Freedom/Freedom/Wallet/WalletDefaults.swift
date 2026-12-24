@@ -6,13 +6,13 @@ import Foundation
 /// fragmenting storage.
 enum WalletDefaults {
     static let activeChainID = "walletActiveChainID"
-    /// `UserWalletStore`: the wallet list (JSON, display order) and the
-    /// active wallet's index.
+    /// Of the app before the engine, which `OldStores` reads: the wallet list
+    /// (JSON, display order) and the active wallet's index.
     static let userWallets = "userWallets"
     static let activeUserWalletIndex = "activeUserWalletIndex"
 
-    /// Single read path for the active chain — the per-tab RPCRouters,
-    /// the openlv session, and the wallet UI must all agree on it.
+    /// Single read path for the active chain: the pages and the wallet's
+    /// screens must agree on it.
     /// Falls back to the default chain when nothing was persisted yet
     /// or the persisted chain was since removed from the store.
     @MainActor
@@ -23,8 +23,8 @@ enum WalletDefaults {
     }
 
     /// Single write path for the active chain. Use this from both the
-    /// wallet UI's chain picker and the bridge's `wallet_switchEthereumChain`
-    /// handler — guarantees exactly one `walletActiveChainChanged`
+    /// wallet UI's chain picker and for a page's `wallet_switchEthereumChain`:
+    /// it guarantees exactly one `walletActiveChainChanged`
     /// notification per real change, regardless of which surface drove it.
     @MainActor
     static func setActiveChainID(_ id: Int) {
@@ -42,16 +42,6 @@ enum WalletDefaults {
 extension Notification.Name {
     /// Posted when the user switches chains (via the wallet picker or a
     /// dapp's `wallet_switchEthereumChain`). `userInfo["chainID"]` carries
-    /// the new Int chain ID. Bridge observers emit `chainChanged` to
-    /// connected origins.
+    /// the new Int chain ID. The pages hear `chainChanged`.
     static let walletActiveChainChanged = Notification.Name("walletActiveChainChanged")
-
-    /// Posted when the user switches the active wallet.
-    /// `userInfo["index"]` carries the wallet's index; connected dapps
-    /// hear `accountsChanged` with the new address.
-    static let activeUserWalletChanged = Notification.Name("activeUserWalletChanged")
-
-    /// Posted when the user revokes a dapp's grant. `userInfo["origin"]`
-    /// carries the `OriginIdentity.key` so observers can match affected tabs.
-    static let walletPermissionRevoked = Notification.Name("walletPermissionRevoked")
 }

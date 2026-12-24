@@ -136,7 +136,6 @@ def swift_packages(checkouts):
         if text is None:
             sys.exit(f"no licence file for Swift package {pin['identity']} under {checkouts}")
         spdx = detect_spdx(text)
-        if pin["identity"] == "cryptoswift" and spdx is None: spdx = "Zlib-style (CryptoSwift)"
         out.append({
             "id": f"swift:{pin['identity']}", "name": repo_name, "version": version,
             "url": f"https://github.com/{gh_repo}", "license": spdx or "see text",

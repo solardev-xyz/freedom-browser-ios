@@ -33,8 +33,7 @@ struct URLPill: View {
     let onReload: () -> Void
     let onStop: () -> Void
 
-    @Environment(SwarmPermissionStore.self) private var swarmPermissions
-    @Environment(SwarmManifestStore.self) private var swarmManifests
+    @Environment(SwarmSites.self) private var swarmSites
 
     static let placeholder = "Search or enter address"
 
@@ -55,9 +54,7 @@ struct URLPill: View {
                 } else if webPage, let host = siteHost ?? displayURL?.host {
                     SiteSettingsButton(host: host, permissions: permissions, isPrivate: isPrivate, onReload: onReload)
                 } else if let permissions, !permissions.entries.isEmpty
-                            || permissions.swarmOriginWithAccess(
-                                permissionStore: swarmPermissions, manifestStore: swarmManifests
-                            ) != nil {
+                            || permissions.swarmSite(in: swarmSites) != nil {
                     SitePermissionIndicator(context: permissions)
                 } else if isPrivate {
                     Image(systemName: "eye.slash.fill")

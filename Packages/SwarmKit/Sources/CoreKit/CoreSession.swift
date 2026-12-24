@@ -119,6 +119,9 @@ public actor CoreSession {
     /// What the engine said to `hasOldApp`, once it runs.
     public private(set) var oldApp = CoreOldApp.open
 
+    /// For a node in this process that starts with a key the engine keeps.
+    package nonisolated var engine: UInt64 { link.number }
+
     private var state = State.running
     private var endWaiters: [CheckedContinuation<CoreEnd, Never>] = []
 

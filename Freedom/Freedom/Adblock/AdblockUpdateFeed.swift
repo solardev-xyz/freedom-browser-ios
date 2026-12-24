@@ -1,4 +1,5 @@
 import Foundation
+import web3
 
 /// Trust anchor for the Swarm-distributed filter-list update channel.
 ///
@@ -21,7 +22,7 @@ enum AdblockUpdateFeed {
 
     /// bee feed topics are the keccak256 of the topic string (bee-js
     /// `Topic.fromString` parity), 64-char lowercase hex.
-    static let feedTopicHex = FeedTopic.fromString(feedTopicString)
+    static let feedTopicHex = Data(feedTopicString.utf8).web3.keccak256.web3.hexString.web3.noHexPrefix
 
     // The production publisher's address (key ceremony 2026-07-06; the key
     // lives only in the publisher's deployment secrets and the password

@@ -15,11 +15,12 @@ enum SwarmFeedIdentityMode: String, Codable {
     case beeWallet = "bee-wallet"
 }
 
+/// Of the app before the engine: only `OldStores` reads it, for the engine to
+/// take over. A change of its properties would change the database.
+///
 /// Per-origin feed publisher identity. Lives separately from
 /// `SwarmPermission` because SWIP §"Disconnection" requires feed
-/// identity to survive revocation. Mutate exclusively via
-/// `SwarmFeedStore.setFeedIdentity`; direct field writes bypass the
-/// immutability guard.
+/// identity to survive revocation.
 @Model
 final class SwarmFeedIdentity {
     @Attribute(.unique) var origin: String
@@ -49,39 +50,5 @@ final class SwarmFeedIdentity {
         self.publisherKeyIndex = publisherKeyIndex
         self.recipeIndex = recipeIndex
         self.grantedAt = grantedAt
-    }
-}
-
-enum SwarmFeedIdentityError: Swift.Error, Equatable {
-    /// `appScoped` row stored without an allocated index — only
-    /// reachable via direct SwiftData mutation; `setFeedIdentity`
-    /// always allocates one for app-scoped origins.
-    case missingPublisherIndex
-}
-
-extension SwarmFeedIdentity {
-    /// Resolves the secp256k1 private key bytes bee will recover for
-    /// this origin's feed signatures. Throws `Vault.Error.notUnlocked`
-    /// if the vault was locked between the sheet's unlock-strip and
-    /// the bridge handler's call (rare but possible — auto-lock
-    /// during a backgrounded sheet).
-    @MainActor
-    func signingKey(via vault: Vault) throws -> Data {
-        switch identityMode {
-        case .appScoped:
-            if let n = recipeIndex {
-                return try vault.signingKey(
-                    at: .appScopedPublisherKey(permissionKey: origin, n: n)
-                ).privateKey
-            }
-            guard let index = publisherKeyIndex else {
-                throw SwarmFeedIdentityError.missingPublisherIndex
-            }
-            return try vault.signingKey(
-                at: .publisherKey(originIndex: index)
-            ).privateKey
-        case .beeWallet:
-            return try vault.signingKey(at: .beeWallet).privateKey
-        }
     }
 }

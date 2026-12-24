@@ -87,9 +87,8 @@ final class PageBridge: NSObject, WKScriptMessageHandler, PageHost {
     func committed(_ url: URL?) {
         left()
         Self.lastNavigation += 1
-        let document = PageDocument(navigation: Self.lastNavigation, at: url)
-        (self.document, address) = (document, url)
-        pages.see(self, document)
+        (document, address) = (PageDocument(navigation: Self.lastNavigation, at: url), url)
+        pages.see(self)
     }
 
     /// The document is gone, and what it asked for with it: another one has
@@ -99,6 +98,22 @@ final class PageBridge: NSObject, WKScriptMessageHandler, PageHost {
         self.document = nil
         prompt?.decide(.closed(.navigated))
         swarm.left(document.navigation)
+    }
+
+    /// Whether a frame's security origin is the origin of `pageURL`.
+    /// WebKit reports a default port as 0 and lower-cases special-scheme
+    /// hosts; an opaque origin (empty protocol) never matches.
+    static func isSameOrigin(senderProtocol: String, senderHost: String, senderPort: Int, pageURL: URL?) -> Bool {
+        guard !senderProtocol.isEmpty, let pageURL, let scheme = pageURL.scheme?.lowercased(),
+              let host = pageURL.host(percentEncoded: true) else { return false }
+        func port(_ port: Int?) -> Int {
+            switch (scheme, port) {
+            case (_, nil), ("http", 80), ("ws", 80), ("https", 443), ("wss", 443): 0
+            case (_, let port?): port
+            }
+        }
+        return scheme == senderProtocol.lowercased() && host.lowercased() == senderHost.lowercased()
+            && port(pageURL.port) == port(senderPort)
     }
 
     // MARK: - What it asks for
@@ -112,7 +127,7 @@ final class PageBridge: NSObject, WKScriptMessageHandler, PageHost {
         }
         // A document that WebKit keeps apart from its own address, as in a
         // sandbox, is nobody's.
-        guard BridgePageGate.sameOrigin(
+        guard Self.isSameOrigin(
             senderProtocol: sender.protocol, senderHost: sender.host, senderPort: sender.port, pageURL: address
         ) else {
             return answer(provider, id, PageRefusal.noAddress)

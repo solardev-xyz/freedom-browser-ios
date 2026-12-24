@@ -67,7 +67,7 @@ final class CorePagesTests: XCTestCase {
 
         try await wallet.addAccount(named: "Savings")
         tab.asked = { prompt in
-            XCTAssertEqual(prompt.site, .page(OriginIdentity.from(string: "https://app.example")!))
+            XCTAssertEqual(prompt.site, .page(OriginIdentity(key: "https://app.example", scheme: .https)))
             guard case .connect(let view) = prompt.kind else { return XCTFail("\(prompt.kind)") }
             XCTAssertEqual(view.accounts.map(\.name), ["Main Wallet", "Savings"])
             XCTAssertEqual(view.accounts.map(\.address), [TestPhrase.address, TestPhrase.second])
@@ -220,6 +220,8 @@ final class CorePagesTests: XCTestCase {
         try await connect(tab)
         var answer = await pages.request("eth_chainId", nil, from: contract)
         XCTAssertEqual(answer, .result("0x1"))
+        // It hears of it once, however many pages the tab has shown.
+        tab.load("https://app.example/other", 3)
         answer = await pages.request("wallet_switchEthereumChain", [["chainId": "0x1"]], from: tab)
         XCTAssertEqual(answer, .result(.null))
         XCTAssertEqual(phone.selected, 1)

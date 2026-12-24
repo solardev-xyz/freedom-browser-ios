@@ -9,7 +9,7 @@ import web3
 /// universally recognized by simpler scanners.
 @MainActor
 struct ReceiveView: View {
-    @Environment(Vault.self) private var vault
+    @Environment(PhoneWallet.self) private var wallet
     @Environment(NameResolver.self) private var nameResolver
 
     @State private var address: String?
@@ -37,7 +37,7 @@ struct ReceiveView: View {
         }
         .navigationTitle("Receive")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await loadAddress() }
+        .task(id: wallet.activeAccount?.address) { await loadAddress() }
     }
 
     @ViewBuilder private var qrCard: some View {
@@ -69,7 +69,8 @@ struct ReceiveView: View {
     }
 
     private func loadAddress() async {
-        guard let derived = try? vault.signingKey(at: vault.activeWalletPath).ethereumAddress else { return }
+        guard let account = wallet.activeAccount else { return }
+        let derived = Hex.checksummed(account.address)
         self.address = derived
         self.qrImage = Self.generateQR(content: derived)
         // ENS reverse runs in the background — we already show address

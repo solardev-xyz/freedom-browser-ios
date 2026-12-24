@@ -1,6 +1,9 @@
 import Foundation
 import SwiftData
 
+/// Of the app before the engine: only `OldStores` reads it, for the engine to
+/// take over. A change of its properties would change the database.
+///
 /// One grant of dapp → swarm-publishing access, keyed by the normalized
 /// `OriginIdentity.key`. Separate model from `DappPermission` because the
 /// two surfaces sit at different trust tiers (wallet exposes account

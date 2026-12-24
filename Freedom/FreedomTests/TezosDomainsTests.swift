@@ -27,13 +27,5 @@ final class TezosDomainsTests: XCTestCase {
         XCTAssertNil(BrowserURL.parse("ens://example.tez"), "ens://name.tez is not ENS")
         XCTAssertTrue(BrowserURL.parse("example.tez")!.isName)
         XCTAssertEqual(BrowserURL.classify(URL(string: "ipfs://example.tez/x")!)?.name, "example.tez")
-
-        let bare = OriginIdentity.from(string: "example.tez/app#/x")!
-        XCTAssertEqual(bare.key, "example.tez")
-        XCTAssertEqual(bare.scheme, .tez)
-        XCTAssertTrue(bare.isEligibleForWallet)
-        XCTAssertEqual(OriginIdentity.from(string: "ipfs://example.tez/page")?.key, "example.tez")
-        XCTAssertEqual(OriginIdentity.from(string: "tez://example.tez/page")?.key, "example.tez")
-        XCTAssertEqual(bare.displayString, "tez://example.tez")
     }
 }

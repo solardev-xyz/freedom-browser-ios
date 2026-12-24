@@ -52,13 +52,14 @@ final class OnchainAppRefTests: XCTestCase {
         XCTAssertEqual(mainnet.permissionKey, "web3://\(zswap.lowercased())")
         let gnosis = try XCTUnwrap(OnchainAppRef(address: zswap, chainID: 100))
         XCTAssertEqual(gnosis.permissionKey, "web3://\(zswap.lowercased()):100")
-        // Desktop origin-utils vectors, both URL shapes.
-        XCTAssertEqual(OriginIdentity.from(string: "web3://\(zswap)/")?.key, "web3://\(zswap.lowercased())")
-        XCTAssertEqual(OriginIdentity.from(string: "web3://\(zswap.lowercased()).eip155-100/swap")?.key, "web3://\(zswap.lowercased()):100")
-        XCTAssertEqual(OriginIdentity.from(string: "web3://\(zswap).eip155-1/x?y#z")?.key, "web3://\(zswap.lowercased())")
-        XCTAssertEqual(OriginIdentity.from(string: "web3://\(zswap)/")?.scheme, .web3)
-        XCTAssertTrue(OriginIdentity.from(string: "web3://\(zswap)/")!.isEligibleForWallet)
-        XCTAssertNil(OriginIdentity.from(string: "web3://nope/"))
+        // The engine says the same, for both shapes of the address.
+        for (address, key) in [
+            ("web3://\(zswap)/", mainnet.permissionKey), ("web3://\(zswap).eip155-1/x?y#z", mainnet.permissionKey),
+            ("web3://\(zswap.lowercased()).eip155-100/swap", gnosis.permissionKey),
+        ] {
+            let origin = OriginIdentity(page: try XCTUnwrap(URL(string: address)))
+            XCTAssertEqual(origin, OriginIdentity(key: key, scheme: .web3), address)
+        }
     }
 
     func testBrowserURLClassifiesBothForms() throws {

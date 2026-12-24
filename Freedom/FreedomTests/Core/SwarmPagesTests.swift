@@ -519,6 +519,31 @@ final class SwarmPagesTests: XCTestCase {
         }
     }
 
+    /// What the user agreed to in it, and how they take that back.
+    func testWhatASitesManifestHas() async throws {
+        let key = "bzz://\(Self.reference)", notes = Tab("bzz://\(Self.reference)/", 1)
+        phone.world.manifests.now["\(key)/swarm-manifest.json"] = manifest(
+            #""publish":{"why":"Save notes"},"feeds":{"why":"Keep a list of notes"}"#
+        )
+        var kept = try await phone.swarmSites.manifest(of: key)
+        XCTAssertNil(kept)
+        notes.answers({ _ in .approved(["outcome": "allow"]) })
+        _ = try await result("requestAccess", from: notes)
+        kept = try await phone.swarmSites.manifest(of: key)
+        XCTAssertEqual(kept?.app?.name, "Notes")
+        XCTAssertEqual(kept?.capabilities.map(\.name), ["feeds", "publish"])
+        XCTAssertEqual(kept?.capabilities.map(\.decision), [.managed, .managed])
+        XCTAssertEqual(kept?.last?.decision, .managed)
+        XCTAssertLessThan(abs(kept?.last?.at.timeIntervalSinceNow ?? 1000), 60)
+
+        try await phone.swarmSites.askEachTime(for: "publish", of: key)
+        kept = try await phone.swarmSites.manifest(of: key)
+        XCTAssertEqual(kept?.capabilities.map(\.decision), [.managed, .individual])
+        notes.answers(no)
+        let answer = try await ask("publishData", .init(["data": text("x"), "contentType": .init("text/plain")]), from: notes)
+        XCTAssertEqual(answer, .error(4001, "User rejected publish", reason: nil))
+    }
+
     /// Two requests at once are one question, and both wait for it.
     func testAManifestIsReadOnce() async throws {
         let notes = Tab("bzz://\(Self.reference)/", 1)

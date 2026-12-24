@@ -21,8 +21,7 @@ extension EnvironmentValues {
 /// copy or open, and the recent publishes sit underneath.
 @MainActor
 struct SwarmPublishView: View {
-    @Environment(SwarmUserPublisher.self) private var publisher
-    @Environment(SwarmPublishHistoryStore.self) private var history
+    @Environment(SwarmPublisher.self) private var publisher
     @Environment(StampService.self) private var stampService
     @Environment(TabStore.self) private var tabStore
     @Environment(\.dismissNodesUI) private var dismissNodesUI
@@ -42,10 +41,10 @@ struct SwarmPublishView: View {
                 switch publisher.state {
                 case .idle:
                     if composingText { textComposer } else { actions }
-                case .uploading(let label, let progress):
-                    progressCard(label: label, progress: progress)
-                case .done(let result):
-                    resultCard(result)
+                case .uploading(let source, let percent):
+                    progressCard(label: Self.label(source, isSent: percent != nil), progress: percent)
+                case .done(let reference, let name):
+                    resultCard(reference: reference, name: name)
                 case .failed(let message):
                     errorCard(message)
                 }
@@ -61,6 +60,7 @@ struct SwarmPublishView: View {
         .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { result in
             if case .success(let url) = result { start(.folder(url)) }
         }
+        .task { await publisher.watch() }
         .onDisappear { if case .done = publisher.state { publisher.reset() } }
     }
 
@@ -159,25 +159,32 @@ struct SwarmPublishView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
-    private func resultCard(_ result: SwarmUserPublisher.Result) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+    /// The node has it once it reports how far it is.
+    private static func label(_ source: SwarmPublisher.Source, isSent: Bool) -> String {
+        let verb = isSent ? "Sending" : "Uploading"
+        return switch source {
+        case .text: "\(verb) text…"
+        case .file: "\(verb) file…"
+        case .folder: "\(verb) folder…"
+        }
+    }
+
+    private func resultCard(reference: String, name: String) -> some View {
+        let address = "bzz://\(reference)/"
+        return VStack(alignment: .leading, spacing: 12) {
             Label("Published", systemImage: "checkmark.circle.fill")
                 .font(.headline)
                 .foregroundStyle(.green)
-            if let name = result.name {
-                Text(name).font(.callout).lineLimit(1).truncationMode(.middle)
-            }
-            Text(result.bzzURL.absoluteString)
-                .font(.caption.monospaced())
-                .textSelection(.enabled)
+            Text(name).font(.callout).lineLimit(1).truncationMode(.middle)
+            ExactText(text: address, style: .caption1)
             HStack(spacing: 8) {
-                Button(copied == "url" ? "Copied" : "Copy URL") { copy(result.bzzURL.absoluteString, tag: "url") }
-                Button(copied == "ref" ? "Copied" : "Copy reference") { copy(result.reference, tag: "ref") }
+                Button(copied == "url" ? "Copied" : "Copy URL") { copy(address, tag: "url") }
+                Button(copied == "ref" ? "Copied" : "Copy reference") { copy(reference, tag: "ref") }
             }
             .buttonStyle(.bordered)
             .font(.caption)
             PrimaryActionButton(title: "Open", systemImage: "safari") {
-                tabStore.open(result.bzzURL, inBackground: false, from: nil)
+                if let url = URL(string: address) { tabStore.open(url, inBackground: false, from: nil) }
                 dismissNodesUI()
             }
             Button("Publish another") { publisher.reset(); composingText = false; text = "" }
@@ -205,12 +212,12 @@ struct SwarmPublishView: View {
     // MARK: - History
 
     private var recentPublishes: some View {
-        let entries = history.entries.prefix(3)
+        let entries = publisher.history.prefix(3)
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("Recent publishes").font(.headline)
                 Spacer()
-                if !history.entries.isEmpty {
+                if !publisher.history.isEmpty {
                     NavigationLink("See all") { SwarmPublishHistoryView() }
                         .font(.callout)
                 }
@@ -231,7 +238,7 @@ struct SwarmPublishView: View {
 
     // MARK: - Helpers
 
-    private func start(_ source: SwarmUserPublisher.Source) {
+    private func start(_ source: SwarmPublisher.Source) {
         composingText = false
         copied = nil
         publisher.start(source)

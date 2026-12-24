@@ -9,7 +9,10 @@ import SwiftUI
 struct StampDetailView: View {
     let batchID: String
     @Environment(StampService.self) private var stampService
-    @Environment(SwarmStorageClaimStore.self) private var storageClaims
+    @Environment(SwarmPublisher.self) private var publisher
+    /// The site that paid for it.
+    @State private var payer: String?
+    @State private var isPayerKnown = false
 
     var body: some View {
         ScrollView {
@@ -32,6 +35,10 @@ struct StampDetailView: View {
         }
         .navigationTitle("Stamp")
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            guard let payer = try? await publisher.payer(ofBatch: batchID) as String? else { return }
+            (self.payer, isPayerKnown) = (payer, true)
+        }
     }
 
     private func metadataCard(_ batch: PostageBatch) -> some View {
@@ -46,8 +53,7 @@ struct StampDetailView: View {
             metadataRow("Batch ID", value: batch.batchID,
                         font: .system(.caption2, design: .monospaced))
             // SWIP storage extension: a site may have paid for it.
-            metadataRow("Paid by", value: storageClaims.fundedBy(batchId: batch.batchID).map(Self.siteLabel)
-                        ?? "Your node wallet")
+            if isPayerKnown { metadataRow("Paid by", value: payer.map(Self.siteLabel) ?? "Your node wallet") }
             metadataRow("Size", value: StampFormatting.bytes(batch.effectiveBytes))
             metadataRow("Used", value: "\(batch.usagePercent)%")
             metadataRow("Time remaining", value: StampFormatting.ttl(batch.ttlSeconds))
@@ -63,7 +69,7 @@ struct StampDetailView: View {
     /// A site's batch that runs out within a week: the content on it goes
     /// with it unless the site renews it (SWIP storage §"Expiry").
     private func siteExpiryWarning(_ batch: PostageBatch) -> String? {
-        guard let site = storageClaims.fundedBy(batchId: batch.batchID),
+        guard let site = payer,
               batch.ttlSeconds > 0, batch.ttlSeconds < 7 * 86_400 else { return nil }
         return "This storage runs out in \(StampFormatting.ttl(batch.ttlSeconds)) unless \(Self.siteLabel(site)) renews it. Check your subscription there."
     }

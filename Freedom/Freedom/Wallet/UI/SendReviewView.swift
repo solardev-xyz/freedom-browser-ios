@@ -5,80 +5,82 @@ import web3
 @MainActor
 struct SendReviewView: View {
     let recipient: EthereumAddress
-    /// Display-only — set when the user typed an ENS name in SendFlow, OR
-    /// when reverse lookup hit on a hex-typed recipient. Bridge tx send
-    /// (M5.6) doesn't go through this view, so this is forward-only here.
+    /// Display-only — set when the user typed a name in SendFlow, or when the
+    /// lookup of a typed address found one.
     var recipientName: AddressName = .none
     let amount: BigUInt
-    let quote: TransactionService.Quote
+    let draft: PaymentDraft
     let chain: Chain
-    let token: Token
 
-    @Environment(TransactionService.self) private var txService
+    @Environment(Payments.self) private var payments
     @Environment(TabStore.self) private var tabStore
     @Environment(\.closeWalletSheet) private var closeWalletSheet
 
-    @State private var stage: Stage = .form(isBroadcasting: false)
-    @State private var confirmationTask: Task<Void, Never>?
+    /// What the engine says of the fee. Nil: it doesn't know what is usual.
+    @State private var verdict: FeeVerdict?
+    @State private var hasVerdict = false
+    /// The user has been told to look at the fee, and it's their second yes.
+    @State private var isFeeAsked = false
+    @State private var isSending = false
+    @State private var sent: SentPayment?
+    @State private var failure: String?
+    @State private var mayBeOut = false
 
-    private enum Stage {
-        case form(isBroadcasting: Bool)
-        case inFlight(hash: String, outcome: Outcome)
-        case failed(message: String)
-
-        enum Outcome {
-            case pending
-            /// Nobody can say whether it was sent.
-            case uncertain
-            case confirmed(block: Int)
-            case reverted
-            case timedOut
-        }
-    }
+    private var token: Token { draft.token }
+    private var hasHighFee: Bool { verdict?.above == true }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                switch stage {
-                case .form(let isBroadcasting):
-                    if !isBroadcasting, txService.hasUnresolved(from: quote.from, on: chain) { UncertainTransactionNote() }
-                    details
-                    PrimaryActionButton(
-                        title: "Confirm send",
-                        busyTitle: "Broadcasting…",
-                        isWorking: isBroadcasting,
-                        action: {
-                            // A second tap can come before the button is off.
-                            guard case .form(isBroadcasting: false) = stage else { return }
-                            stage = .form(isBroadcasting: true)
-                            Task { await broadcast() }
-                        }
-                    )
-                case .inFlight(let hash, let outcome):
-                    statusBanner(outcome: outcome)
-                    hashCard(hash)
-                    explorerLink(hash)
-                    if case .pending = outcome { EmptyView() } else { doneButton }
-                case .failed(let message):
-                    VaultFailureView(
-                        title: "Send failed",
-                        message: message,
-                        onRetry: { stage = .form(isBroadcasting: false) }
-                    )
+                if let sent {
+                    SentPaymentView(sent: sent)
+                    explorerLink(sent.hash)
+                    Button("Done") { closeWalletSheet() }.buttonStyle(PrimaryActionStyle())
+                } else if let failure {
+                    WalletFailureView(title: mayBeOut ? "Maybe sent" : "Not sent", message: failure) { self.failure = nil }
+                } else {
+                    review
                 }
             }
             .padding(20)
         }
-        .navigationTitle(navigationTitle)
+        .navigationTitle(sent == nil ? "Review" : "Transaction")
         .navigationBarTitleDisplayMode(.inline)
-        .onDisappear { confirmationTask?.cancel() }
+        .navigationBarBackButtonHidden(isSending)
+        .task {
+            guard !hasVerdict else { return }
+            verdict = await payments.verdict(on: draft)
+            hasVerdict = true
+        }
     }
 
-    private var navigationTitle: String {
-        switch stage {
-        case .form: return "Review"
-        case .inFlight: return "Transaction"
-        case .failed: return "Send failed"
+    @ViewBuilder private var review: some View {
+        if payments.hasUnresolved(ofAccount: draft.account.index, chainID: chain.id) {
+            UncertainTransactionNote()
+        } else if payments.blocker(of: draft.account, chainID: chain.id) != nil {
+            PromptNote(
+                "This payment will wait behind an earlier one that hasn't gone through yet. Send that one again or raise its fee first, under Activity.",
+                systemImage: "clock.fill", isWarning: true
+            )
+        }
+        details
+        if hasHighFee {
+            PromptNote(
+                "This network fee is \(verdict?.ratio ?? "many")× today's network fee."
+                    + (isFeeAsked ? " Check it, then press again to pay it." : ""),
+                systemImage: "exclamationmark.triangle.fill", isWarning: true
+            )
+        } else if hasVerdict, verdict?.comparable != true {
+            Text("This fee couldn't be compared with today's network fee.").font(.caption).foregroundStyle(.secondary)
+        }
+        PrimaryActionButton(
+            title: isFeeAsked ? "Send anyway" : "Confirm send", busyTitle: "Sending…", isWorking: isSending
+        ) {
+            // A second tap can come before the button is off.
+            guard !isSending else { return }
+            guard !hasHighFee || isFeeAsked else { return isFeeAsked = true }
+            isSending = true
+            Task { await send() }
         }
     }
 
@@ -94,13 +96,13 @@ struct SendReviewView: View {
             divider
             row("Amount", BalanceFormatter.format(wei: amount, token: token))
             divider
-            row("Network fee (max)", BalanceFormatter.format(wei: quote.maxFeeWei, symbol: chain.nativeSymbol))
+            row("Network fee (max)", BalanceFormatter.format(wei: draft.maxFee, symbol: chain.nativeSymbol))
             // "Total" only makes sense when amount and fee share a unit
             // (native sends). For ERC-20s, amount is in token units and
             // fee is in native — adding them would be misleading.
             if token.isNative {
                 divider
-                row("Total (max)", BalanceFormatter.format(wei: amount + quote.maxFeeWei, symbol: chain.nativeSymbol))
+                row("Total (max)", BalanceFormatter.format(wei: amount + draft.maxFee, symbol: chain.nativeSymbol))
             }
         }
         .padding()
@@ -149,59 +151,7 @@ struct SendReviewView: View {
         Divider().opacity(0.3)
     }
 
-    // MARK: - In-flight pane
-
-    private func statusBanner(outcome: Stage.Outcome) -> some View {
-        HStack(spacing: 12) {
-            switch outcome {
-            case .pending:
-                ProgressView().controlSize(.large)
-                Text("Pending").font(.title2.weight(.semibold))
-            case .uncertain:
-                Image(systemName: "questionmark.circle.fill")
-                    .font(.largeTitle)
-                    .foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Maybe sent").font(.title2.weight(.semibold))
-                    Text("It isn't certain whether the transaction was sent. It may still go through: check the explorer before you send again.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            case .confirmed(let block):
-                Image(systemName: "checkmark.seal.fill")
-                    .font(.largeTitle)
-                    .foregroundStyle(.green)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Confirmed").font(.title2.weight(.semibold))
-                    Text("At block \(block)").font(.caption).foregroundStyle(.secondary)
-                }
-            case .reverted:
-                Image(systemName: "xmark.octagon.fill")
-                    .font(.largeTitle)
-                    .foregroundStyle(.red)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Failed").font(.title2.weight(.semibold))
-                    Text("It is in a block, but nothing was transferred.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            case .timedOut:
-                Image(systemName: "clock.fill")
-                    .font(.largeTitle)
-                    .foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Still pending").font(.title2.weight(.semibold))
-                    Text("Check the explorer for status.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
-    private func hashCard(_ hash: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Transaction hash").font(.caption).foregroundStyle(.secondary)
-            AddressPill(address: hash)
-        }
-    }
+    // MARK: - Sending
 
     /// Opens in Freedom's own tab, not Safari (same as the Activity detail).
     private func explorerLink(_ hash: String) -> some View {
@@ -218,47 +168,83 @@ struct SendReviewView: View {
         .buttonStyle(.plain)
     }
 
-    private var doneButton: some View {
-        Button("Done") { closeWalletSheet() }
-            .buttonStyle(PrimaryActionStyle())
+    private func send() async {
+        do {
+            sent = try await payments.send(draft, feeIsAgreed: isFeeAsked)
+        } catch let unusual as UnusualFee {
+            // It wasn't when the screen opened.
+            (verdict, isFeeAsked) = (unusual.verdict, true)
+        } catch {
+            mayBeOut = (error as? PaymentFailure)?.mayBeOut == true
+            failure = WalletFailure.text(error)
+        }
+        isSending = false
+    }
+}
+
+/// How a payment that was just sent is getting on.
+private struct SentPaymentView: View {
+    @Environment(Payments.self) private var payments
+    let sent: SentPayment
+
+    private var status: PaymentRecord.Status {
+        payments.history.first { $0.id == sent.payment_id || $0.metadata?.intentId == sent.intent_id }?.status ?? .pending
     }
 
-    // MARK: - Actions
-
-    private func broadcast() async {
-        do {
-            let txParams = try TransactionService.buildSend(
-                token: token, recipient: recipient, amount: amount
-            )
-            let sent = try await txService.send(
-                to: txParams.to,
-                valueWei: txParams.value,
-                data: txParams.data,
-                quote: quote,
-                on: chain,
-                record: WalletTransactionContext(
-                    kind: .walletSend, toAddress: recipient.asString(),
-                    assetAddress: token.address?.asString(), assetSymbol: token.symbol,
-                    assetDecimals: token.decimals, amount: amount
-                )
-            )
-            stage = .inFlight(hash: sent.hash, outcome: sent.isCertain ? .pending : .uncertain)
-            confirmationTask = Task { await awaitConfirmation(of: sent) }
-        } catch {
-            stage = .failed(message: error.localizedDescription)
+    var body: some View {
+        HStack(spacing: 12) {
+            if status == .pending, sent.isCertain {
+                ProgressView().controlSize(.large)
+            } else {
+                Image(systemName: symbol).font(.largeTitle).foregroundStyle(color)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.title2.weight(.semibold))
+                if let note { Text(note).font(.caption).foregroundStyle(.secondary) }
+            }
+        }
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Transaction hash").font(.caption).foregroundStyle(.secondary)
+            AddressPill(address: sent.hash)
         }
     }
 
-    private func awaitConfirmation(of sent: SentTransaction) async {
-        let outcome: Stage.Outcome
-        do {
-            outcome = .confirmed(block: try await txService.awaitConfirmation(hash: sent.hash, on: chain))
-        } catch TransactionService.Error.transactionReverted {
-            outcome = .reverted
-        } catch {
-            outcome = sent.isCertain ? .timedOut : .uncertain
+    private var title: String {
+        switch status {
+        case .pending: sent.isCertain ? "Pending" : "Maybe sent"
+        case .confirmed: "Confirmed"
+        case .failed: "Failed"
+        case .taken, .dropped: "Didn't go through"
+        case .unconfirmed: "Couldn't confirm"
         }
-        if Task.isCancelled { return }
-        stage = .inFlight(hash: sent.hash, outcome: outcome)
+    }
+
+    private var note: String? {
+        switch status {
+        case .pending:
+            sent.isCertain
+                ? "It is on its way. You can close this: Activity shows how it ends."
+                : "It isn't certain whether it was sent. It may still go through, so check the explorer before you send another one."
+        case .confirmed: nil
+        case .failed: "It is in a block, but nothing was transferred."
+        case .taken, .dropped: "Another transaction of this account took its place."
+        case .unconfirmed: "Check the explorer to see what happened."
+        }
+    }
+
+    private var symbol: String {
+        switch status {
+        case .confirmed: "checkmark.seal.fill"
+        case .failed, .taken, .dropped: "xmark.octagon.fill"
+        case .pending, .unconfirmed: "questionmark.circle.fill"
+        }
+    }
+
+    private var color: Color {
+        switch status {
+        case .confirmed: .green
+        case .failed, .taken, .dropped: .red
+        case .pending, .unconfirmed: .orange
+        }
     }
 }

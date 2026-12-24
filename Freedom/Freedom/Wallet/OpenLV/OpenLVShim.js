@@ -19,7 +19,7 @@
  *    (parsed by OpenLVShimMessage.swift)
  *  - native → shim: window.__freedomOpenLV.__handleResponse(id, result, error)
  *    and .__handleEvent('start' | 'stop', data)
- *    (produced by BridgeReplyChannel.swift)
+ *    (from WebViewOpenLVEngine.swift)
  */
 
 (() => {

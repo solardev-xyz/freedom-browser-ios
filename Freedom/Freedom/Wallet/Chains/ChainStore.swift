@@ -153,7 +153,6 @@ final class ChainStore {
         nativeSymbol: String,
         nativeDecimals: Int,
         explorerBase: String,
-        pollIntervalSeconds: Int,
         rpcURLs: [String]
     ) throws {
         if record(id: id) != nil { throw AddChainError.duplicateID(id) }
@@ -164,7 +163,6 @@ final class ChainStore {
             nativeSymbol: nativeSymbol,
             nativeDecimals: nativeDecimals,
             explorerBase: explorerBase,
-            pollIntervalSeconds: pollIntervalSeconds,
             isBuiltIn: false,
             rpcURLs: rpcURLs,
             sortOrder: nextSortOrder()
@@ -237,7 +235,6 @@ final class ChainStore {
             nativeSymbol: template.nativeSymbol,
             nativeDecimals: template.nativeDecimals,
             explorerBase: template.explorerBase.absoluteString,
-            pollIntervalSeconds: Int(template.pollInterval.components.seconds),
             isBuiltIn: true,
             rpcURLs: rpcURLs,
             sortOrder: sortOrder
@@ -355,7 +352,6 @@ final class ChainStore {
             nativeName: record.nativeName,
             nativeSymbol: record.nativeSymbol,
             nativeDecimals: record.nativeDecimals,
-            pollInterval: .seconds(record.pollIntervalSeconds),
             isBuiltIn: record.isBuiltIn
         )
     }

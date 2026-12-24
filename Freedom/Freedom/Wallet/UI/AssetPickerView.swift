@@ -9,7 +9,7 @@ import web3
 /// each chain's `TokenBalanceFetcher.fetch` already parallelizes within).
 @MainActor
 struct AssetPickerView: View {
-    @Environment(Vault.self) private var vault
+    @Environment(PhoneWallet.self) private var wallet
     @Environment(ChainStore.self) private var chainStore
     @Environment(WalletBalanceStore.self) private var balances
     @Environment(\.dismiss) private var dismiss
@@ -81,7 +81,7 @@ struct AssetPickerView: View {
     /// Cached balances render immediately; each chain is then refreshed
     /// silently (the store skips chains fetched moments ago).
     private func load() async {
-        guard let derived = try? vault.signingKey(at: vault.activeWalletPath).ethereumAddress else {
+        guard let derived = wallet.activeAccount?.address else {
             isLoading = false
             return
         }

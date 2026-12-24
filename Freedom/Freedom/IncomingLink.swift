@@ -18,7 +18,7 @@ enum IncomingLink: Equatable {
     static let pageSchemes: Set<String> = ["http", "https", "bzz", "ipfs", "ipns", "ens", "tez", "rad", "web3"]
 
     static func classify(_ url: URL) -> IncomingLink {
-        if let uri = OpenLVWalletSession.extractOpenLVURI(from: url.absoluteString) {
+        if let uri = PairedBrowser.link(in: url.absoluteString) {
             return .openLV(uri: uri)
         }
         guard let scheme = url.scheme?.lowercased() else { return .unsupported }

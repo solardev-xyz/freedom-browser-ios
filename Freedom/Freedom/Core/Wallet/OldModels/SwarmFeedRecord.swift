@@ -1,6 +1,9 @@
 import Foundation
 import SwiftData
 
+/// Of the app before the engine: only `OldStores` reads it, for the engine to
+/// take over. A change of its properties would change the database.
+///
 /// One feed previously created via `swarm_createFeed`, keyed by
 /// (`origin`, `name`).
 ///
@@ -40,23 +43,5 @@ final class SwarmFeedRecord {
         self.createdAt = createdAt
         self.lastUpdatedAt = nil
         self.lastReference = nil
-    }
-
-    /// SWIP `swarm_listFeeds` row shape — `Int` ms since epoch matching
-    /// desktop's `Date.now()` output, `NSNull` for absent optionals so
-    /// `JSONSerialization` round-trips them as JSON `null`. `owner` is
-    /// stored in bee's URL-path form (unprefixed lowercase) and
-    /// checksummed here — the SWIP wire format for owner fields.
-    var asListFeedsRow: [String: Any] {
-        [
-            "name": name,
-            "topic": topic,
-            "owner": Hex.checksummed(owner),
-            "manifestReference": manifestReference,
-            "bzzUrl": "bzz://\(manifestReference)",
-            "createdAt": Int(createdAt.timeIntervalSince1970 * 1000),
-            "lastUpdated": lastUpdatedAt.map { Int($0.timeIntervalSince1970 * 1000) } ?? NSNull() as Any,
-            "lastReference": lastReference ?? NSNull() as Any,
-        ]
     }
 }

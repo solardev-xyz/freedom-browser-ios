@@ -128,6 +128,14 @@ final class SwarmPublisher {
     private struct Made: Decodable { let reference: String; let tag_uid: Int? }
     private struct Sent: Decodable { let split, sent, progress: Double }
 
+    /// The site that paid for a batch of storage, or nil if it was the user.
+    func payer(ofBatch id: String) async throws -> String? {
+        let batch: Batch = try await ask("swarm.stamps", ["id": .string(Hex.stripped(id).lowercased())])
+        return batch.fundedBy
+    }
+
+    private struct Batch: Decodable { let fundedBy: String? }
+
     // MARK: - What was uploaded
 
     /// Keeps the list as it is while someone looks at it.
