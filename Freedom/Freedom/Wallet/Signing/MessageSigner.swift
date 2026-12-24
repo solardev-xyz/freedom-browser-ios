@@ -13,6 +13,11 @@ enum MessageSigner {
 
     /// EIP-712 `eth_signTypedData_v4`. Same return shape as personal_sign.
     static func signTypedData(_ typed: TypedData, vault: Vault) throws -> String {
-        try vault.signingAccount().signMessage(message: typed)
+        let hash = try TypedDataHasher.signableHash(typed)
+        var signature = try vault.signingAccount().sign(message: hash)
+        if let v = signature.popLast() {
+            signature.append(v < 27 ? v + 27 : v)
+        }
+        return signature.web3.hexString
     }
 }
