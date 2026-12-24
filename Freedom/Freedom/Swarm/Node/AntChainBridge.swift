@@ -32,9 +32,9 @@ final class AntChainBridge {
     static let maxResponseBytes = 16 * 1024 * 1024
     static let maxErrorMessage = 500
     /// A log scan gets a longer quorum budget than an interactive read:
-    /// a full-history answer can take seconds. It fits `requestTimeout`
-    /// with room for the router's own handling (desktop
-    /// `LOG_SCAN_QUORUM_TIMEOUT_MS`).
+    /// a full-history answer can take seconds. The direct tier gets the
+    /// same per endpoint. It fits `requestTimeout` with room for the
+    /// router's own handling (desktop `LOG_SCAN_QUORUM_TIMEOUT_MS`).
     static let logScanQuorumTimeout: TimeInterval = 30
     /// Desktop `timeoutMs`: the whole routed request.
     static let requestTimeout: TimeInterval = 120
@@ -104,7 +104,7 @@ final class AntChainBridge {
                 // Ant's polling must not queue ahead of wallet/app reads.
                 options.background = true
                 if method == "eth_getLogs" {
-                    options = Self.logScanOptions
+                    options = Self.logScanOptions(params: params)
                 }
                 let answer = try await withTimeout(Self.requestTimeout) {
                     try await self.router.request(chainID: Self.chainID, method: method, params: params, context: .wallet, options: options)
@@ -129,22 +129,44 @@ final class AntChainBridge {
     }
 
     /// Router options for ant's `eth_getLogs` (window-halving) scans.
-    /// Only the RPC quorum answers them: a log ant does not receive is
-    /// the one failure it cannot detect (it re-reads every batch and
-    /// chequebook it finds; a missing chequebook transfer would make it
-    /// deploy a second one), so a scan takes no single endpoint's word
-    /// for a range. Myotis serves no logs, and Colibri proves only the
-    /// logs it returns, not that none are missing. A span no quorum can
-    /// serve is checked against Blockscout (`BlockscoutTransferIndex`).
-    /// Desktop `LOG_SCAN_ROUTER_OPTIONS` (freedom-browser #493).
-    static var logScanOptions: ChainDataRouter.Options {
+    /// The RPC quorum answers every span it can: a log ant does not
+    /// receive is the one failure it cannot detect (it re-reads every
+    /// batch and chequebook it finds; a missing chequebook transfer would
+    /// make it deploy a second one). Myotis serves no logs, and Colibri
+    /// proves only the logs it returns, not that none are missing.
+    ///
+    /// The wallet scan's wider spans (a first scan, a catch-up after about
+    /// 14 hours offline) go to the direct tier: only one keyless Gnosis RPC
+    /// serves them, so no quorum can form, and window by window a first
+    /// scan takes most of an hour. Every other scan stays the quorum's; the
+    /// postage contract's whole history is also far too large to pass
+    /// through here (`SwarmNode.unverifiedLogsRPC` reads it).
+    /// Desktop `LOG_SCAN_ROUTER_OPTIONS` (freedom-browser #493, #1148).
+    static func logScanOptions(params: [Any]) -> ChainDataRouter.Options {
         var options = ChainDataRouter.Options()
         options.background = true
-        options.sources = [.quorum]
+        options.sources = isWalletScan(params) ? [.quorum, .direct] : [.quorum]
         options.quorumTimeout = logScanQuorumTimeout
+        options.directTimeout = logScanQuorumTimeout
         options.rankError = { AntLogScanErrors.rank($0) }
         options.rangeCapOf = { AntLogScanErrors.rangeCap($0) }
         return options
+    }
+
+    /// xBZZ on Gnosis and ERC-20 `Transfer`: what ant's wallet scan reads.
+    static let xbzzToken = "0xdbf3ea6f5bee45c02255b2c26a16f300502f68da"
+    static let transferTopic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+
+    /// The xBZZ transfers out of one wallet between two block numbers (the
+    /// router can keep only a known span with the quorum), nothing wider.
+    static func isWalletScan(_ params: [Any]) -> Bool {
+        guard params.count == 1, let filter = params.first as? [String: Any],
+              (filter["address"] as? String)?.lowercased() == xbzzToken,
+              let topics = filter["topics"] as? [Any], topics.count == 2,
+              (topics[0] as? String)?.lowercased() == transferTopic,
+              LogScanRange.blockNumber(filter["fromBlock"]) != nil, LogScanRange.blockNumber(filter["toBlock"]) != nil,
+              let from = topics[1] as? String else { return false }
+        return from.count == 66 && from.hasPrefix("0x" + String(repeating: "0", count: 24))
     }
 
     // MARK: - Error mapping (desktop `antErrorReply`)
@@ -290,12 +312,15 @@ enum AntLogScanErrors {
     /// wordings (desktop `BLOCK_RANGE_CAP_TEXT`, 2026-10-03): Nethermind
     /// "exceeds the maximum of 10000 blocks", publicnode "exceed maximum
     /// block range: 50000", dRPC "ranges over 10000 blocks are not
-    /// supported", Alchemy-style "up to a 2K block range".
+    /// supported", Alchemy-style "up to a 2K block range". Nethermind since
+    /// November 2026 (publicnode): "reads 20481 blocks without the log
+    /// index, over the maximum of 10000 per request".
     static let blockRangeCapText = [
         #"maximum of ([\d,]+)(k?) blocks?\b"#,
         #"max(?:imum)? (?:allowed )?block range(?: is)?:? ?([\d,]+)(k?)\b"#,
         #"(?:up to|limited to) an? ([\d,]+)(k?)[ -]?(?:blocks? )?range"#,
         #"ranges? (?:over|above|greater than|larger than|wider than) ([\d,]+)(k?) blocks?\b"#,
+        #"\breads [\d,]+ blocks without the log index, over the maximum of ([\d,]+)(k?) per request\b"#,
     ]
 
     static func rangeCap(_ error: Swift.Error) -> Int? {

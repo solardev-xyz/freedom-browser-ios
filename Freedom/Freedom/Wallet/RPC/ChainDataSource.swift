@@ -380,6 +380,7 @@ final class ColibriChainSource: ChainDataSource {
         client.zkProof = policy.zkProof
         client.privacyMode = .basic
         client.maxLatestAgeSeconds = 60
+        client.skipForkSchedule = ColibriDiskStorage.skipForkSchedule
         client.eth_rpcs = chainStore.rpcURLs(forChainID: chainID)
         cached[chainID] = client
         cachedKeys[chainID] = key

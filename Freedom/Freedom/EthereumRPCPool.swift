@@ -56,6 +56,12 @@ final class EthereumRPCPool {
         }
     }
 
+    /// Every configured provider, quarantined ones included.
+    func configuredProviders() -> [URL] {
+        refreshShuffleIfNeeded()
+        return shuffledOrder
+    }
+
     func markSuccess(_ url: URL) {
         quarantine.removeValue(forKey: url)
     }

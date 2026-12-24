@@ -28,21 +28,6 @@ enum RPCSession {
         return data
     }
 
-    /// Plain GET on the same session (an indexer's REST API); redirects
-    /// are followed.
-    static func getBytes(url: URL, timeout: TimeInterval) async throws -> Data {
-        var req = URLRequest(url: url)
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        let request = req
-        let (data, response) = try await withTimeout(seconds: timeout) {
-            try await shared.data(for: request)
-        }
-        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-            throw RPCError.httpStatus(http.statusCode)
-        }
-        return data
-    }
-
     /// Bullet-proof per-call timeout via Task-group race: whichever of
     /// `work` and a sleep-and-throw task finishes first wins, the other
     /// gets cancelled. Avoids URLRequest/URLSession timeout gotchas.
