@@ -44,6 +44,7 @@ final class ColibriProver: StateProver {
         client.zkProof = settings.zkProof
         client.privacyMode = .basic
         client.maxLatestAgeSeconds = 60
+        client.skipForkSchedule = ColibriDiskStorage.skipForkSchedule
         clients[chainID] = (settings, client)
         return client
     }
