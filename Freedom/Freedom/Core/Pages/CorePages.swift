@@ -71,15 +71,9 @@ final class CorePages {
 
     private struct Host { weak var it: (any PageHost)? }
 
-    private struct Number: Hashable {
-        let key: String
-        let navigation: Int
-    }
-
     private weak var runtime: CoreRuntime?
     private let settings: Settings
-    /// By the document they last asked for.
-    private var hosts: [Number: Host] = [:]
+    private var hosts: [Host] = []
 
     init(settings: Settings) { self.settings = settings }
 
@@ -111,8 +105,7 @@ final class CorePages {
         _ send: (CoreRuntime.Run, PageDocument, Asked) async throws -> Answered
     ) async -> PageAnswer {
         guard let runtime, let document = host.document else { return .failed("The wallet isn't available") }
-        hosts = hosts.filter { $0.value.it != nil }
-        hosts[Number(key: document.key, navigation: document.navigation)] = Host(it: host)
+        hosts = hosts.filter { $0.it != nil && $0.it !== host } + [Host(it: host)]
         do {
             try await settings.settle()
             let run = try await runtime.run()
@@ -158,9 +151,7 @@ final class CorePages {
 
     /// Whoever shows the page of a request, if it still does.
     private func host(of page: CorePage) -> (any PageHost)? {
-        guard let host = hosts[Number(key: page.origin, navigation: page.navigation)]?.it,
-              host.document?.context.isSame(as: page) == true else { return nil }
-        return host
+        hosts.lazy.compactMap(\.it).first { $0.document?.context.isSame(as: page) == true }
     }
 
     private func select(_ chain: Int) { settings.select(chain) }
@@ -203,7 +194,7 @@ final class CorePages {
     /// A site was connected to an account, or to another, or to none any
     /// more. All of its pages hear it that have asked for anything yet.
     func accountsChanged(to accounts: [String], of key: String, isNew: Bool) {
-        for host in hosts.values.compactMap(\.it) {
+        for host in hosts.compactMap(\.it) {
             guard let document = host.document, document.key == key else { continue }
             host.hear(.accountsChanged(accounts))
             if isNew { host.hear(.connect(chainID: document.chainID ?? settings.selected())) }
@@ -213,7 +204,7 @@ final class CorePages {
     /// The user or a site has picked another network. An app that lives in a
     /// contract keeps its own.
     func networkChanged(to chain: Int) {
-        for host in hosts.values.compactMap(\.it) where host.document?.chainID == nil { host.hear(.chainChanged(chain)) }
+        for host in hosts.compactMap(\.it) where host.document?.chainID == nil { host.hear(.chainChanged(chain)) }
     }
 }
 
