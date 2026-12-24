@@ -88,6 +88,28 @@ final class CorePages {
     // MARK: - A page's request
 
     func request(_ method: String, _ params: JSONValue?, from host: any PageHost) async -> PageAnswer {
+        await ask(method, params, from: host) { run, document, asked in
+            try await run.session.request(
+                "eip1193.request", asked, as: .page(document.context), deadline: .steps
+            )
+        }
+    }
+
+    /// The same for the computer that is paired with this phone. Its session
+    /// stands for a page, and the engine makes that page itself.
+    func request(_ method: String, _ params: JSONValue?, ofPaired host: any PageHost) async -> PageAnswer {
+        await ask(method, params, from: host) { run, document, asked in
+            try await run.session.request(
+                "remote.request", OfSession(session: document.navigation, request: asked), as: .chrome,
+                deadline: .steps
+            )
+        }
+    }
+
+    private func ask(
+        _ method: String, _ params: JSONValue?, from host: any PageHost,
+        _ send: (CoreRuntime.Run, PageDocument, Asked) async throws -> Answered
+    ) async -> PageAnswer {
         guard let runtime, let document = host.document else { return .failed("The wallet isn't available") }
         hosts = hosts.filter { $0.value.it != nil }
         hosts[Number(key: document.key, navigation: document.navigation)] = Host(it: host)
@@ -95,10 +117,7 @@ final class CorePages {
             try await settings.settle()
             let run = try await runtime.run()
             let asked = Asked(method: method, params: params, world: world(for: document))
-            let answer: Answered = try await run.session.request(
-                "eip1193.request", asked, as: .page(document.context), deadline: .steps
-            )
-            return answer.answer(without: run.endpoints)
+            return try await send(run, document, asked).answer(without: run.endpoints)
         } catch let error as CoreError where error.code == "old_app_pending" {
             return .failed("Open your wallet in the app once, then try again")
         } catch {
@@ -226,6 +245,11 @@ nonisolated private struct Asked: Encodable, Sendable {
     let method: String
     let params: JSONValue?
     let world: World
+}
+
+nonisolated private struct OfSession: Encodable, Sendable {
+    let session: Int
+    let request: Asked
 }
 
 nonisolated private struct Answered: Decodable, Sendable {
