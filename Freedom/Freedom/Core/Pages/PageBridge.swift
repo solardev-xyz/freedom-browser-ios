@@ -83,9 +83,8 @@ final class PageBridge: NSObject, WKScriptMessageHandler, PageHost {
     func committed(_ url: URL?) {
         left()
         Self.lastNavigation += 1
-        let document = PageDocument(navigation: Self.lastNavigation, at: url)
-        (self.document, address) = (document, url)
-        pages.see(self, document)
+        (document, address) = (PageDocument(navigation: Self.lastNavigation, at: url), url)
+        pages.see(self)
     }
 
     /// The document is gone, and what it asked for with it: another one has
