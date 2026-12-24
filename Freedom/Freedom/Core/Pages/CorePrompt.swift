@@ -14,6 +14,7 @@ final class CorePrompt: Identifiable {
         /// An "Always allow" would answer, and the wallet is locked.
         case unlock
         case swarm(SwarmQuestion)
+        case radicle(RadicleQuestion)
     }
 
     enum Decision: Equatable {

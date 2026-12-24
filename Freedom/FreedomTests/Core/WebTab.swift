@@ -24,7 +24,7 @@ final class WebTab: NSObject, WKNavigationDelegate {
         configuration.websiteDataStore = .nonPersistent()
         PageBridge.scripts().forEach(configuration.userContentController.addUserScript)
         view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700), configuration: configuration)
-        bridge = PageBridge(view, pages: phone.pages, swarm: phone.swarm)
+        bridge = PageBridge(view, pages: phone.pages, swarm: phone.swarm, radicle: phone.radicle)
         super.init()
         view.navigationDelegate = self
         watch()

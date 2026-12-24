@@ -46,13 +46,16 @@ extension PageHost {
     var address: URL? { nil }
 }
 
-/// What a page's `window.ethereum` or `window.swarm` tells it by itself.
+/// What a page's `window.ethereum`, `window.swarm` or `window.radicle` tells it
+/// by itself.
 nonisolated enum PageEvent: Equatable, Sendable {
     case accountsChanged([String])
     case connect(chainID: Int)
     case chainChanged(Int)
     /// `connect`, `disconnect` or `message`, with what goes with it.
     case swarm(String, JSONValue)
+    /// `connect`, `disconnect` or `seedStatus`.
+    case radicle(String, JSONValue)
 }
 
 /// The answer to a page.

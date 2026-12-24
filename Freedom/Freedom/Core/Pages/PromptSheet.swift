@@ -12,6 +12,7 @@ struct PromptSheet: View {
         case .send(let view): SendPrompt(prompt: prompt, view: view)
         case .unlock: UnlockPrompt(prompt: prompt)
         case .swarm(let question): SwarmPrompt(prompt: prompt, question: question)
+        case .radicle(let question): RadiclePrompt(prompt: prompt, question: question)
         }
     }
 }

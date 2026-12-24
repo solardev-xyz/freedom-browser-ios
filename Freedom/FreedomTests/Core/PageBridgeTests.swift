@@ -233,16 +233,48 @@ final class PageBridgeTests: XCTestCase {
         XCTAssertEqual(phone.gateway.seen, [])
     }
 
+    // MARK: - Radicle
+
+    func testAPageWritesOnRadicle() async throws {
+        try await tab.load(site.address)
+        try await tab.run("heard = []; for (const name of ['connect', 'seedStatus']) radicle.on(name, (data) => heard.push([name, data]))")
+        tab.asked = { prompt in
+            if case .radicle(.write) = prompt.kind { return prompt.decide(.approved(["outcome": "once"])) }
+            prompt.decide(.approved([:]))
+        }
+        let connected = try await tab.run("return await radicle.requestAccess()")
+        XCTAssertEqual(connected["origin"], .string(origin))
+        let made = try await tab.run("""
+        return await radicle.createIssue({ rid: '\(ScriptedRadicle.repository)', title: 'Grüße', description: 'a "\\n" \\u2028' })
+        """)
+        XCTAssertEqual(made, ["id": "a1b2c3"])
+        XCTAssertEqual(phone.repositories.asked, ["issue \(ScriptedRadicle.repository) Grüße|a \"\n\" \u{2028}|"])
+        let error = try await tab.error(of: "radicle.request({ method: 'radicle_seed', params: { rid: 5 } })")
+        XCTAssertEqual(error, .init(code: -32602, message: "Invalid Radicle repository ID", reason: "invalid_rid"))
+        let loop = try await tab.error(of: "(() => { const a = {}; a.a = a; return radicle.seed(a) })()")
+        XCTAssertEqual(loop, .init(code: -32602, message: "Invalid parameters"))
+
+        try await tab.run("await radicle.getSeedStatus({ rid: '\(ScriptedRadicle.repository)' })")
+        phone.radicle.fetching(["rid": ScriptedRadicle.repository, "state": "fetched", "progress": NSNull()])
+        try await eventually("it hears of it") { try await tab.run("return heard.length") == 2 }
+        let heard = try await tab.run("return heard")
+        XCTAssertEqual(heard, [
+            ["connect", ["origin": .string(origin)]],
+            ["seedStatus", ["rid": .string(ScriptedRadicle.repository), "state": "fetched", "progress": .null]],
+        ])
+    }
+
     // MARK: - Whose it is
 
     /// It must not act as the page it is in.
     func testAFrameIsNobody() async throws {
         served.now["/frame"] = (["Content-Type": "text/html"], """
         <!DOCTYPE html><script>
-        parent.has = [typeof window.ethereum, typeof window.swarm];
+        parent.has = [typeof window.ethereum, typeof window.swarm, typeof window.radicle];
         const post = (name, message) => window.webkit.messageHandlers[name].postMessage(message);
         post('freedomSwarm', { id: 1, method: 'swarm_publishData', params: '{"object":[["data",{"string_bytes":1,"base64":"eA=="}]]}' });
         post('freedomEthereum', { id: 1, method: 'eth_requestAccounts', params: '[]' });
+        post('freedomRadicle', { id: 1, method: 'radicle_requestAccess', params: '{}' });
         </script>
         """)
         try await tab.load(site.address)
@@ -252,7 +284,7 @@ final class PageBridgeTests: XCTestCase {
         await new Promise((done) => { frame.onload = done; document.body.append(frame); });
         """)
         let has = try await tab.run("return window.has")
-        XCTAssertEqual(has, ["undefined", "undefined"])
+        XCTAssertEqual(has, ["undefined", "undefined", "undefined"])
         // Nothing was asked, or the tab would have failed.
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertEqual(phone.gateway.seen, [])
@@ -265,7 +297,7 @@ final class PageBridgeTests: XCTestCase {
         try await tab.load(site.address)
         try await connect()
         try await tab.load(site.address.appending(path: "sandboxed"))
-        for expression in ["swarm.requestAccess()", "swarm.getCapabilities()", "ethereum.enable()"] {
+        for expression in ["swarm.requestAccess()", "swarm.getCapabilities()", "ethereum.enable()", "radicle.getCapabilities()"] {
             let error = try await tab.error(of: expression)
             XCTAssertEqual(error?.code, 4100, expression)
             XCTAssertEqual(error?.message, "This page has no address to connect from yet", expression)
