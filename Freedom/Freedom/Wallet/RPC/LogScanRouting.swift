@@ -58,8 +58,10 @@ final class LogRangeMemory {
         var capUntil: Date = .distantPast
         /// An endpoint that failed for its own reasons sits out until then.
         var coolUntil: Date = .distantPast
-        /// The widest span the endpoint has answered in this run.
-        var servedSpan = 0
+        /// The smallest span the endpoint refused for its width: by a range
+        /// limit, or as a bad request. A timeout or a throttle is neither.
+        var tooWideFrom: Int?
+        var tooWideUntil: Date = .distantPast
     }
 
     /// How long a learned cap holds. After that the endpoint is asked for
@@ -105,12 +107,11 @@ final class LogRangeMemory {
         urls.map { servableSpan(chainID: chainID, url: $0) }.max() ?? 0
     }
 
-    /// Whether `m` of `urls` have answered a span this wide: one a quorum
-    /// is known to verify, so when its quorum fails, one endpoint's word
-    /// must not settle it. Two members that disagree both answered, so
-    /// their span always counts. Desktop `quorumServesLogSpan`.
-    func quorumHasServed(chainID: Int, urls: [URL], m: Int, span: Int) -> Bool {
-        urls.filter { (entries[Self.key(chainID, $0)]?.servedSpan ?? 0) >= span }.count >= m
+    /// Whether `url` has said that it doesn't serve so wide a span.
+    func refuses(chainID: Int, url: URL, span: Int) -> Bool {
+        guard let entry = entries[Self.key(chainID, url)], let from = entry.tooWideFrom,
+              entry.tooWideUntil > clock() else { return false }
+        return span >= from
     }
 
     /// An answer ends a cooldown, and an answer at or above an expired
@@ -120,7 +121,7 @@ final class LogRangeMemory {
         var entry = entries[key] ?? Entry()
         entry.coolUntil = .distantPast
         if let refused = entry.refusedFrom, span >= refused { entry.refusedFrom = nil }
-        entry.servedSpan = max(entry.servedSpan, span)
+        if let refused = entry.tooWideFrom, span >= refused { entry.tooWideFrom = nil }
         entries[key] = entry
     }
 
@@ -136,12 +137,18 @@ final class LogRangeMemory {
         let now = clock()
         let rank = range.rank(error)
         let clientTimeout = ChainDataRouter.failureKind(error) == .timeout
-        var refusedFrom: Int?
+        var refusedFrom: Int?, tooWideFrom: Int?
         if let cap = range.capOf(error), cap > 0, cap < .max {
-            refusedFrom = cap + 1
-            // A provider that lowered its limit no longer serves what it did.
-            entry.servedSpan = min(entry.servedSpan, cap)
-        } else if !clientTimeout, rank >= .timeout {
+            (refusedFrom, tooWideFrom) = (cap + 1, cap + 1)
+        } else if case RPCError.httpStatus(400) = error {
+            // dRPC's free plan above 100 blocks.
+            tooWideFrom = range.span
+        }
+        if let tooWideFrom {
+            entry.tooWideFrom = entry.tooWideUntil > now ? min(entry.tooWideFrom ?? .max, tooWideFrom) : tooWideFrom
+            entry.tooWideUntil = now.addingTimeInterval(Self.capTTL)
+        }
+        if refusedFrom == nil, !clientTimeout, rank >= .timeout {
             refusedFrom = range.span
         }
         if let refusedFrom {
@@ -153,7 +160,7 @@ final class LogRangeMemory {
             entry.capUntil = now.addingTimeInterval(Self.capTTL)
         } else if clientTimeout || rank <= .endpoint {
             entry.coolUntil = now.addingTimeInterval(Self.cooldown)
-        } else {
+        } else if tooWideFrom == nil {
             return
         }
         entries[key] = entry

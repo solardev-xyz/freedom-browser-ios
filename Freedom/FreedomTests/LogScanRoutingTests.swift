@@ -140,6 +140,12 @@ final class LogScanRoutingTests: XCTestCase {
         return transport.hits.dropFirst(seen).map { $0.host.replacingOccurrences(of: ".example", with: "") }.sorted()
     }
 
+    /// The pool goes by the real clock, so it is told to forget who failed.
+    private func pass(_ seconds: TimeInterval) {
+        now += seconds
+        bundle.registry.invalidateAllPools()
+    }
+
     private func serve(_ raw: String) async throws -> [String: Any] {
         let served = await bridge.serve(raw)
         return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try XCTUnwrap(served).utf8)) as? [String: Any])
@@ -244,15 +250,18 @@ final class LogScanRoutingTests: XCTestCase {
         XCTAssertEqual(tier, .quorum)
     }
 
-    /// Whoever wants three to agree is told what three can serve, and gets
-    /// no single answer for the rest.
-    func testAStricterUserNeverGetsOneEndpointsWord() async throws {
+    /// Whoever wants three to agree gets one endpoint's word where the other
+    /// two have refused, as everyone does, and none where two can answer.
+    func testAStricterUser() async throws {
         bundle.registry.policyOverrides[gnosis] = ChainAccessPolicy(
             readOrder: [.quorum, .direct], broadcastOrder: [.direct], quorumK: 3, quorumM: 3
         )
         publicEndpoints(logs: transfers)
+        let wide = try await serve(scanRequest(from: deployBlock, to: head))
+        XCTAssertEqual((wide["result"] as? [Any])?.count, 2, "\(wide)")
+        let from = transfers[1].block - 100
         for _ in 0..<2 {
-            let response = try await serve(scanRequest(from: deployBlock, to: head))
+            let response = try await serve(scanRequest(from: from, to: from + 4_999))
             XCTAssertNil(response["result"], "\(response)")
         }
     }
@@ -294,9 +303,62 @@ final class LogScanRoutingTests: XCTestCase {
             let response = try await serve(scanRequest(from: from, to: from + 4_999))
             XCTAssertNil(response["result"], "\(response)")
         }
-        // A wider span was never the quorum's.
-        let wide = try await serve(scanRequest(from: deployBlock, to: head))
-        XCTAssertNotNil(wide["result"], "\(wide)")
+        // Nobody knows yet whether it serves a wider one.
+        let wide = scanRequest(from: deployBlock, to: head)
+        let early = try await serve(wide)
+        XCTAssertNil(early["result"], "\(early)")
+        // Once it has refused that, it may be down.
+        pass(60)
+        publicEndpoints(logs: transfers)
+        _ = try await serve(wide)
+        publicEndpoints(logs: transfers, down: ["capped.example"])
+        let settled = try await serve(wide)
+        XCTAssertEqual((settled["result"] as? [Any])?.count, 2, "\(settled)")
+    }
+
+    /// The others refuse a wide span, and have what one leaves out of a
+    /// narrow one. They sit out for a while after the refusal.
+    func testARefusedWideSpanSaysNothingAboutANarrowOne() async throws {
+        let from = transfers[1].block - 50
+        transport.respond = { [unowned self] host, from, to in
+            guard host != "full.example" else { return .success(result([Any]())) }
+            return to - from >= 100 ? .failure(RPCError.httpStatus(400)) : .success(result([rpcLog(transfers[1])]))
+        }
+        let wide = try await serve(scanRequest(from: from, to: from + 4_999))
+        XCTAssertNotNil(wide["result"], "nobody else serves it: \(wide)")
+        for _ in 0..<2 {
+            let narrow = try await serve(scanRequest(from: from, to: from + 99))
+            XCTAssertNil(narrow["result"], "\(narrow)")
+        }
+        pass(60)
+        let later = try await serve(scanRequest(from: from, to: from + 99))
+        XCTAssertEqual((later["result"] as? [Any])?.count, 1, "\(later)")
+    }
+
+    /// Neither a throttle nor a timeout is a refusal of the span, and one
+    /// that nobody has asked hasn't refused anything.
+    func testWhoeverCouldSayOtherwiseIsWaitedFor() async throws {
+        let from = transfers[1].block - 100, scan = scanRequest(from: from, to: from + 39_999)
+        bundle.chainStore.updateRPCURLs(forChainID: gnosis, ["a", "b", "c", "d"].map { "https://\($0).example" })
+        for other in [
+            .success(rpcError(-32005, "limit exceeded")), .success(rpcError(-32000, "query timeout exceeded")),
+            .failure(URLError(.timedOut)), .failure(RPCError.httpStatus(429)), .failure(RPCError.httpStatus(503)),
+        ] as [Result<Data, Error>] {
+            router = ChainDataRouter(registry: bundle.registry, transport: transport.closure, clock: { [unowned self] in now })
+            bridge = AntChainBridge(router: router)
+            now += 3_600
+            transport.respond = { [unowned self] host, _, _ in
+                switch host {
+                case "a.example": .success(result([Any]()))
+                case "d.example": .success(result([rpcLog(transfers[1])]))
+                default: other
+                }
+            }
+            for _ in 0..<2 {
+                let response = try await serve(scan)
+                XCTAssertNil(response["result"], "\(other): \(response)")
+            }
+        }
     }
 
     /// A span the quorum served once, before a provider lowered its limit.
@@ -313,15 +375,24 @@ final class LogScanRoutingTests: XCTestCase {
         XCTAssertEqual(after, .direct)
     }
 
-    func testFullHistoryEndpointDownNarrowsToWhatOneEndpointServes() async throws {
+    /// The one that serves everything is waited for, also for a span that
+    /// one of the others serves.
+    func testFullHistoryEndpointDownIsWaitedFor() async throws {
         publicEndpoints(logs: transfers, down: ["full.example"])
-        _ = try await serve(scanRequest(from: deployBlock, to: head))
         let from = transfers[1].block - 100
-        let middle = try await serve(scanRequest(from: from, to: from + 39_999))
-        let reply = try XCTUnwrap(refusal(middle), "\(middle)")
-        XCTAssertEqual(reply.code, -32005)
-        XCTAssertTrue(reply.message.contains("query exceeds max block range 10000"), reply.message)
-        let narrow = try await serve(scanRequest(from: from, to: from + 9_999))
+        let scans = [(deployBlock, head), (from, from + 39_999), (from, from + 9_999)].map { scanRequest(from: $0, to: $1) }
+        for scan in scans {
+            let response = try await serve(scan)
+            XCTAssertNil(response["result"], "\(response)")
+        }
+        pass(60)
+        publicEndpoints(logs: transfers)
+        let whole = try await serve(scans[0])
+        XCTAssertEqual((whole["result"] as? [Any])?.count, 2, "\(whole)")
+        // Nobody has asked the free one for so many blocks, and it sits out.
+        let middle = try await serve(scans[1])
+        XCTAssertTrue(refusal(middle)?.message.contains("query exceeds max block range 10000") == true, "\(middle)")
+        let narrow = try await serve(scans[2])
         XCTAssertEqual((narrow["result"] as? [Any])?.count, 1, "\(narrow)")
     }
 

@@ -204,15 +204,13 @@ final class ChainDataRouter {
         var keeper = ErrorKeeper(rank: logRange.map { range in { range.rankOfEndpoint($0) } } ?? options.rankError)
 
         var order = options.sources.map { sources in policy.readOrder.filter(sources.contains) } ?? policy.readOrder
-        // Nobody notices a log that one server leaves out. So its word is a
-        // scan's last resort, whatever order the user reads in, and none for
-        // a user who wants more than two to agree.
-        if logRange != nil, order.contains(.quorum), let direct = order.firstIndex(of: .direct) {
-            order.remove(at: direct)
-            if policy.effectiveQuorumM <= 2 { order.append(.direct) }
-        }
+        // Nobody notices a log that one server leaves out, so its word is a
+        // scan's last resort, whatever order the user reads in.
+        let isVerifiedScan = logRange != nil && order.contains(.quorum)
+        if isVerifiedScan { order = order.filter { $0 != .direct } + order.filter { $0 == .direct } }
         for (index, source) in order.enumerated() {
             if (directOnly || options.directOnly) && source != .direct { continue }
+            if isVerifiedScan, source == .direct, let logRange, !onlyOneServes(logRange, chainID: chainID) { break }
             try Task.checkCancellation()
             let routeKey = source == .direct ? nil
                 : AdaptiveRouting.routeKey(source: source, chainID: chainID, method: method, params: params, context: context)
@@ -297,7 +295,6 @@ final class ChainDataRouter {
                 sourceFailures.append(error)
                 if let final = keeper.offer([error]) { throw WalletRPC.Error.allProvidersFailed([final]) }
                 Self.logFailure(method: method, chainID: chainID, source: source, error: error, elapsed: started.duration(to: .now))
-                if source == .quorum, let logRange, quorumOwns(logRange, chainID: chainID, policy: policy) { break }
             }
         }
 
@@ -700,7 +697,8 @@ final class ChainDataRouter {
         let skip = Set(attempted)
         var errors: [Swift.Error] = []
         for url in urls where !skip.contains(url) {
-            if let logRange, logRanges.servableSpan(chainID: chainID, url: url) < logRange.span { continue }
+            if let logRange, logRanges.servableSpan(chainID: chainID, url: url) < logRange.span
+                || logRanges.refuses(chainID: chainID, url: url, span: logRange.span) { continue }
             try Task.checkCancellation()
             switch await callEndpoint(
                 url, body: body, timeout: options.directTimeout ?? policy.sourceTimeout, chainID: chainID,
@@ -826,7 +824,8 @@ final class ChainDataRouter {
         } catch {
             return .failed(reason: "unencodable request", kind: nil, fallback: nil, attempted: [], errors: [error])
         }
-        let run = QuorumRun(urls: urls, m: m, allowDirectFallback: allowDirectFallback)
+        // What each member says to a scan counts, also once they can't agree.
+        let run = QuorumRun(urls: urls, m: m, allowDirectFallback: allowDirectFallback, waitsForAll: logRange != nil)
         let rejectNull = options.rejectNull
         let memory = logRanges
         var cut: Swift.Error?
@@ -863,9 +862,9 @@ final class ChainDataRouter {
     /// A range-capped log scan asks the first k endpoints able to serve
     /// its span. A round whose members failed has just taken them out
     /// (capped or cooling); if another quorum can serve the same span, it
-    /// is asked straight away. When none can, a span no quorum is known to
-    /// serve goes on to the direct tier if that follows, with the answer a
-    /// member gave. Everything else stays the quorum's: the caller is told
+    /// is asked straight away. When none can, a span that only one endpoint
+    /// serves goes on to the direct tier if that follows, with the answer
+    /// it gave. Everything else stays the quorum's: the caller is told
     /// the widest span a quorum can still verify, so it narrows to it, and
     /// gets no quorum only when none can serve any span.
     /// Desktop `requestQuorum` with `logRange` (freedom-browser #493, #1148).
@@ -897,7 +896,7 @@ final class ChainDataRouter {
             fallback = answer ?? fallback
             failure = (reason, kind, errors)
         }
-        let handsOff = allowDirectFallback && !quorumOwns(range, chainID: chainID, policy: policy)
+        let handsOff = allowDirectFallback && onlyOneServes(range, chainID: chainID)
         let servable = logRanges.quorumSpan(chainID: chainID, urls: registry.rpcURLs(forChainID: chainID), m: m)
         if !handsOff, servable > 0, servable < range.span { return .refused(LogRangeRefusal.error(span: servable)) }
         return .failed(
@@ -906,14 +905,14 @@ final class ChainDataRouter {
         )
     }
 
-    /// A span a quorum has verified is never settled by one endpoint's
-    /// word. Counts the whole pool: a member quarantined for being down
-    /// does not make its span anyone's.
-    private func quorumOwns(_ range: LogScanRange, chainID: Int, policy: ChainAccessPolicy) -> Bool {
-        logRanges.quorumHasServed(
-            chainID: chainID, urls: registry.configuredRPCURLs(forChainID: chainID),
-            m: policy.effectiveQuorumM, span: range.span
-        )
+    /// One endpoint's word settles a scan only where every other one of the
+    /// chain has refused so wide a span. One that is down, slow, throttled
+    /// or not asked yet might say otherwise, so it is waited for; the scan
+    /// goes on in narrower spans that two can serve.
+    private func onlyOneServes(_ range: LogScanRange, chainID: Int) -> Bool {
+        registry.configuredRPCURLs(forChainID: chainID).filter {
+            !logRanges.refuses(chainID: chainID, url: $0, span: range.span)
+        }.count <= 1
     }
 
     static func directTrust(endpoint: URL, userConfigured: Bool) -> ENSTrust {

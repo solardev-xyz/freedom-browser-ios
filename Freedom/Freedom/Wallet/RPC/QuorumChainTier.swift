@@ -64,6 +64,7 @@ final class QuorumRun {
     private let urls: [URL]
     private let m: Int
     private let allowDirectFallback: Bool
+    private let waitsForAll: Bool
     private var groups: [String: Group] = [:]
     private var fulfilled: [URL] = []
     private var candidates: [(index: Int, url: URL, answer: QuorumLegAnswer)] = []
@@ -79,10 +80,11 @@ final class QuorumRun {
     private var legs: [Task<Void, Never>] = []
     private var timer: Task<Void, Never>?
 
-    init(urls: [URL], m: Int, allowDirectFallback: Bool) {
+    init(urls: [URL], m: Int, allowDirectFallback: Bool, waitsForAll: Bool = false) {
         self.urls = urls
         self.m = m
         self.allowDirectFallback = allowDirectFallback
+        self.waitsForAll = waitsForAll
         self.pending = urls.count
     }
 
@@ -151,7 +153,7 @@ final class QuorumRun {
     private func rejectIfImpossible() {
         guard !finished else { return }
         let largest = groups.values.map(\.urls.count).max() ?? 0
-        if largest + pending >= m { return }
+        if largest + pending >= m || waitsForAll && pending > 0 { return }
         verificationImpossible = true
         // If every completed member failed, let an already-running member
         // finish within the direct tier's budget: its answer cannot
