@@ -37,7 +37,7 @@ struct WalletSetupView: View {
                 }
                 .buttonStyle(.plain)
 
-                BackupChoices { _ = try await wallet.restore($0) }
+                BackupChoices()
             }
             .padding(20)
         }

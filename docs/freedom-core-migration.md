@@ -520,6 +520,7 @@ Where the plan above left something open, or turned out differently. The core's 
 
 - **A copy in iCloud Keychain is never deleted automatically.** Deleting the wallet leaves it. Deleting the copy is a question of its own, because it affects every device.
 - **The app asks for Face ID by itself** where iOS wouldn't: before a wallet is restored from a copy, before a copy or a discarded wallet is deleted, and where the wallet's key opens without a prompt although the phone has a passcode by now. It never starts a prompt while it is in the background.
+- **An old wallet that iCloud brings late is offered among the backups.** On a new phone, what the app before the engine kept in iCloud Keychain can arrive after the first start. It can be opened from there, also for a wallet whose key is lost, and it can be deleted there, with a question of its own. The one on the device goes by itself, but only once a later start has opened the new wallet.
 - **After an answer that never came,** the app reads the state again and shows what is there, instead of guessing.
 
 ### Page requests

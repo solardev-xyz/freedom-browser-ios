@@ -1,17 +1,20 @@
 import SwiftUI
 
+extension WalletCopy.Place {
+    var words: String { self == .icloud ? "In iCloud Keychain" : "On this phone" }
+    var symbol: String { self == .icloud ? "icloud.fill" : "iphone" }
+}
+
 extension WalletCopy {
-    var placeWords: String { place == .icloud ? "In iCloud Keychain" : "On this phone" }
-    var symbol: String { place == .icloud ? "icloud.fill" : "iphone" }
     var madeWords: String { "Made \(madeAt.formatted(date: .abbreviated, time: .shortened))" }
 }
 
 /// The backups that a wallet can be brought back from, on a phone without it.
+/// `recovers`: only its key is missing, and they have to be of the same one.
 @MainActor
 struct BackupChoices: View {
     @Environment(PhoneWallet.self) private var wallet
-    var isOffered: (WalletCopy) -> Bool = { _ in true }
-    let restore: (WalletCopy) async throws -> Void
+    var recovers = false
 
     @State private var found: PhoneWallet.Copies?
     @State private var working: WalletCopy.ID?
@@ -27,9 +30,14 @@ struct BackupChoices: View {
                     .disabled(found == nil && failure == nil)
             }
             if let found {
-                let copies = found.copies.filter(isOffered)
+                let copies = found.copies.filter { !recovers || $0.is_this_wallets != false }
+                let old = found.onlyOld.filter { !recovers || wallet.accounts.first?.address ?? $0.address == $0.address }
                 ForEach(copies, content: card)
-                if copies.isEmpty {
+                if !old.isEmpty {
+                    Text("From an earlier version of Freedom").font(.subheadline).foregroundStyle(.secondary)
+                    ForEach(old) { OldWalletCard(wallet: $0, recovers: recovers) }
+                }
+                if copies.isEmpty, old.isEmpty {
                     Text("There is no backup on this phone. On a new phone, iCloud Keychain can need a while to bring it, and it has to be on.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -45,7 +53,7 @@ struct BackupChoices: View {
 
     private func card(_ copy: WalletCopy) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label(copy.placeWords, systemImage: copy.symbol).font(.subheadline.weight(.semibold))
+            Label(copy.place.words, systemImage: copy.place.symbol).font(.subheadline.weight(.semibold))
             ExactText(text: Hex.checksummed(copy.address), style: .caption1)
             Text(copy.madeWords).font(.caption).foregroundStyle(.secondary)
             Button {
@@ -71,7 +79,7 @@ struct BackupChoices: View {
     private func use(_ copy: WalletCopy) async {
         (working, failure) = (copy.id, nil)
         do {
-            try await restore(copy)
+            _ = try await recovers ? wallet.recover(copy) : wallet.restore(copy)
         } catch {
             failure = WalletFailure.text(error)
         }
@@ -103,7 +111,6 @@ struct BackupSections: View {
 
     @State private var isWorking = false
     @State private var failure: String?
-    @State private var deleting: WalletCopy?
 
     var body: some View {
         Section {
@@ -137,6 +144,9 @@ struct BackupSections: View {
         if hasWallet, let others = found?.copies.filter({ $0.is_this_wallets == false }), !others.isEmpty {
             Section("Backups of other wallets") { ForEach(others, content: row) }.disabled(isWorking)
         }
+        if let old = found?.old, !old.isEmpty {
+            Section("From an earlier version of Freedom") { ForEach(old, content: row) }.disabled(isWorking)
+        }
     }
 
     private var hasWallet: Bool { wallet.state != .none }
@@ -155,26 +165,21 @@ struct BackupSections: View {
     }
 
     private func row(_ copy: WalletCopy) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Label(copy.placeWords, systemImage: copy.symbol)
-                Text("\(copy.address.shortenedHex()) · \(copy.madeWords)").font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button("Delete", role: .destructive) { deleting = copy }.buttonStyle(.borderless)
-        }
-        .confirmationDialog(
-            "Delete this backup?",
-            isPresented: Binding(get: { deleting == copy }, set: { if !$0, deleting == copy { deleting = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button("Delete backup", role: .destructive) { Task { await act { try await wallet.delete(copy) } } }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(copy.place == .icloud
+        BackupRow(
+            place: copy.place, detail: "\(copy.address.shortenedHex()) · \(copy.madeWords)", name: "backup",
+            warning: copy.place == .icloud
                 ? "It goes from iCloud Keychain on all of your devices. Without it, only the recovery phrase brings this wallet back."
-                : "Without it, only the recovery phrase brings this wallet back.")
-        }
+                : "Without it, only the recovery phrase brings this wallet back."
+        ) { Task { await act { try await wallet.delete(copy) } } }
+    }
+
+    private func row(_ old: OldWallet) -> some View {
+        BackupRow(
+            place: old.place, detail: old.address.shortenedHex(), name: "old wallet",
+            warning: old.place == .icloud
+                ? "It goes from iCloud Keychain on all of your devices. A device that still has the earlier version of Freedom loses this wallet. Without a backup, only the recovery phrase brings it back."
+                : "Without a backup, only the recovery phrase brings this wallet back."
+        ) { Task { await act { try await wallet.delete(old) } } }
     }
 
     /// Whatever became of it, the list says what is there.
@@ -183,5 +188,33 @@ struct BackupSections: View {
         do { try await body() } catch { failure = WalletFailure.text(error) }
         do { found = try await wallet.copies() } catch { failure = failure ?? WalletFailure.text(error) }
         isWorking = false
+    }
+}
+
+/// A wallet in the Keychain, which the user can delete there.
+private struct BackupRow: View {
+    let place: WalletCopy.Place
+    let detail: String
+    let name: String
+    let warning: String
+    let delete: () -> Void
+    @State private var isAsking = false
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Label(place.words, systemImage: place.symbol)
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Delete", role: .destructive) { isAsking = true }
+                .buttonStyle(.borderless)
+                .confirmationDialog("Delete this \(name)?", isPresented: $isAsking, titleVisibility: .visible) {
+                    Button("Delete \(name)", role: .destructive, action: delete)
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text(warning)
+                }
+        }
     }
 }

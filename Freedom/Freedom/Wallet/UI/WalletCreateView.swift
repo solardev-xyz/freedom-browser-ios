@@ -108,7 +108,7 @@ struct WalletMadeView: View {
                 copy.place == .icloud
                     ? "The backup is saved to iCloud Keychain, if that is on for this phone. Nobody can tell from here whether it has arrived there."
                     : "The backup is on this phone only.",
-                systemImage: copy.symbol
+                systemImage: copy.place.symbol
             )
         } else {
             PromptNote(

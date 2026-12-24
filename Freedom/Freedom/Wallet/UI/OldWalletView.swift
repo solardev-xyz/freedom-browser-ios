@@ -59,10 +59,12 @@ struct OldWalletView: View {
     }
 }
 
-private struct OldWalletCard: View {
+/// `recovers`: it is the wallet on this phone, which has lost its key.
+struct OldWalletCard: View {
     @Environment(OldAppImport.self) private var oldApp
     @Environment(PhoneWallet.self) private var phone
     let wallet: OldWallet
+    var recovers = false
     @State private var wantsCopy = false
     @State private var isWorking = false
     @State private var failure: String?
@@ -99,7 +101,7 @@ private struct OldWalletCard: View {
         do {
             // Without a passcode the copy stays on the phone, where the old
             // wallet was.
-            try await oldApp.open(wallet, withCopy: asksForCopy ? wantsCopy : true)
+            try await oldApp.open(wallet, withCopy: asksForCopy ? wantsCopy : true, recovers: recovers)
         } catch {
             failure = WalletFailure.text(error)
         }

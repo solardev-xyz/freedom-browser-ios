@@ -63,21 +63,27 @@ final class OldAppImport: CoreListener {
 
     // MARK: - The engine
 
-    func began(_ run: CoreRuntime.Run) { proceed() }
+    func began(_ run: CoreRuntime.Run) {
+        hasJustMoved = false
+        proceed()
+    }
+
     func ended(_: CoreEnd) {}
 
     func heard(_ event: CoreEvent) {
         guard event.name == "vault.unlocked" else { return }
-        if state == .done { cleanUpWallet() } else { proceed() }
+        if state != .done { proceed() } else if !hasJustMoved { cleanUpWallet() }
     }
 
     // MARK: - What the user can do
 
-    /// Makes a wallet of the old app the engine's own. iOS asks for a face.
-    func open(_ old: OldWallet, withCopy: Bool) async throws {
+    /// Makes a wallet of the old app the engine's own, also one that iCloud
+    /// has brought after the rest was done. iOS asks for a face.
+    func open(_ old: OldWallet, withCopy: Bool, recovers: Bool = false) async throws {
         try await hold {
+            hasJustMoved = true
             stores.defaults.set(withCopy, forKey: Self.copyWanted)
-            _ = try await wallet.takeOver(old, withCopy: withCopy)
+            _ = try await wallet.takeOver(old, withCopy: withCopy, recovers: recovers)
         }
     }
 
@@ -119,6 +125,9 @@ final class OldAppImport: CoreListener {
     }
 
     @ObservationIgnored private var isHeld = false
+    /// A wallet of the old app was opened in the engine that runs. The old
+    /// one goes only once a later engine has opened the new one.
+    @ObservationIgnored private var hasJustMoved = false
 
     private func proceed() {
         guard !isHeld else { return }

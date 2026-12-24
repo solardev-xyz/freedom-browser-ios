@@ -63,7 +63,7 @@ private struct LostKeyView: View {
                 systemImage: "exclamationmark.triangle.fill", isWarning: true
             )
         } else {
-            BackupChoices(isOffered: { $0.is_this_wallets != false }) { _ = try await wallet.recover($0) }
+            BackupChoices(recovers: true)
             NavigationLink(value: WalletStep.typePhrase(.lostKey)) {
                 Label("Type in the recovery phrase", systemImage: "keyboard").frame(maxWidth: .infinity)
             }
