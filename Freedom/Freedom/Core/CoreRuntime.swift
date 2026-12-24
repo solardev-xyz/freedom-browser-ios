@@ -34,7 +34,10 @@ final class CoreRuntime {
 
     /// The engine on the app's own files.
     convenience init(shell: CoreShell, root: URL = .applicationSupportDirectory.appending(path: "freedom-core")) {
-        let profile = CoreProfile(root: root, swarmFolder: SwarmNode.defaultDataDir())
+        // The app still keeps the wallet and all that goes with it itself. So
+        // there is always something to take over, and saying otherwise once
+        // would end that before it began.
+        let profile = CoreProfile(root: root, swarmFolder: SwarmNode.defaultDataDir(), hasOldApp: true)
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         self.init { endpoints in
             do {

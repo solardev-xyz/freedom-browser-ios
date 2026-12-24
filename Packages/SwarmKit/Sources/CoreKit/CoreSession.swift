@@ -494,11 +494,13 @@ private struct HelloParams: Encodable {
     let grant_moved: [String] = []
     let store_moved = ["vault_meta"]
     let swarm_dir: String
+    let old_app: Bool
 
     init(appVersion: String, profile: CoreProfile) {
         shell_version = appVersion
         grant_root = profile.freedomRoot.corePath
         swarm_dir = profile.swarmFolder.corePath
+        old_app = profile.hasOldApp
     }
 }
 

@@ -630,7 +630,7 @@ final class CoreSessionTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appending(path: "core-\(UUID().uuidString)", directoryHint: .isDirectory)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-        return CoreProfile(root: root, swarmFolder: root.appending(path: "swarm"))
+        return CoreProfile(root: root, swarmFolder: root.appending(path: "swarm"), hasOldApp: false)
     }
 
     func testTheRealEngineRunsEndsAndRunsAgain() async throws {
@@ -834,7 +834,7 @@ private nonisolated final class ScriptedEngine: CoreLink, @unchecked Sendable {
     func session(
         _ handlers: [String: CoreSession.Handler] = [:], tick: Duration = .seconds(1)
     ) async throws -> CoreSession {
-        let profile = CoreProfile(root: URL(filePath: "/x/"), swarmFolder: URL(filePath: "/x/swarm/"))
+        let profile = CoreProfile(root: URL(filePath: "/x/"), swarmFolder: URL(filePath: "/x/swarm/"), hasOldApp: true)
         return try await CoreSession.open(profile, appVersion: "test", handlers: handlers, tick: tick) { events in
             self.lock.withLock { self.events = events }
             return self
@@ -848,6 +848,7 @@ private nonisolated final class ScriptedEngine: CoreLink, @unchecked Sendable {
             let params = hello["params"] as? [String: Any]
             XCTAssertEqual(params?["grant_root"] as? String, "/x/freedom")
             XCTAssertEqual(params?["swarm_dir"] as? String, "/x/swarm")
+            XCTAssertEqual(params?["old_app"] as? Bool, true)
             answer(1, self.hello)
             return
         }
