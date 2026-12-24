@@ -23,45 +23,18 @@ final class CorePagesTests: XCTestCase {
         func hear(_ event: PageEvent) { heard.append(event) }
     }
 
-    private var folder: URL!
-    private var runtime: CoreRuntime!
-    private var wallet: PhoneWallet!
-    private var pages: CorePages!
-    private var sites: SiteConnections!
-    private var selected = 100
+    private var phone: ScriptedPhone!
+    private var pages: CorePages { phone.pages }
+    private var sites: SiteConnections { phone.sites }
+    private var wallet: PhoneWallet { phone.wallet }
 
     private let accounts: JSONValue = [.string(TestPhrase.address)]
 
-    override func setUp() async throws {
-        folder = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
-            .appending(path: "pages-\(UUID().uuidString)", directoryHint: .isDirectory)
-        let profile = CoreProfile(root: folder, swarmFolder: folder.appending(path: "swarm"), hasOldApp: false)
-        pages = CorePages(settings: .init(
-            networks: {
-                [
-                    .init(id: 1, name: "Ethereum", symbol: "ETH", isAvailable: true),
-                    .init(id: 100, name: "Gnosis Chain", symbol: "xDAI", isAvailable: true),
-                    .init(id: 10, name: "Optimism", symbol: "ETH", isAvailable: false),
-                ]
-            },
-            selected: { [weak self] in self?.selected ?? 0 },
-            select: { [weak self] in self?.selected = $0; self?.pages.networkChanged(to: $0) }
-        ))
-        let handlers = pages.handlers
-        runtime = CoreRuntime { _, events in
-            try await CoreSession.open(profile, appVersion: "test", handlers: handlers, events: events)
-        }
-        pages.use(runtime)
-        wallet = PhoneWallet(runtime: runtime, owner: Owner(hasPasscode: false))
-        sites = SiteConnections(runtime: runtime, wallet: wallet, pages: pages)
-        _ = try await wallet.restore(phrase: TestPhrase.words, withCopy: false)
-    }
+    override func setUp() async throws { phone = try await ScriptedPhone() }
 
     override func tearDown() async throws {
-        try? await wallet.delete()
-        _ = await (try? runtime.run())?.session.close()
-        try? FileManager.default.removeItem(at: folder)
-        (sites, wallet, pages, runtime) = (nil, nil, nil, nil)
+        await phone.end()
+        phone = nil
     }
 
     private func eventually(_ note: String, line: UInt = #line, _ isSo: () -> Bool) async throws {
@@ -250,12 +223,43 @@ final class CorePagesTests: XCTestCase {
         XCTAssertEqual(answer, .result("0x1"))
         answer = await pages.request("wallet_switchEthereumChain", [["chainId": "0x1"]], from: tab)
         XCTAssertEqual(answer, .result(.null))
-        XCTAssertEqual(selected, 1)
+        XCTAssertEqual(phone.selected, 1)
         XCTAssertEqual(tab.heard, [.chainChanged(1)])
         XCTAssertEqual(contract.heard, [], "an app in a contract has its own")
         answer = await pages.request("wallet_switchEthereumChain", [["chainId": "0x2"]], from: tab)
         guard case .error(4902, _, _) = answer else { return XCTFail("\(answer)") }
-        XCTAssertEqual(selected, 1)
+        XCTAssertEqual(phone.selected, 1)
+    }
+
+    /// The page gets the hash, once a node has it.
+    func testAPaymentForASite() async throws {
+        let tab = Tab("https://app.example", 1)
+        try await connect(tab)
+        phone.node.change { $0.estimate = 50_000 }
+        let payment: JSONValue = [["from": .string(TestPhrase.address), "to": .string(TestPhrase.second), "value": "0xde0b6b3a7640000", "data": "0x12345678"]]
+        tab.asked = { prompt in
+            guard case .send(let view) = prompt.kind else { return XCTFail("\(prompt.kind)") }
+            XCTAssertEqual(view.account.address, TestPhrase.address)
+            XCTAssertEqual(view.chain, NetworkView(id: 100, name: "Gnosis Chain", symbol: "xDAI"))
+            XCTAssertEqual(view.tx, .init(to: TestPhrase.second, value: "1000000000000000000", data: "0x12345678"))
+            XCTAssertNotNil(view.fee?.estimate)
+            XCTAssertEqual(view.feeCheck?.comparable, true)
+            XCTAssertEqual(view.feeCheck?.above, false)
+            XCTAssertFalse(view.feeAskAgain)
+            XCTAssertTrue(view.alwaysAllow)
+            prompt.decide(.approved(["alwaysAllow": false]))
+        }
+        let answer = await pages.request("eth_sendTransaction", payment, from: tab)
+        XCTAssertEqual(phone.node.sent.count, 1)
+        XCTAssertEqual(answer, .result(.string(ScriptedNode.hash(of: try XCTUnwrap(phone.node.sent.first)))))
+        try await eventually("it is in the history") { !phone.payments.history.isEmpty }
+        XCTAssertEqual(phone.payments.history.map(\.origin), ["https://app.example"])
+        XCTAssertEqual(phone.payments.history.map(\.kind), [.site])
+
+        tab.asked = { $0.decide(.rejected) }
+        let no = await pages.request("eth_sendTransaction", payment, from: tab)
+        guard case .error(4001, _, _) = no else { return XCTFail("\(no)") }
+        XCTAssertEqual(phone.node.sent.count, 1)
     }
 
     /// An opaque address has no permissions.

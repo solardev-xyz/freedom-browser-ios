@@ -57,6 +57,8 @@ final class CorePages {
         var selected: @MainActor () -> Int
         /// A site has switched to another network, which is every tab's.
         var select: @MainActor (Int) -> Void
+        /// Has the engine know how the networks are set up.
+        var settle: @MainActor () async throws -> Void
     }
 
     struct Network {
@@ -90,14 +92,15 @@ final class CorePages {
         hosts = hosts.filter { $0.value.it != nil }
         hosts[Number(key: document.key, navigation: document.navigation)] = Host(it: host)
         do {
+            try await settings.settle()
             let run = try await runtime.run()
             let asked = Asked(method: method, params: params, world: world(for: document))
             let answer: Answered = try await run.session.request(
                 "eip1193.request", asked, as: .page(document.context), deadline: .steps
             )
             return answer.answer(without: run.endpoints)
-        } catch let error as CoreError {
-            return .failed(error.code == "old_app_pending" ? "Open your wallet in the app once, then try again" : error.message)
+        } catch let error as CoreError where error.code == "old_app_pending" {
+            return .failed("Open your wallet in the app once, then try again")
         } catch {
             return .failed("The wallet isn't available")
         }
