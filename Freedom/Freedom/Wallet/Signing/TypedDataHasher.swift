@@ -148,7 +148,7 @@ struct TypedDataHasher {
     /// structure, which could make two sets of types read the same. Wider
     /// than an identifier on purpose: Hyperliquid signs
     /// `HyperliquidTransaction:Withdraw`.
-    private static func isName(_ name: some StringProtocol) -> Bool {
+    private static func isName(_ name: String) -> Bool {
         (1...maxNameLength).contains(name.utf8.count)
             && name.utf8.allSatisfy { (0x21...0x7e).contains($0) && !"()[],".utf8.contains($0) }
     }
@@ -156,7 +156,7 @@ struct TypedDataHasher {
     /// A field may be called `Token name`: no type has a space in it, so the
     /// first one still ends the type.
     private static func isFieldName(_ name: String) -> Bool {
-        name.utf8.count <= maxNameLength && name.split(separator: " ", omittingEmptySubsequences: false).allSatisfy(isName)
+        isName(name.replacing(" ", with: "_"))
     }
 
     /// `Order[]` or `Order[2]`, one dimension at a time from the outside.
