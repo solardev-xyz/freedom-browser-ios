@@ -79,6 +79,8 @@ final class PageName {
         var made: ENSResolvedContent?
         /// Where the tab sends WebKit without a name.
         var address: URL?
+        /// What the tab has asked WebKit for.
+        var asked: URL?
         /// The tab has asked WebKit for it, and WebKit hasn't come to it yet.
         var isAhead = false
         var navigation: WKNavigation?
@@ -98,6 +100,9 @@ final class PageName {
     private var shown = Page()
     /// The page that takes its place, once WebKit has its first bytes.
     private var coming: Page?
+    /// What the tab asked WebKit for before that, and WebKit hasn't come to
+    /// either. It is still going to say so.
+    private var overtaken: [URL] = []
 
     init(resolver: any ENSResolving) {
         self.resolver = resolver
@@ -112,19 +117,22 @@ final class PageName {
 
     // MARK: - From page to page
 
-    /// The tab loads what `visit` leads to.
-    func bring(_ visit: Visit) {
-        coming = Page(visit: visit, made: visit.content.flatMap { $0.isKey ? $0 : nil }, isAhead: true)
+    /// The tab loads `url`, which `visit` leads to, or no name does.
+    func bring(_ url: URL, _ visit: Visit? = nil) {
+        if let coming, coming.isAhead, let asked = coming.asked { overtaken.append(asked) } else { overtaken = [] }
+        coming = Page(
+            visit: visit, made: visit?.content.flatMap { $0.isKey ? $0 : nil }, address: visit == nil ? url : nil,
+            asked: url, isAhead: true
+        )
     }
-
-    /// The tab loads `url`, which no name led to.
-    func bring(_ url: URL) { coming = Page(address: url, isAhead: true) }
 
     /// Whether the tab has asked for another page since WebKit began with
     /// `url`. WebKit says so all the same, and then lets go of it.
     func isPast(_ url: URL, goesBack: Bool) -> Bool {
         guard let coming, coming.isAhead else { return false }
-        return goesBack || coming.visit != nil && !coming.leads(to: url)
+        if goesBack || coming.visit != nil && !coming.leads(to: url) { return true }
+        // The same site, but another page of it.
+        return coming.asked?.isWritten(like: url) != true && overtaken.contains { $0.isWritten(like: url) }
     }
 
     /// Whether the tab itself has asked for `url` just now.
@@ -201,12 +209,16 @@ final class PageName {
     }
 
     /// The user doesn't want the page that came back. Returns the one they
-    /// left for it.
-    func refuses(in webView: WKWebView) -> WKBackForwardListItem? {
+    /// left for it, and the name that led there. A page can push its own
+    /// addresses over it: then `isGone`.
+    func refuses(in webView: WKWebView) -> (left: WKBackForwardListItem, name: String?, isGone: Bool)? {
+        guard let left = shown.left else { return nil }
         let list = webView.backForwardList
-        guard let left = shown.left, (list.backList + list.forwardList).contains(left) else { return nil }
+        let isGone = !(list.backList + list.forwardList).contains(left)
+        // Asked about this one again, they aren't sent there a second time.
+        if isGone { shown.left = nil }
         refused = shown.item
-        return left
+        return (left, history.object(forKey: left)?.name, isGone)
     }
 
     private var refused: WKBackForwardListItem?
@@ -291,6 +303,21 @@ final class PageName {
     }
 
     private let history = NSMapTable<WKBackForwardListItem, Record>.weakToStrongObjects()
+}
+
+extension URL {
+    /// The same address, though WebKit may write it another way.
+    func isWritten(like other: URL) -> Bool {
+        func parts(_ url: URL) -> [String?] {
+            let parts = URLComponents(url: url, resolvingAgainstBaseURL: true)
+            let path = parts?.percentEncodedPath ?? ""
+            return [
+                parts?.scheme?.lowercased(), parts?.percentEncodedHost?.lowercased(), parts?.port.map(String.init),
+                path.isEmpty ? "/" : path, parts?.percentEncodedQuery, parts?.percentEncodedFragment,
+            ]
+        }
+        return parts(self) == parts(other)
+    }
 }
 
 private extension URL {
