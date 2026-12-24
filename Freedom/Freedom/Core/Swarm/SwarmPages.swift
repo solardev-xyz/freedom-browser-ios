@@ -110,7 +110,7 @@ final class SwarmPages {
             return answer(.error(.invalid))
         }
         guard let document = host.document else { return answer(.error(.noAddress)) }
-        pages.see(host, document)
+        pages.see(host)
         let ask = Asked(method, params, parts, host, document, answer: answer)
         asked[document.navigation, default: []].append(ask)
         ask.timer = Task { [weak ask] in

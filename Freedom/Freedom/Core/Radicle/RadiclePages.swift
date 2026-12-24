@@ -81,7 +81,7 @@ final class RadiclePages {
 
     func request(_ method: String, _ params: JSONValue, from host: any PageHost) async -> PageAnswer {
         guard let document = host.document, !document.key.isEmpty else { return .error(.noAddress) }
-        pages.see(host, document)
+        pages.see(host)
         do {
             return .result(try await serve(Asked(method: method, params: params, document: document, host: host)))
         } catch let refusal as PageRefusal {
