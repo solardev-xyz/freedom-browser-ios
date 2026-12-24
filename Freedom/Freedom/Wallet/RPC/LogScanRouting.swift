@@ -60,6 +60,7 @@ final class LogRangeMemory {
         var coolUntil: Date = .distantPast
         /// The smallest span the endpoint refused for its width: by a range
         /// limit, or as a bad request. A timeout or a throttle is neither.
+        /// Refusing a wider one later doesn't confirm it.
         var tooWideFrom: Int?
         var tooWideUntil: Date = .distantPast
     }
@@ -76,6 +77,7 @@ final class LogRangeMemory {
     static let quorumRounds = 2
 
     private var entries: [String: Entry] = [:]
+    private var disputedUntil: [Int: Date] = [:]
     private let clock: () -> Date
 
     init(clock: @escaping () -> Date = Date.init) {
@@ -114,6 +116,17 @@ final class LogRangeMemory {
         return span >= from
     }
 
+    /// Two endpoints have answered a scan differently. One of them is wrong,
+    /// and nothing says which: for a while no scan of the chain rests on one
+    /// answer, also once the other endpoint refuses the span.
+    func noteDispute(chainID: Int) {
+        disputedUntil[chainID] = clock().addingTimeInterval(Self.capTTL)
+    }
+
+    func isDisputed(chainID: Int) -> Bool {
+        disputedUntil[chainID].map { $0 > clock() } ?? false
+    }
+
     /// An answer ends a cooldown, and an answer at or above an expired
     /// cap clears it: the provider raised its limit.
     func noteAnswer(chainID: Int, url: URL, span: Int) {
@@ -144,8 +157,8 @@ final class LogRangeMemory {
             // dRPC's free plan above 100 blocks.
             tooWideFrom = range.span
         }
-        if let tooWideFrom {
-            entry.tooWideFrom = entry.tooWideUntil > now ? min(entry.tooWideFrom ?? .max, tooWideFrom) : tooWideFrom
+        if let tooWideFrom, entry.tooWideUntil <= now || tooWideFrom <= entry.tooWideFrom ?? .max {
+            entry.tooWideFrom = tooWideFrom
             entry.tooWideUntil = now.addingTimeInterval(Self.capTTL)
         }
         if refusedFrom == nil, !clientTimeout, rank >= .timeout {

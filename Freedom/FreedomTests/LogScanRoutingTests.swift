@@ -217,6 +217,30 @@ final class LogScanRoutingTests: XCTestCase {
         }
     }
 
+    /// Also where the one that lists the transfer then refuses the span, in
+    /// the second round or in the next scan. After a while the refusals count.
+    func testADisagreementIsRemembered() async throws {
+        let from = transfers[1].block - 100, scan = scanRequest(from: from, to: from + 4_999)
+        bundle.chainStore.updateRPCURLs(forChainID: gnosis, ["a", "b", "c", "d"].map { "https://\($0).example" })
+        transport.respond = { [unowned self] host, _, _ in
+            switch host {
+            case "a.example": .success(result([Any]()))
+            case "b.example" where transport.hits(host) == 1: .success(result([rpcLog(transfers[1])]))
+            case "b.example": .failure(RPCError.httpStatus(400))
+            default: .success(rpcError(-32701, "exceed maximum block range: 100"))
+            }
+        }
+        for _ in 0..<2 {
+            let response = try await serve(scan)
+            XCTAssertNil(response["result"], "\(response)")
+        }
+        XCTAssertGreaterThan(transport.hits("b.example"), 1)
+        pass(LogRangeMemory.capTTL + 1)
+        _ = try await serve(scan)
+        let later = try await serve(scan)
+        XCTAssertNotNil(later["result"], "\(later)")
+    }
+
     /// Whatever the user set: three answers wanted and the third missing,
     /// or "Direct RPC" read first. The one that lists the transfer answers
     /// last, and the one that is down is out of the pool the second time.
@@ -359,6 +383,46 @@ final class LogScanRoutingTests: XCTestCase {
                 XCTAssertNil(response["result"], "\(other): \(response)")
             }
         }
+    }
+
+    /// A provider that refuses more than it did before may serve what it
+    /// refused then.
+    func testAWiderRefusalDoesNotRenewANarrowerOne() async throws {
+        let url = try XCTUnwrap(URL(string: "https://a.example")), memory = LogRangeMemory(clock: { [unowned self] in now })
+        func refuses(_ span: Int) -> Bool { memory.refuses(chainID: gnosis, url: url, span: span) }
+        func refuse(_ span: Int) throws {
+            let params: [Any] = [["fromBlock": LogScanRange.hex(1), "toBlock": LogScanRange.hex(span)]]
+            let options = AntChainBridge.logScanOptions(params: params)
+            let range = try XCTUnwrap(LogScanRange(
+                method: "eth_getLogs", params: params, capOf: try XCTUnwrap(options.rangeCapOf), rank: options.rankError ?? { _ in .hint }
+            ))
+            memory.noteFailure(chainID: gnosis, url: url, range: range, error: RPCError.httpStatus(400))
+        }
+        try refuse(40_000)
+        now += LogRangeMemory.capTTL - 10
+        try refuse(80_000)
+        XCTAssertTrue(refuses(40_000))
+        now += 20
+        XCTAssertFalse(refuses(40_000))
+        // The same again, or less, does.
+        try refuse(40_000)
+        now += LogRangeMemory.capTTL - 10
+        try refuse(30_000)
+        now += 20
+        XCTAssertTrue(refuses(30_000))
+        XCTAssertFalse(refuses(29_999))
+    }
+
+    /// One that finds a scan too wide still answers everything else.
+    func testAWideScanTakesNobodyOffTheOtherReads() async throws {
+        bundle.registry.policyOverrides[gnosis] = ChainAccessPolicy(
+            readOrder: [.quorum, .direct], broadcastOrder: [.direct], quorumK: 3, quorumM: 3
+        )
+        publicEndpoints(logs: transfers)
+        _ = try await serve(scanRequest(from: deployBlock, to: head))
+        transport.respond = { [unowned self] _, _, _ in .success(result("0x1")) }
+        let read = try await router.request(chainID: gnosis, method: "eth_blockNumber", params: [])
+        XCTAssertEqual(read.source, .quorum)
     }
 
     /// A span the quorum served once, before a provider lowered its limit.

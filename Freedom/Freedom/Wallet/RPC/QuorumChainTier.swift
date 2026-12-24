@@ -40,6 +40,15 @@ enum QuorumOutcome {
     /// A range-capped log scan no quorum can serve: the range limit the
     /// caller narrows to, which ends the walk.
     case refused(WalletRPC.Error)
+
+    /// Whether two members answered differently.
+    var isDisputed: Bool {
+        switch self {
+        case .agreed(_, let trust): !trust.dissented.isEmpty
+        case .failed(_, _, let fallback, _, _): fallback.map { !$0.dissentedURLs.isEmpty } ?? false
+        case .refused: false
+        }
+    }
 }
 
 /// One leg's result as the router's transport reports it.

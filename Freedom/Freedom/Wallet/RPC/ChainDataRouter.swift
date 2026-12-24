@@ -737,7 +737,9 @@ final class ChainDataRouter {
     private func callEndpoint(
         _ url: URL, body: Data, timeout: TimeInterval, chainID: Int, rejectNull: Bool, logRange: LogScanRange?
     ) async -> QuorumLegResult {
-        var result = await callEndpoint(url, body: body, timeout: timeout, chainID: chainID, rejectNull: rejectNull)
+        var result = await callEndpoint(
+            url, body: body, timeout: timeout, chainID: chainID, rejectNull: rejectNull, isScan: logRange != nil
+        )
         guard let logRange else { return result }
         if case .answer(.deterministic(let refusal)) = result, logRange.capOf(refusal) != nil {
             result = .error(refusal, kind: nil)
@@ -756,9 +758,10 @@ final class ChainDataRouter {
     /// One endpoint, one request: transport and malformed failures
     /// quarantine the URL, a JSON-RPC error envelope does not, a
     /// deterministic error is an answer. Shared by the direct tier and
-    /// every quorum leg.
+    /// every quorum leg. A scan refused as a bad request (dRPC's free plan,
+    /// for its width) says nothing against the endpoint's other answers.
     func callEndpoint(
-        _ url: URL, body: Data, timeout: TimeInterval, chainID: Int, rejectNull: Bool
+        _ url: URL, body: Data, timeout: TimeInterval, chainID: Int, rejectNull: Bool, isScan: Bool = false
     ) async -> QuorumLegResult {
         let data: Data
         do {
@@ -769,6 +772,7 @@ final class ChainDataRouter {
             if error is CancellationError || (error as? URLError)?.code == .cancelled {
                 return .error(CancellationError(), kind: nil)
             }
+            if case RPCError.httpStatus(400) = error, isScan { return .error(error, kind: nil) }
             registry.markFailure(url: url, chainID: chainID)
             return .error(error, kind: (error as? URLError)?.code == .timedOut ? .timeout : nil)
         }
@@ -891,6 +895,7 @@ final class ChainDataRouter {
                 chainID: chainID, method: method, params: params, policy: policy, options: options,
                 wait: wait, allowDirectFallback: allowDirectFallback, urls: urls, logRange: range
             )
+            if outcome.isDisputed { logRanges.noteDispute(chainID: chainID) }
             guard case .failed(let reason, let kind, let answer, _, let errors) = outcome else { return outcome }
             asked += urls.filter { !asked.contains($0) }
             fallback = answer ?? fallback
@@ -908,9 +913,10 @@ final class ChainDataRouter {
     /// One endpoint's word settles a scan only where every other one of the
     /// chain has refused so wide a span. One that is down, slow, throttled
     /// or not asked yet might say otherwise, so it is waited for; the scan
-    /// goes on in narrower spans that two can serve.
+    /// goes on in narrower spans that two can serve. So it does where two
+    /// have just answered differently.
     private func onlyOneServes(_ range: LogScanRange, chainID: Int) -> Bool {
-        registry.configuredRPCURLs(forChainID: chainID).filter {
+        !logRanges.isDisputed(chainID: chainID) && registry.configuredRPCURLs(forChainID: chainID).filter {
             !logRanges.refuses(chainID: chainID, url: $0, span: range.span)
         }.count <= 1
     }
