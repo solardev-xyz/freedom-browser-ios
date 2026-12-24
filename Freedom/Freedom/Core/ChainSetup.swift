@@ -44,6 +44,8 @@ nonisolated struct ChainSetup: Equatable, Sendable {
 final class Derived<Value> {
     private let work: () -> Value
     private var value: Value?
+    /// One of the settings is about to change.
+    var onChange: (() -> Void)?
 
     init(_ work: @escaping () -> Value) { self.work = work }
 
@@ -51,7 +53,10 @@ final class Derived<Value> {
         if let value { return value }
         let value = withObservationTracking(work) { [weak self] in
             // It is about to change, here on the main actor.
-            MainActor.assumeIsolated { self?.value = nil }
+            MainActor.assumeIsolated {
+                self?.value = nil
+                self?.onChange?()
+            }
         }
         self.value = value
         return value

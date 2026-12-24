@@ -9,7 +9,7 @@ private let log = Logger(subsystem: "com.browser.Freedom", category: "WalletTran
 /// Persistent ledger of every transaction the wallet broadcast — the
 /// iOS half of desktop's payment history (`payment-history.js` +
 /// `tx-recorder.js`), minus x402 receipts. `TransactionService.send`
-/// appends a pending row the moment the broadcast returns a hash and
+/// appends a pending row once a transaction was sent, or may have been, and
 /// hands it to `track`, which follows the receipt in the background; a
 /// row still pending at the next launch is re-polled once by
 /// `repollPending`. Writes are best-effort: a store failure never fails
@@ -74,11 +74,11 @@ final class WalletTransactionHistoryStore {
     }
 
     /// Apply a receipt (or its absence) to a pending row. Returns true
-    /// when the row reached a final status.
+    /// when the row reached a final status: the receipt has to say so.
     @discardableResult
     func apply(_ receipt: WalletRPC.TransactionReceipt?, to row: WalletTransactionRecord) -> Bool {
-        guard row.status == .pending, let receipt else { return false }
-        if receipt.succeeded {
+        guard row.status == .pending, let receipt, let hasSucceeded = receipt.hasSucceeded else { return false }
+        if hasSucceeded {
             markConfirmed(row, receipt: receipt)
         } else {
             markFailed(row, receipt: receipt, reason: "Reverted on chain")

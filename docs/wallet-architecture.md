@@ -272,7 +272,7 @@ Injected via `WKUserScript(source:, injectionTime: .atDocumentStart, forMainFram
 | `personal_sign` | **user** | ApproveSignSheet |
 | `eth_signTypedData_v4` | **user** | ApproveSignSheet (typed-data render) |
 | `eth_sendTransaction` | **user** | ApproveTxSheet (or matching `AutoApproveRule`, §7) |
-| `eth_call`, `eth_getBalance`, `eth_blockNumber`, `eth_getTransactionCount`, `eth_estimateGas`, `eth_feeHistory`, `eth_sendRawTransaction`, `eth_getTransactionReceipt`, `eth_getTransactionByHash`, `eth_getLogs`, `eth_getBlockByNumber`, `eth_gasPrice` | no | `ChainReading` (§9), **not** a dapp-supplied URL |
+| `eth_call`, `eth_getBalance`, `eth_blockNumber`, `eth_getTransactionCount`, `eth_estimateGas`, `eth_feeHistory`, `eth_sendRawTransaction`, `eth_getTransactionReceipt`, `eth_getTransactionByHash`, `eth_getLogs`, `eth_getBlockByNumber`, `eth_gasPrice` | no | `ChainAccess` (§9), **not** a dapp-supplied URL |
 | `wallet_addEthereumChain` | **refused** | v1 ships a fixed `ChainRegistry`. Respond with error `4200 "Method not supported"`. Per-origin chain installs have a large trust/RPC-validation surface for little early value; matches desktop. |
 | `eth_sign`, `eth_signTransaction` | **refused** | footgun methods; never implement |
 | unknown | **refused** | respond with `{code: 4200, message: "Method not supported"}` |
@@ -323,7 +323,7 @@ Three sheets, shared visual language:
 
 **freedom-core does the reading** ([chain-data.md](chain-data.md)): the chain's order of sources (Myotis, Colibri, RPC quorum, direct on Ethereum and Gnosis; quorum, direct elsewhere) with provenance on every answer. `WalletRPC` is the typed façade. A page's reads (the dapp bridge, onchain apps) give a slow source two seconds, then the next is asked.
 
-`eth_sendRawTransaction` goes through `TransactionSender`: Myotis over devp2p first where it can, then one direct endpoint at a time. An uncertain outcome is terminal and never re-broadcast (`TransactionSender.Uncertain`). The fee quote takes gas price and header from one source, and the floor under it comes from the latest block's own base fee.
+**freedom-core sends too** (`ChainAccess.send`): Myotis over devp2p first where it can, then one direct endpoint at a time. An outcome nobody knows is no failure: the transaction keeps its nonce and its place in the history, and the wallet says "Maybe sent". The fee quote takes gas price and header from one source, and the floor under it comes from the latest block's own base fee.
 
 - **Names** ([ens-resolution.md](ens-resolution.md)): freedom-core resolves a recipient's name and looks up the name of an address, both with CCIP-Read. An address's name counts only if that name leads back to it (ENSIP-1). `AddressNameLabel` shows how far each can be trusted.
 

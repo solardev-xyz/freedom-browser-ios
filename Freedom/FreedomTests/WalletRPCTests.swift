@@ -43,7 +43,7 @@ final class WalletRPCTests: XCTestCase {
         XCTAssertNil(pending)
         let mined = try await stack.rpc.getTransactionReceipt(hash: "0xaa", on: .gnosis)
         XCTAssertEqual(mined?.blockNumber, "0x2a")
-        XCTAssertEqual(mined?.succeeded, true)
+        XCTAssertEqual(mined?.hasSucceeded, true)
     }
 
     func testAnAnswerOfAnotherKindIsNone() async throws {

@@ -2,14 +2,16 @@ import BigInt
 import CoreKit
 import Foundation
 import OSLog
+import web3
 
 private let log = Logger(subsystem: "com.browser.Freedom", category: "ChainData")
 
-/// Chain data through the engine (freedom-core design 0005). It is told how
-/// each chain is set up before it is asked, and a read that a change has
-/// overtaken is sent again once.
+/// Chains through the engine (freedom-core design 0005). It is told how each
+/// is set up before it is asked, and of a change while it is at work. A read
+/// that a change has overtaken is made again once. A transaction is never
+/// sent again.
 @MainActor
-final class CoreChain: ChainReading {
+final class CoreChain: ChainAccess {
     private let runtime: CoreRuntime
     private let setups: Derived<[ChainSetup]>
     private let myotis: any LightClient
@@ -36,6 +38,13 @@ final class CoreChain: ChainReading {
         self.setups = setups
         self.myotis = myotis
         self.deadline = deadline
+        // A read under way mustn't go on to a server that was just taken out.
+        setups.onChange = { [weak self] in
+            Task { [weak self] in
+                guard let self, let told else { return }
+                try? await told.telling.settle { self.due(for: told) }
+            }
+        }
     }
 
     // MARK: - Telling
@@ -97,14 +106,20 @@ final class CoreChain: ChainReading {
     /// its tip, and so as wrong as that price. The latest block has the one
     /// that counts.
     func fees(chainID: Int) async throws -> ChainFees {
-        async let block = try? read(
-            ChainAsk(chainID: chainID, method: "eth_getBlockByNumber", params: ["latest", false])
-        ).value(as: FeeBlock.self)
-        let (reply, _) = try await reply(to: "chain.fee_quote", ChainParams(chain_id: chainID), chainID, within: deadline)
-        func amount(_ name: String) -> BigUInt? { (try? reply.read(name) as String).flatMap { BigUInt($0) } }
-        guard let price = amount("effectiveGasPrice") else { throw ChainFailure.unreadable }
-        let baseFee = await block?.baseFeePerGas.flatMap(Hex.bigUInt)
-        return ChainFees(gasPrice: price, baseFee: baseFee ?? amount("baseFee"))
+        let latest = ReadParams(ChainAsk(chainID: chainID, method: "eth_getBlockByNumber", params: ["latest", false]))
+        for _ in 0..<2 {
+            async let answer = try? reply(to: "chain.request", latest, chainID, within: deadline).0
+            let quote = try await reply(to: "chain.fee_quote", ChainParams(chain_id: chainID), chainID, within: deadline).0
+            func amount(_ name: String) -> BigUInt? { (try? quote.read(name) as String).flatMap { BigUInt($0) } }
+            func generation(_ reply: CoreMembers) -> Int? { try? reply.read("generation") }
+            guard let price = amount("effectiveGasPrice") else { throw ChainFailure.unreadable }
+            let block = await answer
+            // A price and a block from different settings are no pair.
+            if let block, generation(block) != generation(quote) { continue }
+            let baseFee = (try? block?.read("result", as: FeeBlock.self))?.baseFeePerGas.flatMap(Hex.bigUInt)
+            return ChainFees(gasPrice: price, baseFee: baseFee ?? amount("baseFee"))
+        }
+        throw ChainFailure.unsettled
     }
 
     func document(of app: OnchainAppRef) async throws -> ChainDocument {
@@ -118,6 +133,46 @@ final class CoreChain: ChainReading {
               let standing = try? reply.read("class", as: ChainDocument.Standing.self),
               let trust = try? reply.read("trust", as: Wire.Trust.self) else { throw ChainFailure.unreadable }
         return ChainDocument(html: html, hash: hash, standing: standing, trust: ENSTrust(trust, host: endpoints.host))
+    }
+
+    /// What it has begun it ends, whoever still waits: the wallet has to
+    /// know what became of a transaction.
+    func send(_ transaction: String, chainID: Int) async throws -> SentTransaction {
+        guard let bytes = transaction.web3.hexData, !bytes.isEmpty else {
+            throw ChainFailure(message: "Not a transaction", code: -32602)
+        }
+        let hash = bytes.web3.keccak256.web3.hexString
+        try Task.checkCancellation()
+        return try await Task { try await broadcast(transaction, hash, chainID) }.value
+    }
+
+    private func broadcast(_ transaction: String, _ hash: String, _ chain: Int) async throws -> SentTransaction {
+        let end = ContinuousClock.now + deadline
+        do {
+            let run = try await Task { try await runtime.run() }.value(by: end)
+            let told = told(for: run)
+            try await told.telling.settle(by: end) { due(for: told) }
+            let left = Int(ContinuousClock.now.duration(to: end) / .milliseconds(1))
+            guard left > 0 else { throw CoreTimeout() }
+            let isCertain: Bool
+            do {
+                let sent: Sent = try await run.session.request(
+                    "chain.broadcast", Timed(params: SendParams(chain_id: chain, raw: transaction), deadline_ms: left),
+                    as: .shell, deadline: .session(left)
+                )
+                isCertain = sent.outcome == "sent"
+                log.info("[chain-data] \(sent.outcome, privacy: .public) on chain \(chain) via \(sent.source, privacy: .public)")
+            } catch let error where !(error is CoreError) {
+                // The engine didn't get to say.
+                isCertain = false
+                log.error("[chain-data] nobody knows what became of a transaction on chain \(chain): \(String(describing: error))")
+            }
+            return SentTransaction(hash: hash, isCertain: isCertain)
+        } catch {
+            let failure = ChainFailure(error)
+            log.info("[chain-data] not sent on chain \(chain): \(failure.message)")
+            throw failure
+        }
     }
 
     private func reply(
@@ -159,10 +214,11 @@ final class CoreChain: ChainReading {
             }
             // A change made meanwhile may have been too late for it.
             try await told.telling.settle(by: end) { due(for: told) }
-            var isOvertaken = (generation ?? 0) < endpoints.generation(ofChain: chain)
+            guard endpoints.generation(ofChain: chain) != nil else { throw ChainFailure(message: "There is no such chain") }
+            var isOvertaken = !endpoints.isCurrent(generation ?? 0, ofChain: chain)
             if case .failure(let error) = answer, error.code == "reconfigured" { isOvertaken = true }
             guard isOvertaken else { return (try answer.get(), endpoints) }
-            guard !wasOvertaken else { throw ChainFailure(message: "The chain's settings kept changing") }
+            guard !wasOvertaken else { throw ChainFailure.unsettled }
             wasOvertaken = true
         }
     }
@@ -243,6 +299,14 @@ nonisolated private struct Availability: Encodable, Sendable {
 }
 
 nonisolated private struct ChainParams: Encodable, Sendable { let chain_id: Int }
+
+nonisolated private struct SendParams: Encodable, Sendable {
+    let chain_id: Int
+    let raw: String
+}
+
+/// `sent`, or `uncertain`. Anything else is an error.
+nonisolated private struct Sent: Decodable, Sendable { let source, outcome: String }
 
 nonisolated private struct FeeBlock: Decodable, Sendable { let baseFeePerGas: String? }
 

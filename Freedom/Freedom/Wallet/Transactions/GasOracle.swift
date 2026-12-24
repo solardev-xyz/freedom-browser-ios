@@ -29,7 +29,7 @@ struct GasOracle {
         }
     }
 
-    let chains: any ChainReading
+    let chains: any ChainAccess
 
     /// ×1.25 headroom over the latest base fee.
     private static let headroomNumerator = BigUInt(125)

@@ -31,12 +31,10 @@ final class AntChainBridge {
     static let maxResponseBytes = 16 * 1024 * 1024
     nonisolated static let maxErrorMessage = 500
 
-    private let chains: any ChainReading
-    private let sender: TransactionSender
+    private let chains: any ChainAccess
 
-    init(chains: any ChainReading, sender: TransactionSender) {
+    init(chains: any ChainAccess) {
         self.chains = chains
-        self.sender = sender
     }
 
     /// The closure `SwarmNode.chainTransport` takes. Blocks the calling
@@ -94,8 +92,9 @@ final class AntChainBridge {
                       SignedTransactionInspector.chainID(rawTransaction: transaction) == Self.chainID else {
                     return Self.reply(request.id, ErrorReply(code: -32602, message: "Expected a signed Gnosis transaction"))
                 }
-                let hash = try await sender.send(transaction, onChain: Self.chainID)
-                (result, source) = (Data("\"\(hash)\"".utf8), "broadcast")
+                let sent = try await chains.send(transaction, chainID: Self.chainID)
+                guard sent.isCertain else { return Self.reply(request.id, Self.uncertain) }
+                (result, source) = (Data("\"\(sent.hash)\"".utf8), "broadcast")
             case _ where Self.readMethods.contains(method):
                 let answer = try await chains.read(Self.ask(method, request.params))
                 (result, source) = (answer.json, answer.source.rawValue)
@@ -160,14 +159,16 @@ final class AntChainBridge {
         var data: String?
     }
 
+    /// Ant looks for the transaction then, and doesn't make another one.
+    private static let uncertain = ErrorReply(
+        code: -32002, message: "Broadcast outcome uncertain; reconcile the signed transaction"
+    )
+
     /// The JSON-RPC error ant receives for a failed request. Codes survive
     /// except `-32000`, which on the FFI transport means "can't serve, replay
     /// against the pinned URL" and is therefore never emitted for a genuine
     /// failure.
     nonisolated static func errorReply(method: String, error: Swift.Error) -> ErrorReply {
-        if error is TransactionSender.Uncertain {
-            return ErrorReply(code: -32002, message: "Broadcast outcome uncertain; reconcile the signed transaction")
-        }
         let failure = error as? ChainFailure ?? ChainFailure(message: "")
         let code = failure.code ?? -32002
         var detail = sanitize(failure.message)

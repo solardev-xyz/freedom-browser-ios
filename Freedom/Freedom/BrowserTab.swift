@@ -2398,7 +2398,7 @@ enum ENSErrorFormatting {
         case OnchainAppError.unreachable:
             return "Couldn't reach any RPC endpoint for this chain to fetch the app."
         case OnchainAppError.notAnApp(let detail):
-            return "The contract did not return a valid ERC-8244 html() document on this chain (\(detail))."
+            return "No page (ERC-8244) came back for this contract on this chain: \(detail)."
         case OnchainAppError.tooLarge:
             return "The app's html() document exceeds Freedom's 8 MiB limit."
         case OnchainAppError.timedOut:

@@ -2,6 +2,9 @@ import Colibri
 import CoreKit
 import Foundation
 import MyotisKit
+import OSLog
+
+private let log = Logger(subsystem: "com.browser.Freedom", category: "ChainData")
 
 /// The light client, as the engine uses it.
 @MainActor
@@ -54,8 +57,13 @@ final class CoreShell {
                 // Chain data's requests have one generation, names' several.
                 if let generation = ask.generation, let limit = ask.max_bytes {
                     guard let server, case .chain(let chain) = server.purpose,
-                          generation >= endpoints.generation(ofChain: chain) else { return NotSent() }
-                    return try await http.once(server.url, ask.body, upTo: limit)
+                          endpoints.isCurrent(generation, ofChain: chain) else { return NotSent() }
+                    do {
+                        return try await http.once(server.url, ask.body, upTo: limit)
+                    } catch is CoreHTTP.NotReached where ask.body.contains(#""eth_sendRawTransaction""#) {
+                        // What nobody has seen, nobody passes on.
+                        return NotSent()
+                    }
                 }
                 guard endpoints.isCurrent(ask.generations, in: \.ens), let server, server.purpose == .names else {
                     throw CoreRefusal.staleGeneration
@@ -119,13 +127,13 @@ final class CoreShell {
         guard let chain = ask.chain_id, let chainId = UInt64(exactly: chain), let generation = ask.generation else {
             throw CoreRefusal.refused
         }
-        // One the app hasn't seen yet is newer, never stale.
-        guard generation >= endpoints.generation(ofChain: chain) else { return NotSent() }
+        guard endpoints.isCurrent(generation, ofChain: chain) else { return NotSent() }
         if ask.colibri == "request" {
             guard let method = ask.method, let params = members["params"] else { throw CoreRefusal.refused }
             return try await prove(method, String(decoding: params, as: UTF8.self), onChain: chain)
         }
         guard let kind = ask.myotis else { throw CoreRefusal.refused }
+        if kind == "broadcast" { return await send(try members.read("raw"), onChain: chainId) }
         guard let read = try MyotisRead(kind, members) else { return Unread.error }
         guard myotis.isReady(chainId: chainId) else { return Unread.not_ready }
         guard lightClientSlots.take() else { return Unread.busy }
@@ -133,6 +141,24 @@ final class CoreShell {
         let answer = await myotis.read(chainId: chainId, read)
         guard myotis.isReady(chainId: chainId) else { return Unread.state_changed }
         return answer.flatMap(CoreJSON.init(myotis:)) ?? Unread.error
+    }
+
+    /// The light client tells its peers. It isn't asked twice, and nobody
+    /// else is unless it surely told none.
+    private func send(_ transaction: String, onChain chainId: UInt64) async -> any Encodable & Sendable {
+        guard myotis.isReady(chainId: chainId) else { return Unread.not_ready }
+        guard !Task.isCancelled, lightClientSlots.take() else { return NotSent() }
+        defer { lightClientSlots.give() }
+        switch await myotis.sendRawTransaction(chainId: chainId, rawHex: transaction) {
+        case .sent(let hash): return Told(hash: hash)
+        // The code is the engine's own unless it is another.
+        case .refused(let code, let reason):
+            return Rejected(rejected: .init(reason: reason, code: code == -32602 ? code : nil))
+        case .notRunning: return Unread.not_running
+        case .uncertain(let reason):
+            log.error("[chain-data] the light client can't say what became of a transaction: \(reason, privacy: .public)")
+            return Uncertain()
+        }
     }
 
     private func prove(
@@ -216,9 +242,22 @@ nonisolated private struct Reverted: Encodable {
     let revert: Revert
 }
 
+/// A transaction that the light client has told its peers about.
+nonisolated private struct Told: Encodable { let hash: String }
+
+/// One that it won't, whoever asks.
+nonisolated private struct Rejected: Encodable {
+    struct Why: Encodable { let reason: String; let code: Int? }
+
+    let rejected: Why
+}
+
+/// It may have told them.
+nonisolated private struct Uncertain: Encodable { let uncertain = true }
+
 /// Why there is no verified answer. The names are the engine's.
 nonisolated private enum Unread: String, Encodable {
-    case not_ready, state_changed, busy, capacity, error
+    case not_running, not_ready, state_changed, busy, capacity, error
 
     private enum Keys: CodingKey { case failure }
 

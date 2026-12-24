@@ -392,7 +392,7 @@ final class EthereumBridge: NSObject, WKScriptMessageHandler {
         chain: Chain
     ) async {
         do {
-            let hash = try await transactionService.send(
+            let sent = try await transactionService.send(
                 to: decoded.to,
                 valueWei: decoded.valueWei,
                 data: decoded.data,
@@ -404,7 +404,9 @@ final class EthereumBridge: NSObject, WKScriptMessageHandler {
                 )
             )
             permissionStore.touchLastUsed(origin: origin.key)
-            reply(id: id, result: hash)
+            // Also when it only may have been sent: with an error, the page
+            // would offer to send it again.
+            reply(id: id, result: sent.hash)
         } catch {
             reply(id: id, error: .init(code: RPCRouter.ErrorPayload.Code.internalError, message: "Broadcast failed: \(error.localizedDescription)"))
         }

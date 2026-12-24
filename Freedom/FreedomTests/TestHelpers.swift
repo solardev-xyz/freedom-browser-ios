@@ -3,6 +3,7 @@ import Foundation
 import MyotisKit
 import SwiftData
 import UIKit
+import web3
 import WebKit
 @testable import Freedom
 
@@ -16,8 +17,8 @@ func inMemoryContainer(for models: any PersistentModel.Type...) throws -> ModelC
 }
 
 /// The app's chains, and a wallet on them that reaches no network: a test
-/// scripts what `chains` reads, and `network` takes what is sent. Hold it on
-/// the test class, so the container outlives every fetch.
+/// scripts what `chains` answers. Hold it on the test class, so the container
+/// outlives every fetch.
 @MainActor
 final class ChainStackBundle {
     let container: ModelContainer
@@ -25,10 +26,7 @@ final class ChainStackBundle {
     let chainStore: ChainStore
     let chains = FakeChains()
     let light = ScriptedLightClient()
-    var network: StubHTTP.Server = { _, _ in nil }
-    private(set) lazy var rpc = WalletRPC(chains: chains, sender: TransactionSender(
-        chains: chainStore, settings: settings, myotis: light, http: StubHTTP.client(network)
-    ))
+    private(set) lazy var rpc = WalletRPC(chains: chains)
 
     init(settings: SettingsStore? = nil) throws {
         // A suite of its own: `UserDefaults.standard` is shared across the
@@ -42,13 +40,23 @@ final class ChainStackBundle {
 
 /// Chain data as a test makes it up.
 @MainActor
-final class FakeChains: ChainReading {
+final class FakeChains: ChainAccess {
     /// By method, one after the other. The last one stays.
     var answers: [String: [JSONValue]] = [:]
     var failures: [String: ChainFailure] = [:]
     var fee: Result<ChainFees, ChainFailure> = .failure(ChainFailure(message: "no fees"))
     var page: Result<ChainDocument, ChainFailure> = .failure(ChainFailure(message: "no page"))
+    /// What becomes of a transaction.
+    var sending: Result<Bool, ChainFailure> = .success(true)
     private(set) var asked: [ChainAsk] = []
+    private(set) var sent: [String] = []
+
+    func send(_ transaction: String, chainID _: Int) async throws -> SentTransaction {
+        sent.append(transaction)
+        return SentTransaction(
+            hash: transaction.web3.hexData!.web3.keccak256.web3.hexString, isCertain: try sending.get()
+        )
+    }
 
     func read(_ ask: ChainAsk) async throws -> ChainAnswer {
         asked.append(ask)

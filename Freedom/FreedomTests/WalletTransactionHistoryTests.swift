@@ -119,10 +119,25 @@ final class WalletTransactionHistoryTests: XCTestCase {
     func testReceiptDecodesFromRPCShape() throws {
         let json = #"{"status":"0x1","blockNumber":"0x2a","gasUsed":"0x5208","effectiveGasPrice":"0x1","logs":[]}"#
         let receipt = try JSONDecoder().decode(WalletRPC.TransactionReceipt.self, from: Data(json.utf8))
-        XCTAssertTrue(receipt.succeeded)
+        XCTAssertEqual(receipt.hasSucceeded, true)
         XCTAssertEqual(receipt.blockNumber, "0x2a")
-        let legacy = try JSONDecoder().decode(WalletRPC.TransactionReceipt.self, from: Data(#"{"blockNumber":"0x1"}"#.utf8))
-        XCTAssertFalse(legacy.succeeded)
+    }
+
+    /// Only a receipt that says so ends a transaction.
+    func testAReceiptThatDoesNotSayHowItEnded() throws {
+        let row = store.record(txHash: "0xaa", chainID: 100, from: sender, context: native(1))
+        for json in [#"{"blockNumber":"0x1"}"#, #"{"blockNumber":"0x1","status":"0x"}"#, #"{"blockNumber":"0x1","status":"0x2"}"#,
+                     #"{"status":"0x0"}"#, #"{"blockNumber":null,"status":"0x1"}"#] {
+            let receipt = try JSONDecoder().decode(WalletRPC.TransactionReceipt.self, from: Data(json.utf8))
+            XCTAssertNil(receipt.hasSucceeded, json)
+            XCTAssertFalse(store.apply(receipt, to: row), json)
+            XCTAssertEqual(row.status, .pending)
+        }
+        let reverted = try JSONDecoder().decode(
+            WalletRPC.TransactionReceipt.self, from: Data(#"{"blockNumber":"0x1","status":"0x0"}"#.utf8)
+        )
+        XCTAssertTrue(store.apply(reverted, to: row))
+        XCTAssertEqual(row.status, .failed)
     }
 
     func testFormatting() {

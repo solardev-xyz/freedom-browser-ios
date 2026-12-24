@@ -1,14 +1,26 @@
 import BigInt
 import Foundation
 
-/// What the app reads from a chain, wherever it gets it.
+/// A chain, whoever answers for it.
 @MainActor
-protocol ChainReading: AnyObject {
+protocol ChainAccess: AnyObject {
     func read(_ ask: ChainAsk) async throws -> ChainAnswer
     /// What a transaction pays for gas now.
     func fees(chainID: Int) async throws -> ChainFees
     /// The web page a contract holds.
     func document(of app: OnchainAppRef) async throws -> ChainDocument
+    /// Sends a signed transaction. Throws a `ChainFailure` if it surely
+    /// wasn't sent, and is only cancelled before it has begun: then what
+    /// became of it has to be known.
+    func send(_ transaction: String, chainID: Int) async throws -> SentTransaction
+}
+
+/// A transaction that has left the app.
+nonisolated struct SentTransaction: Equatable, Sendable {
+    let hash: String
+    /// False when nobody can say whether it got anywhere. It may still go
+    /// through, so another one in its place could pay a second time.
+    let isCertain: Bool
 }
 
 /// One JSON-RPC read.
@@ -84,6 +96,7 @@ nonisolated struct ChainFailure: LocalizedError, Equatable {
     var isNoPage = false
 
     static let unreadable = ChainFailure(message: "The answer can't be read")
+    static let unsettled = ChainFailure(message: "The chain's settings kept changing")
 
     /// The account can't pay for the transaction.
     var isInsufficientFunds: Bool { message.localizedCaseInsensitiveContains("insufficient funds") }

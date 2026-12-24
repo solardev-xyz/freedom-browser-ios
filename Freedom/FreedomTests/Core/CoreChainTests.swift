@@ -22,7 +22,6 @@ final class CoreChainTests: XCTestCase {
     override func setUp() async throws {
         stack = try ChainStackBundle()
         light.isReady = false
-        stack.network = { [servers] in await servers.answer($0, $1) }
         profile = .temporaryDirectory.appending(path: "chain-\(UUID().uuidString)")
         let shell = CoreShell(
             settings: stack.settings, myotis: light, prover: prover,
@@ -180,19 +179,57 @@ final class CoreChainTests: XCTestCase {
         XCTAssertEqual(overtaken, "0x2b")
     }
 
+    /// Nobody else asks, and still the read goes on to no server that was
+    /// taken out meanwhile.
+    func testAServerThatWasTakenOutIsNotAsked() async throws {
+        use(["https://a.example", "https://b.example"])
+        let asked = expectation(description: "asked")
+        servers.whenAsked = { host in
+            guard host == "a.example" else { return }
+            asked.fulfill()
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+        servers["b.example"] = .result("0x2b")
+        servers["c.example"] = .result("0x2c")
+        async let answer = read()
+        await fulfillment(of: [asked], timeout: 10)
+        use(["https://c.example"])
+        let (value, _) = try await answer
+        XCTAssertEqual(value, "0x2c")
+        XCTAssertEqual(servers.asked.map(\.host), ["a.example", "c.example"])
+    }
+
+    func testAChainThatWasDeletedMeanwhile() async throws {
+        try stack.chainStore.addChain(
+            id: 55_555, displayName: "Mock", nativeName: "Mock", nativeSymbol: "M", nativeDecimals: 18,
+            explorerBase: "https://explorer.example", pollIntervalSeconds: 30, rpcURLs: ["https://a.example"]
+        )
+        servers["a.example"] = .result("0x2a")
+        let asked = expectation(description: "asked")
+        servers.whenAsked = { _ in
+            asked.fulfill()
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+        let late = Task { await failure(ChainAsk(chainID: 55_555, method: "eth_blockNumber")) }
+        await fulfillment(of: [asked], timeout: 10)
+        stack.chainStore.deleteChain(id: 55_555)
+        let end = await late.value
+        XCTAssertNotNil(end)
+        XCTAssertNil(end?.code)
+    }
+
     /// The engine isn't told again what it knows.
     func testOnlyChangesAreTold() async throws {
         use(["https://a.example"])
         servers["a.example"] = .result("0x01")
         _ = try await read()
         let endpoints = try await runtime.run().endpoints
-        let before = endpoints.generation(ofChain: 100)
-        XCTAssertGreaterThan(before, 0)
+        let before = try XCTUnwrap(endpoints.generation(ofChain: 100))
         _ = try await read()
         stack.chainStore.updateRPCURLs(forChainID: 1, ["https://main.example"])
         _ = try await read()
         XCTAssertEqual(endpoints.generation(ofChain: 100), before, "the other chain's change isn't its own")
-        XCTAssertGreaterThan(endpoints.generation(ofChain: 1), before)
+        XCTAssertGreaterThan(try XCTUnwrap(endpoints.generation(ofChain: 1)), before)
     }
 
     func testAReadEndsWithItsTime() async throws {
@@ -253,6 +290,32 @@ final class CoreChainTests: XCTestCase {
             fees = try await chain.fees(chainID: 100)
             XCTFail("\(fees)")
         } catch { XCTAssertTrue(error is ChainFailure) }
+    }
+
+    /// The price of one server and the block of another are no pair when the
+    /// settings changed in between.
+    func testFeesOfOneSetting() async throws {
+        use(["https://a.example"])
+        let price = expectation(description: "the old price was asked for")
+        servers.answers = { host, body in
+            switch body["method"] {
+            case "eth_gasPrice": .result(host == "a.example" ? "0x174876e800" : "0x77359400")
+            case "eth_getBlockByNumber": .result(["number": "0x1", "baseFeePerGas": host == "a.example" ? "0x174876e800" : "0x3b9aca00"])
+            case "eth_maxPriorityFeePerGas": .result("0x5f5e100")
+            default: nil
+            }
+        }
+        servers.whenAskedFor = { host, body in
+            guard host == "a.example", body["method"] == "eth_gasPrice" else { return }
+            try? await Task.sleep(for: .milliseconds(200))
+            price.fulfill()
+            try? await Task.sleep(for: .seconds(20))
+        }
+        async let fees = chain.fees(chainID: 100)
+        await fulfillment(of: [price], timeout: 10)
+        use(["https://b.example"])
+        let pair = try await fees
+        XCTAssertEqual(pair, ChainFees(gasPrice: 2_000_000_000, baseFee: 1_000_000_000))
     }
 
     // MARK: - A contract's page
@@ -326,7 +389,7 @@ final class CoreChainTests: XCTestCase {
     // MARK: - Swarm's log scans
 
     private func scan(_ filter: [String: Any] = ["fromBlock": "0x1", "toBlock": "0x100"]) async throws -> JSONValue? {
-        let bridge = AntChainBridge(chains: chain, sender: stack.rpc.sender)
+        let bridge = AntChainBridge(chains: chain)
         let request = try JSONSerialization.data(withJSONObject: [
             "jsonrpc": "2.0", "id": 1, "method": "eth_getLogs", "params": [filter],
         ] as [String: Any])
@@ -401,7 +464,7 @@ nonisolated private final class Servers: Sendable {
         var replies: [String: Reply] = [:]
         var asked: [Ask] = []
         var answers: (@Sendable (_ host: String, _ body: JSONValue) -> Reply?)?
-        var whenAsked: (@Sendable (_ host: String) async -> Void)?
+        var whenAsked: (@Sendable (_ host: String, _ body: JSONValue) async -> Void)?
     }
 
     private let state = Mutex(State())
@@ -418,6 +481,10 @@ nonisolated private final class Servers: Sendable {
     }
     var whenAsked: (@Sendable (String) async -> Void)? {
         get { nil }
+        set { whenAskedFor = newValue.map { then in { host, _ in await then(host) } } }
+    }
+    var whenAskedFor: (@Sendable (String, JSONValue) async -> Void)? {
+        get { nil }
         set { state.withLock { $0.whenAsked = newValue } }
     }
 
@@ -427,7 +494,7 @@ nonisolated private final class Servers: Sendable {
             $0.asked.append(Ask(host: host, body: body))
             return ($0.answers?(host, body) ?? $0.replies[host], $0.whenAsked)
         }
-        await whenAsked?(host)
+        await whenAsked?(host, body)
         guard let reply else { return nil }
         var answer: [String: JSONValue] = ["jsonrpc": "2.0", "id": body["id"] ?? .null]
         switch reply {

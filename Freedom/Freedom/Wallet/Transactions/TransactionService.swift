@@ -4,7 +4,7 @@ import web3
 
 /// Orchestrates build → sign → broadcast → confirm for a native-token
 /// transfer. Pulls nonce from `NonceTracker`, fee from `GasOracle`, signs
-/// via Argent's `EthereumAccount`, broadcasts + polls through `WalletRPC`.
+/// via Argent's `EthereumAccount`, sends + polls through `WalletRPC`.
 ///
 /// Legacy (pre-EIP-1559) tx shape only in v1 — see `GasOracle.swift` for
 /// the rationale.
@@ -143,9 +143,11 @@ final class TransactionService {
         )
     }
 
-    /// Build → sign → broadcast. Caller pre-committed to `quote`. Returns
-    /// the tx hash on success; on broadcast failure the nonce is
-    /// invalidated so the next `prepare` re-fetches from chain.
+    /// Build → sign → broadcast. Caller pre-committed to `quote`. A
+    /// transaction that may have been sent is kept like one that was: its
+    /// nonce is taken, and its receipt is waited for. If it surely wasn't
+    /// sent, this throws, and the next `prepare` asks the chain for the
+    /// nonce again.
     func send(
         to: EthereumAddress,
         valueWei: BigUInt,
@@ -153,7 +155,7 @@ final class TransactionService {
         quote: Quote,
         on chain: Chain,
         record context: WalletTransactionContext? = nil
-    ) async throws -> String {
+    ) async throws -> SentTransaction {
         let account = try vault.signingAccount()
 
         let tx = EthereumTransaction(
@@ -175,34 +177,32 @@ final class TransactionService {
         }
         guard let raw = signed.raw else { throw Error.broadcastMalformed }
 
+        let sent: SentTransaction
         do {
             // `raw.web3.hexString` already includes the `0x` prefix;
             // prepending another is how we shipped "0x0x..." as the RPC
             // param and got -32602 back. Don't.
-            let hash = try await rpc.sendRawTransaction(
-                rawHex: raw.web3.hexString,
-                on: chain
-            )
-            nonceTracker.markSent(address: quote.from.asString(), on: chain, usedNonce: quote.nonce)
-            if let context, let history {
-                // Best-effort ledger: the broadcast already happened.
-                let row = history.record(txHash: hash, chainID: chain.id, from: quote.from.asString(), context: context)
-                history.track(row, pollInterval: chain.pollInterval) { [rpc] hash, _ in
-                    try await rpc.getTransactionReceipt(hash: hash, on: chain)
-                }
-            }
-            return hash
+            sent = try await rpc.chains.send(raw.web3.hexString, chainID: chain.id)
         } catch {
             nonceTracker.invalidate(address: quote.from.asString(), on: chain)
             throw error
         }
+        nonceTracker.markSent(address: quote.from.asString(), on: chain, usedNonce: quote.nonce)
+        if let context, let history {
+            // Best-effort ledger: the broadcast already happened.
+            let row = history.record(txHash: sent.hash, chainID: chain.id, from: quote.from.asString(), context: context)
+            history.track(row, pollInterval: chain.pollInterval) { [rpc] hash, _ in
+                try await rpc.getTransactionReceipt(hash: hash, on: chain)
+            }
+        }
+        return sent
     }
 
-    /// Polls `eth_getTransactionByHash` until `blockNumber` is populated,
-    /// or the timeout elapses. Returns the confirming block number on
-    /// success. Respects `Task.isCancelled` so the caller can bail if
-    /// the view goes away. Poll interval defaults to the chain's block
-    /// time — polling faster than block production wastes RPCs.
+    /// Polls for the receipt until it says how the transaction ended, or
+    /// the timeout elapses. Returns the confirming block number on success.
+    /// Respects `Task.isCancelled` so the caller can bail if the view goes
+    /// away. Poll interval defaults to the chain's block time — polling
+    /// faster than block production wastes RPCs.
     func awaitConfirmation(
         hash: String,
         on chain: Chain,
@@ -214,11 +214,11 @@ final class TransactionService {
         while ContinuousClock.now < deadline {
             try Task.checkCancellation()
             // The receipt, not the transaction: a mined transaction
-            // has a block number whether it succeeded or reverted.
-            if let receipt = try await rpc.getTransactionReceipt(hash: hash, on: chain),
-               let blockHex = receipt.blockNumber,
-               let block = Hex.int(blockHex) {
-                guard receipt.succeeded else { throw Error.transactionReverted }
+            // has a block number whether it succeeded or reverted. A
+            // failed lookup says nothing about it, so the next one counts.
+            if let receipt = try? await rpc.getTransactionReceipt(hash: hash, on: chain),
+               let hasSucceeded = receipt.hasSucceeded, let block = receipt.blockNumber.flatMap(Hex.int) {
+                guard hasSucceeded else { throw Error.transactionReverted }
                 return block
             }
             try? await Task.sleep(for: interval)

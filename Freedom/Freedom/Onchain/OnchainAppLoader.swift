@@ -10,10 +10,10 @@ private let log = Logger(subsystem: "com.browser.Freedom", category: "OnchainApp
 /// must not run at all.
 @MainActor
 final class OnchainAppLoader {
-    private let chains: any ChainReading
+    private let chains: any ChainAccess
     private let chainStore: ChainStore
 
-    init(chains: any ChainReading, chainStore: ChainStore) {
+    init(chains: any ChainAccess, chainStore: ChainStore) {
         self.chains = chains
         self.chainStore = chainStore
     }
@@ -45,8 +45,8 @@ private extension OnchainAppError {
     init(_ failure: ChainFailure) {
         self = if failure.isTooLarge {
             .tooLarge
-        } else if failure.isNoPage || failure.code == 3 || failure.data != nil {
-            // A revert is the contract's answer: not an app.
+        } else if failure.isNoPage || failure.code == 3 {
+            // The contract refuses, if whoever said so last is right.
             .notAnApp(detail: failure.message)
         } else if failure.isTimeout {
             .timedOut

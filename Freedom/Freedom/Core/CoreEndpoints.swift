@@ -106,8 +106,14 @@ nonisolated final class CoreEndpoints: Sendable {
     }
 
     /// The number of a chain's settings: the engine counts them up with each
-    /// change. A chain it doesn't have is at 0.
-    func generation(ofChain id: Int) -> Int { state.withLock { $0.chainGenerations[id] ?? 0 } }
+    /// change. Nil for a chain it doesn't have, or doesn't have any more.
+    func generation(ofChain id: Int) -> Int? { state.withLock { $0.chainGenerations[id] } }
+
+    /// Whether something still counts that the engine asked for, or said,
+    /// under these settings. Newer ones than the app has seen do.
+    func isCurrent(_ generation: Int, ofChain id: Int) -> Bool {
+        self.generation(ofChain: id).map { generation >= $0 } ?? false
+    }
 
     func adopt(chains: [Int: Int]) { state.withLock { $0.chainGenerations = chains } }
 

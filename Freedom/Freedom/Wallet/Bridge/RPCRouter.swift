@@ -33,13 +33,13 @@ final class RPCRouter {
         }
     }
 
-    @ObservationIgnored private let chains: any ChainReading
+    @ObservationIgnored private let chains: any ChainAccess
     @ObservationIgnored private let permissionStore: PermissionStore
     private let activeChain: @MainActor () -> Chain
     private let pinnedChainSource: @MainActor () -> Chain?
 
     init(
-        chains: any ChainReading,
+        chains: any ChainAccess,
         permissionStore: PermissionStore,
         activeChain: @escaping @MainActor () -> Chain,
         pinnedChain: @escaping @MainActor () -> Chain? = { nil }

@@ -53,8 +53,14 @@ nonisolated struct CoreHTTP: Sendable {
     /// only.
     func once(_ server: URL, _ body: String, upTo limit: Int) async throws -> Reply {
         var url = server
-        for _ in 0..<12 {
-            let answer = try await exchange(.jsonRPC(body, to: url), upTo: limit) { (200..<300).contains($0) }
+        for attempt in 0..<12 {
+            let answer: Answer
+            do {
+                answer = try await exchange(.jsonRPC(body, to: url), upTo: limit) { (200..<300).contains($0) }
+            } catch is NotReached where attempt > 0 {
+                // The one that sent it on has seen it.
+                throw CoreRefusal.network
+            }
             guard let target = try redirect(answer, from: url, of: server) else { return answer.reply }
             url = target
         }

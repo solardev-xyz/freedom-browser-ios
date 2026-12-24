@@ -8,18 +8,26 @@ Everything the app reads from a blockchain: wallet balances, gas and nonces, wha
 
 ```
 WalletRPC, GasOracle, RPCRouter, OnchainAppLoader, AntChainBridge
- → ChainReading.read / fees / document                         CoreChain
+ → ChainAccess.read / fees / document                          CoreChain
      → CoreRuntime.run                                          opens the engine the first time
      → chain.configure, chain.availability                      only what the core doesn't know yet
      → chain.request / chain.fee_quote / chain.html
           ← shell.rpc        CoreHTTP                           one exchange with a configured server
           ← shell.verified   MyotisNode, ColibriProver          one proven read
  → ChainAnswer / ChainFees / ChainDocument                      or a ChainFailure
+
+TransactionService, RPCRouter, AntChainBridge
+ → ChainAccess.send                                             CoreChain
+     → chain.broadcast
+          ← shell.verified   MyotisNode                         the light client's peers
+          ← shell.rpc        CoreHTTP                           one server after the other
+ → SentTransaction                                              or a ChainFailure
 ```
 
 - **`ChainAsk`** says who asks. A `page` waits for its answer, so a slow source gives way after two seconds and is passed over for a while. `isBackground` reads (Swarm's) never queue for the light client. `isSwarmLogScan` has rules of its own ([ant-chain-bridge.md](ant-chain-bridge.md)).
-- **A change overtakes an answer.** Each configuration of a chain, and each time its light client comes or goes, raises a counter in the core. An answer from before the last change is asked for again, once.
-- **Sending** isn't the core's yet. `TransactionSender` goes through the chain's ways to send: the light client's peers, then one server after the other. Where nobody can say whether a transaction is on its way, it says so, and it is never sent a second time.
+- **A change overtakes an answer.** Each configuration of a chain, and each time its light client comes or goes, raises a counter in the core. That it has caught up doesn't. An answer from before the last change is asked for again, once.
+- **Sending** ends in one of three ways: a source took the transaction, all refused it (a `ChainFailure`), or nobody knows (`SentTransaction.isCertain` is false). Only what was surely not sent goes on to the next source. The core looks for the transaction on the chain before it gives up. After "nobody knows" the app keeps the nonce and the entry in the history, shows "Maybe sent", and watches for the receipt. The bytes of one request can reach more than one server, which does no harm: they are the same transaction.
+- **It isn't cancelled** once it has begun. The user has approved it, so what became of it has to be known.
 
 ## Sources
 
@@ -32,7 +40,8 @@ WalletRPC, GasOracle, RPCRouter, OnchainAppLoader, AntChainBridge
 
 - **What each can do** is the core's to know. Colibri runs no contract calls or gas estimates and looks for no logs. The app doesn't have it prove transactions by their hash either.
 - **At least three providers** are needed for a quorum, not three addresses: two endpoints of one provider count once (`CoreEndpoints.providers`).
-- **A contract that refuses a call** ends the read when the light client proves it, or M servers say the same. One server's word doesn't: the next source is asked.
+- **A contract that refuses a call** ends the read when the light client proves it, or M servers say the same. One server's word doesn't: the next source is asked. If none is left, its error is the answer all the same, and nothing in it says that it was one server's.
+- **"Verified" by the quorum** means that M providers said the same. With the default M of 2 those are two companies that might both be wrong.
 - **The light client** has eight operations at once, as the prover does. They can't be cancelled, so each counts until it ends.
 
 `ChainAccessPolicy` is what the user has chosen for a chain: `readOrder`, `broadcastOrder`, `quorumK` / `quorumM` / `quorumTimeoutMs`, `proverURL`, `zkProof`. By default Ethereum and Gnosis read from `[myotis, colibri, quorum, direct]` and send by `[myotis, direct]`. Other chains read from `[quorum, direct]` and send by `[direct]`. K is 3, M is 2, and the quorum has five seconds. `sanitized(forChainID:)` drops what a chain can't use and never leaves it without a source. `ChainStore.policy(forChainID:)` hands it out. Ethereum's quorum and prover are in `SettingsStore`, since names use them too. `ChainSetup` puts it all together for the core.
@@ -55,11 +64,10 @@ Settings → **Chains** has a page for each chain: the order of the sources, eac
 
 ## Observability
 
-Category `ChainData`: `[chain-data] <method> on chain <id> failed: <message>`, and which way a transaction was sent.
+Category `ChainData`: `[chain-data] <method> on chain <id> failed: <message>`, and what became of a transaction that was sent.
 
 ## Differences from desktop
 
-- Desktop sends through the core. The app doesn't yet.
 - Desktop takes the core's base fee as it is.
 - Colibri isn't asked about transactions by their hash.
 - There are no pages for providers that need a key (Alchemy, Infura, DRPC). Their URLs work as the user's own.
@@ -69,20 +77,19 @@ Category `ChainData`: `[chain-data] <method> on chain <id> failed: <message>`, a
 ```
 Freedom/Freedom/Core/
 ├── CoreRuntime.swift           — the engine, opened once for the app
-├── CoreChain.swift             — ChainReading: telling, asking, the wire format
+├── CoreChain.swift             — ChainAccess: telling, asking, the wire format
 ├── ChainSetup.swift            — how each chain is set up
 ├── CoreShell.swift             — what the engine asks the app to do
 ├── CoreHTTP.swift              — one exchange with a server
 ├── CoreEndpoints.swift         — references, providers, generations
 └── ColibriProver.swift
 Freedom/Freedom/Wallet/RPC/
-├── ChainReading.swift          — the protocol, ChainAsk, ChainAnswer, ChainFailure
+├── ChainAccess.swift           — the protocol, ChainAsk, ChainAnswer, ChainFailure
 ├── ChainAccessPolicy.swift     — ChainSource, the user's choices and the defaults
-├── WalletRPC.swift             — typed reads for the wallet
-└── TransactionSender.swift
+└── WalletRPC.swift             — typed reads for the wallet
 Freedom/Freedom/Wallet/Chains/
 ├── ChainRecord.swift           — what is stored for a chain
 └── ChainStore.swift            — the chains, their servers and choices
 ```
 
-Tests: `CoreChainTests` (the real engine, with servers, light client and prover played by the test), `ChainReplayTests` (over 180 of freedom-core's recorded reads, through the app), `TransactionSenderTests`, `ChainPolicyStoreTests`, `AntChainBridgeTests`.
+Tests: `CoreChainTests` (the real engine, with servers, light client and prover played by the test), `ChainReplayTests` (over 180 of freedom-core's recorded reads, through the app), `ChainSendTests` (the real engine sends), `ChainPolicyStoreTests`, `AntChainBridgeTests`.

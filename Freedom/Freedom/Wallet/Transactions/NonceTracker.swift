@@ -3,7 +3,7 @@ import Foundation
 /// Per-(account, chain) pending-nonce cache. Two consecutive sends within
 /// the same tab of RPC visibility would otherwise both fetch the same
 /// `eth_getTransactionCount("pending")` value and collide. We fetch once,
-/// then optimistically increment locally on successful broadcast; the next
+/// then optimistically increment locally once one was sent; the next
 /// RPC-fetched value either matches (good) or supersedes us (recover by
 /// re-fetching).
 @MainActor
@@ -33,8 +33,8 @@ final class NonceTracker {
         return fromChain
     }
 
-    /// Call after a successful `eth_sendRawTransaction` so the next `next(_:)`
-    /// returns `usedNonce + 1` even if the node hasn't seen the pending tx yet.
+    /// Call once a transaction was sent, or may have been, so the next
+    /// `next(_:)` returns `usedNonce + 1` even if the node hasn't seen it.
     func markSent(address: String, on chain: Chain, usedNonce: Int) {
         let key = Key(address: address.lowercased(), chainID: chain.id)
         cache[key] = usedNonce + 1
@@ -48,7 +48,9 @@ final class NonceTracker {
     }
 
     private func fetchPendingNonce(address: String, on chain: Chain) async throws -> Int {
-        let hex = try await rpc.transactionCount(of: address, on: chain)
-        return Hex.int(hex) ?? 0
+        guard let count = Hex.int(try await rpc.transactionCount(of: address, on: chain)), count >= 0 else {
+            throw ChainFailure.unreadable
+        }
+        return count
     }
 }

@@ -1,4 +1,3 @@
-import Synchronization
 import XCTest
 import web3
 @testable import Freedom
@@ -10,7 +9,6 @@ import web3
 final class AntChainBridgeTests: XCTestCase {
     private var bundle: ChainStackBundle!
     private var bridge: AntChainBridge!
-    private let sent = Mutex(0)
 
     private let gnosis = AntChainBridge.chainID
 
@@ -19,12 +17,7 @@ final class AntChainBridgeTests: XCTestCase {
     override func setUp() async throws {
         try await super.setUp()
         bundle = try ChainStackBundle()
-        bundle.light.isReady = false
-        bundle.network = { [weak self] _, _ in
-            self?.sent.withLock { $0 += 1 }
-            return .init(200, #"{"jsonrpc":"2.0","id":1,"result":"0x01"}"#)
-        }
-        bridge = AntChainBridge(chains: chains, sender: bundle.rpc.sender)
+        bridge = AntChainBridge(chains: chains)
     }
 
     // MARK: - Helpers
@@ -119,26 +112,24 @@ final class AntChainBridgeTests: XCTestCase {
         try await assertCode(request("eth_sendRawTransaction", [signedTransaction(chainID: 1, typed: true)]), -32602)
         try await assertCode(request("eth_sendRawTransaction", ["0x02c0"]), -32602)
         try await assertCode(request("eth_sendRawTransaction", []), -32602)
-        XCTAssertEqual(sent.withLock(\.self), 0)
+        XCTAssertEqual(chains.sent, [])
 
         for typed in [true, false] {
             let raw = signedTransaction(chainID: gnosis, typed: typed)
             let response = try await serve(request("eth_sendRawTransaction", [raw]))
             XCTAssertEqual(response["result"] as? String, raw.web3.hexData?.web3.keccak256.web3.hexString)
         }
-        XCTAssertEqual(sent.withLock(\.self), 2)
+        XCTAssertEqual(chains.sent.count, 2)
         XCTAssertEqual(chains.asked, [])
     }
 
     /// Ant looks for the transaction then, instead of making another one.
     func testATransactionThatMayBeOutIsReconciled() async throws {
-        bundle.light.isReady = true
-        bundle.light.broadcast = .uncertain(reason: "no peers")
+        chains.sending = .success(false)
         let response = try await serve(request("eth_sendRawTransaction", [signedTransaction(chainID: gnosis, typed: true)]))
         let reply = try XCTUnwrap(error(of: response))
         XCTAssertEqual(reply.code, -32002)
         XCTAssertEqual(reply.message, "Broadcast outcome uncertain; reconcile the signed transaction")
-        XCTAssertEqual(sent.withLock(\.self), 0)
     }
 
     func testAServersErrorKeepsItsCodeExceptTheFallbackOne() async throws {

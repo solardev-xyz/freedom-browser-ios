@@ -35,7 +35,7 @@ final class OnchainAppLoaderTests: XCTestCase {
     func testWhyThereIsNoPage() async {
         for (failure, error) in [
             (ChainFailure(message: "execution reverted", code: 3), OnchainAppError.notAnApp(detail: "execution reverted")),
-            (.init(message: "reverted", data: "0x"), .notAnApp(detail: "reverted")),
+            (.init(message: "reverted", data: "0x"), .unreachable),
             (.init(message: "html() returned malformed ABI data", isNoPage: true), .notAnApp(detail: "html() returned malformed ABI data")),
             (.init(message: "too much", isTooLarge: true), .tooLarge),
             (.init(message: "slow", isTimeout: true), .timedOut),

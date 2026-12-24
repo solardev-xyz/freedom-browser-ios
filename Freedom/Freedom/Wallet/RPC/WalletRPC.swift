@@ -1,10 +1,9 @@
 import Foundation
 
-/// The wallet's own reads, with typed answers, and its sends.
+/// What the wallet asks a chain for, with typed answers.
 @MainActor
 struct WalletRPC {
-    let chains: any ChainReading
-    let sender: TransactionSender
+    let chains: any ChainAccess
 
     func balance(of address: String, on chain: Chain) async throws -> String {
         try await call("eth_getBalance", [.string(address), "latest"], on: chain)
@@ -32,13 +31,20 @@ struct WalletRPC {
 
     /// The fields the transaction history keeps from `eth_getTransactionReceipt`.
     struct TransactionReceipt: Decodable, Equatable {
-        /// `0x1` success, `0x0` reverted (post-Byzantium).
+        /// `0x1` success, `0x0` reverted.
         let status: String?
         let blockNumber: String?
         let gasUsed: String?
         let effectiveGasPrice: String?
 
-        var succeeded: Bool { status?.lowercased() == "0x1" }
+        /// Whether the transaction did what it was for. Nil for a receipt
+        /// that doesn't say, or names no block: it isn't settled then.
+        var hasSucceeded: Bool? {
+            guard blockNumber.flatMap(Hex.int) != nil, let status = status.flatMap(Hex.int), [0, 1].contains(status) else {
+                return nil
+            }
+            return status == 1
+        }
     }
 
     /// Nil while the transaction isn't in a block.
@@ -47,10 +53,6 @@ struct WalletRPC {
             ChainAsk(chainID: chain.id, method: "eth_getTransactionReceipt", params: [.string(hash)])
         )
         return answer.isNull ? nil : try answer.value()
-    }
-
-    func sendRawTransaction(rawHex: String, on chain: Chain) async throws -> String {
-        try await sender.send(rawHex, onChain: chain.id)
     }
 
     private func call<Value: Decodable>(_ method: String, _ params: [JSONValue], on chain: Chain) async throws -> Value {

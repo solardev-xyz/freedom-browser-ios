@@ -35,7 +35,9 @@ public enum MyotisBroadcastOutcome: Sendable, Equatable {
         if answer.status == "rejected" {
             return .refused(code: -32000, reason: answer.reason ?? "transaction rejected")
         }
-        if let error = answer.error, let code = answer.code { return .refused(code: code, reason: error) }
+        // Bytes that are no transaction it passes on. No other error says
+        // that nothing was sent.
+        if let error = answer.error, answer.code == -32602 { return .refused(code: -32602, reason: error) }
         return .uncertain(reason: answer.error ?? "broadcast response missing txHash")
     }
 }

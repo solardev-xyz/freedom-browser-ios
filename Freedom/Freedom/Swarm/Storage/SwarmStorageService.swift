@@ -22,7 +22,7 @@ struct SwarmStorageService {
     var ownerKey: @MainActor () -> (address: String, privateKey: Data)?
     var now: @MainActor () -> Date = { .now }
 
-    static func live(bee: BeeAPIClient, chain: any ChainReading, vault: Vault) -> SwarmStorageService {
+    static func live(bee: BeeAPIClient, chain: any ChainAccess, vault: Vault) -> SwarmStorageService {
         SwarmStorageService(
             nodeAddress: {
                 let dict = try await bee.getJSON("/addresses")

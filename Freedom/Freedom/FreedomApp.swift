@@ -89,8 +89,7 @@ struct FreedomApp: App {
             let chains = CoreChain(
                 runtime: core, setups: Derived { ChainSetup.all(in: chainStore, settings) }, myotis: myotisInstance
             )
-            let sender = TransactionSender(chains: chainStore, settings: settings, myotis: myotisInstance)
-            let walletRPC = WalletRPC(chains: chains, sender: sender)
+            let walletRPC = WalletRPC(chains: chains)
             myotisInstance.onAvailabilityChange = { [weak nameResolver] chain, _ in
                 nameResolver?.lightClientChanged(chainId: chain)
             }
@@ -136,7 +135,7 @@ struct FreedomApp: App {
             // Ant's Gnosis reads and broadcasts go where the wallet's do
             // (desktop PR #419 parity) instead of to the pinned RPC in
             // `BeeBootConfig`.
-            swarmInstance.chainTransport = AntChainBridge(chains: chains, sender: sender).transport
+            swarmInstance.chainTransport = AntChainBridge(chains: chains).transport
             // The postage contract's log history (tens of megabytes, once)
             // is read straight from this explicitly unverified source, past
             // freedom-core. The wallet scan falls back to it when the bridge
