@@ -260,6 +260,7 @@ public final class SwarmNode {
     public func start(_ config: SwarmConfig, session: CoreSession, own: Bool = false) async -> CoreNodeStart {
         guard running == nil, status != .starting, status != .stopping else { return .failed }
         lastConfig = config
+        turn.begins()
         status = .starting
         defer { turn.isOver() }
         append("starting ant node, dataDir: \(config.dataDir.path)")
@@ -299,8 +300,9 @@ public final class SwarmNode {
     /// Ends it, after whatever it is still at, such as its start or a
     /// purchase. Nothing of it runs any more afterwards.
     public func stop() async {
-        while status == .starting || status == .stopping { await turn.wait() }
-        guard let node = running else { return }
+        let run = turn.run
+        while turn.run == run, status == .starting || status == .stopping { await turn.wait() }
+        guard turn.run == run, let node = running else { return }
         status = .stopping
         defer { turn.isOver() }
         append("shutting down…")

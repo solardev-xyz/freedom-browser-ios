@@ -80,6 +80,8 @@ public actor CoreSession {
         /// The request it belongs to: itself, or the one that the engine
         /// asked something for, which this is about.
         let upload: UInt64
+        /// What the engine asked, if this is a body for that.
+        let asked: UInt64?
     }
 
     /// A body the app is sending.
@@ -100,6 +102,7 @@ public actor CoreSession {
         var end: Result<Void, CoreStreamError>?
         var reader: CheckedContinuation<Data?, Error>?
         let upload: UInt64
+        let asked: UInt64?
         var expires: Int
     }
 
@@ -109,6 +112,9 @@ public actor CoreSession {
         let isPrompt: Bool
         /// The app's request it is for.
         let upload: UInt64?
+        /// Until when that request waits for this, once the node has all it
+        /// needs for an answer.
+        var isWaitedForUntil = 0
     }
 
     /// Requests waiting for an answer, as on desktop.
@@ -314,7 +320,7 @@ public actor CoreSession {
             try await withCheckedThrowingContinuation { reply in
                 pending[id] = Pending(
                     reply: reply, expires: ticks + deadline.patience, deadline: deadline, hasBody: asked != nil,
-                    upload: asked.flatMap { serving[$0]?.upload } ?? id
+                    upload: asked.flatMap { serving[$0]?.upload } ?? id, asked: asked
                 )
                 outbox.append(CoreFrame.message, message, request: id)
                 write()
@@ -349,10 +355,14 @@ public actor CoreSession {
         for (id, body) in receiving where body.upload == upload { receiving[id]!.expires = max(body.expires, expires) }
     }
 
-    /// The node has all it needs for an answer to it.
-    private func awaitsAnswer(_ upload: UInt64) {
-        guard let request = pending[upload], request.deadline.isProgress else { return }
-        pending[upload]!.expires = max(request.expires, ticks + CoreDeadline.wholeAnswer.patience)
+    /// The node has all it needs for an answer to what the engine asked.
+    private func awaitsAnswer(to asked: UInt64) {
+        serving[asked]?.isWaitedForUntil = ticks + CoreDeadline.wholeAnswer.patience
+    }
+
+    private func isOverdue(_ id: UInt64, _ request: Pending) -> Bool {
+        guard request.expires <= ticks else { return false }
+        return !request.deadline.isProgress || !serving.values.contains { $0.upload == id && $0.isWaitedForUntil > ticks }
     }
 
     // MARK: - Writing
@@ -468,7 +478,7 @@ public actor CoreSession {
     private func answer(_ id: UInt64, _ outcome: CoreOutcome) throws {
         guard let request = pending.removeValue(forKey: id) else { throw CoreMalformed() }
         if request.hasBody, case .result = outcome {
-            receiving[id] = Receiving(upload: request.upload, expires: request.expires)
+            receiving[id] = Receiving(upload: request.upload, asked: request.asked, expires: request.expires)
             gotOn(request.upload)
         }
         request.reply.resume(returning: outcome)
@@ -483,9 +493,8 @@ public actor CoreSession {
             if kind != CoreFrame.data { retired.remove(id) }
             return
         }
-        let upload = receiving[id]!.upload
-        gotOn(upload)
-        if kind != CoreFrame.data { awaitsAnswer(upload) }
+        gotOn(receiving[id]!.upload)
+        if kind != CoreFrame.data, let asked = receiving[id]!.asked { awaitsAnswer(to: asked) }
         switch kind {
         case CoreFrame.data:
             guard (1...CoreFrame.maxData).contains(rest.count),
@@ -562,7 +571,7 @@ public actor CoreSession {
         let upload = request.parent
         serving[id] = Served(task: task, isPrompt: request.method == "approval.request", upload: upload)
         gotOn(upload)
-        if let upload, request.method == "shell.swarm_api" { awaitsAnswer(upload) }
+        if request.method == "shell.swarm_api" { awaitsAnswer(to: id) }
     }
 
     private nonisolated static func reply(
@@ -786,7 +795,7 @@ public actor CoreSession {
     private var isOverdue: Bool {
         switch state {
         case .running:
-            pending.values.contains { $0.expires <= ticks }
+            pending.contains { isOverdue($0.key, $0.value) }
                 || receiving.values.contains { $0.end == nil && $0.expires <= ticks }
         case .closing(let since), .cutOff(_, let since): ticks - since >= Self.endSeconds
         case .ended: false

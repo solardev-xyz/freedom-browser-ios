@@ -244,10 +244,10 @@ final class PageBridgeTests: XCTestCase {
     /// The app takes them piece by piece, and none before the user has said
     /// yes: a page could ask for any number of uploads.
     func testBytesStayWithThePageUntilTheyAreWanted() async throws {
-        let taken = Shared(0)
+        let taken = Shared<[Data]>([])
         phone.gateway.answers { exchange in
             guard exchange.method == "POST" else { return try await ScriptedSwarm.node(exchange) }
-            taken.now += try await exchange.body().count
+            taken.now.append(try await exchange.body())
             try await exchange.answer(201, ["Content-Type": "application/json"], #"{"reference":"\#(ScriptedSwarm.reference)"}"#)
         }
         try await tab.load(site.address)
@@ -267,7 +267,8 @@ final class PageBridgeTests: XCTestCase {
             XCTAssertEqual(pieces.isEmpty, number == 1, "\(pieces)")
             for case .number(let size) in pieces { XCTAssertLessThanOrEqual(size, 262_144) }
             prompts[number - 1].decide(.approved(["alwaysAllow": false]))
-            try await eventually("upload \(number)") { taken.now == number * 2_000_000 }
+            try await eventually("upload \(number)") { taken.now.count == number }
+            XCTAssertTrue(taken.now.last == Data(repeating: UInt8(number), count: 2_000_000), "another's bytes")
         }
         let outcomes = try await tab.run("return (await uploads).map(({ status }) => status)")
         XCTAssertEqual(outcomes, ["fulfilled", "fulfilled", "fulfilled"])

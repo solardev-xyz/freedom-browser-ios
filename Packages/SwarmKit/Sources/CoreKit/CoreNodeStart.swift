@@ -28,13 +28,18 @@ public enum CoreNodeStart: Sendable, Equatable {
     public var runs: Bool { self == .wallet || self == .own }
 }
 
-/// Those who wait until a node has started or stopped.
+/// The node's starts, and those who wait until it has started or stopped.
 @MainActor
 package final class NodeTurn {
+    /// Which start this is. Who stops the node means the one there is, and not
+    /// one after it.
+    package private(set) var run = 0
     private var waiting: [CheckedContinuation<Void, Never>] = []
 
     package init() {}
     nonisolated deinit {}
+
+    package func begins() { run += 1 }
 
     package func wait() async {
         await withCheckedContinuation { waiting.append($0) }

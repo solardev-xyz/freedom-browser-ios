@@ -185,7 +185,8 @@ final class OldAppImport: CoreListener {
     /// False where one of them didn't go, which `state` has then.
     private func takeStores() async throws -> Bool {
         let status: Status = try await runtime.ask("old_app.status")
-        for store in OldStores.Store.allCases where status.taken[store.rawValue] == nil && !skipped.contains(store) {
+        for store in OldStores.Store.allCases
+        where status.taken[store.rawValue] == nil && (store == .swarm || !skipped.contains(store)) {
             do {
                 try await take(store)
             } catch let error as CoreError where store == .accounts && error.code == "other_wallet" {
@@ -193,19 +194,28 @@ final class OldAppImport: CoreListener {
                 // accounts wrongly.
                 skipped.insert(store)
             } catch {
-                failed(error is OldStores.ClaimsUnreadable ? .claims : .store(store), error)
+                failed(loss(of: store, error), error)
                 return false
             }
         }
         let _: CoreSession.Nothing = try await runtime.ask(
-            "old_app.finish", Finish(without: skipped.map(\.rawValue).sorted())
+            "old_app.finish", Finish(without: skipped.subtracting([.swarm]).map(\.rawValue).sorted())
         )
         return true
     }
 
+    /// The engine takes no claims at all if there is one it can't read: it
+    /// can't say then which batch that is about.
+    private func loss(of store: OldStores.Store, _ error: Error) -> Failure.Loss {
+        let isRefused = store == .swarm && !claimsAreLost && (error as? CoreError)?.code == "invalid_argument"
+        return error is OldStores.ClaimsUnreadable || isRefused ? .claims : .store(store)
+    }
+
     private func take(_ store: OldStores.Store) async throws {
-        let isLost = store == .swarm && claimsAreLost
-        let rows = try isLost ? stores.swarmWithoutClaims() : stores.rows(of: store)
+        // The engine doesn't go on without this one, as it has to know that
+        // there may have been claims.
+        let isLost = store == .swarm && (claimsAreLost || skipped.contains(store))
+        let rows = try skipped.contains(store) ? [] : isLost ? stores.swarmWithoutClaims() : stores.rows(of: store)
         let isSamePhrase = store == .accounts && stores.defaults.bool(forKey: Self.samePhrase)
         var taken = takenRows
         taken[store.rawValue] = try Self.digest(rows)
@@ -258,12 +268,15 @@ final class OldAppImport: CoreListener {
         stores.defaults.removeObject(forKey: Self.samePhrase)
         var taken = takenRows
         guard !taken.isEmpty, let status: Status = try? await runtime.ask("old_app.status") else { return }
-        for (name, digest) in taken {
-            if let store = OldStores.Store(rawValue: name), status.taken[name]?.left?.isEmpty == true,
+        // What belongs to a connected site goes before the connections: its
+        // rows say what the site was allowed.
+        for store in OldStores.Store.allCases.reversed() {
+            guard let digest = taken[store.rawValue] else { continue }
+            if status.taken[store.rawValue]?.left?.isEmpty == true,
                let rows = try? stores.rows(of: store), (try? Self.digest(rows)) == digest {
-                do { try stores.remove(store) } catch { continue }
+                do { try stores.remove(store) } catch { break }
             }
-            taken[name] = nil
+            taken[store.rawValue] = nil
         }
         takenRows = taken
         OldKeychain.removeSwarmPassword()

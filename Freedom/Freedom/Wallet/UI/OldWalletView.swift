@@ -130,15 +130,22 @@ struct OldAppFailureView: View {
             Button("Go on", role: .destructive) { oldApp.skip() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(
-                failure.loss == .claims
-                    ? "Your sites and your storage come over. But when a site wants to use some of that storage, Freedom can't tell which one added it, and says that another site may be using it."
-                    : "They won't come over later. Your wallet isn't touched by this."
-            )
+            Text(consequence)
         }
     }
 
     private var title: String { "Couldn't bring over \(words)" }
+
+    private var consequence: String {
+        switch failure.loss {
+        case .claims:
+            "Your sites and your storage come over. But when a site wants to use some of that storage, Freedom can't tell which one added it, and says that another site may be using it."
+        case .store(.swarm):
+            "They won't come over later, and have to ask you again. Your storage comes over, but Freedom can't tell which site added it, and says that another one may be using it."
+        default:
+            "They won't come over later. Your wallet isn't touched by this."
+        }
+    }
 
     private var words: String {
         switch failure.loss {

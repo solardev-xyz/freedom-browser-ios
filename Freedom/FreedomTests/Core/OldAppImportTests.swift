@@ -444,6 +444,44 @@ final class OldAppImportTests: XCTestCase {
         XCTAssertEqual(status["taken"]?["manifests"]?["taken"], 0)
     }
 
+    /// The engine refuses all of the claims for one it can't read, and it
+    /// doesn't go on without the store.
+    func testAClaimTheEngineDoesNotTake() async throws {
+        try XCTSkipUnless(Items("com.freedom.wallet").hadNone, "this simulator has a wallet of its own")
+        let claims = folder.appending(path: "swarm-storage-claims.json")
+        let claim = #"{"version":1,"claims":{"abc":{"origin":"app.eth","addedAt":"\#(time.ISO8601Format())"}}}"#
+        try Data(claim.utf8).write(to: claims)
+        context.insert(SwarmPermission(origin: "app.eth", connectedAt: time))
+        try context.save()
+        start()
+        try await settled { if case .failed(let failure) = $0 { failure.loss == .claims } else { false } }
+        takeover.skip()
+        try await settled { $0 == .done }
+        let status = try await ask("old_app.status")
+        XCTAssertEqual(status["taken"]?["swarm"], ["taken": 1, "left": [["row": .null, "reason": "claims"]]])
+        XCTAssertEqual(status["without"], ["accounts", "dapp", "feeds"])
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: claims.path))
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<SwarmPermission>()), 1)
+    }
+
+    /// Nor does it if the sites are what doesn't go.
+    func testASiteThatDoesNotGo() async throws {
+        try XCTSkipUnless(Items("com.freedom.wallet").hadNone, "this simulator has a wallet of its own")
+        // No request holds this one.
+        context.insert(SwarmPermission(origin: String(repeating: "a", count: 1 << 20), connectedAt: time))
+        try context.save()
+        start()
+        try await settled { if case .failed(let failure) = $0 { failure.loss == .store(.swarm) } else { false } }
+        takeover.skip()
+        try await settled { $0 == .done }
+        let status = try await ask("old_app.status")
+        XCTAssertEqual(status["taken"]?["swarm"], ["taken": 0, "left": [["row": .null, "reason": "claims"]]])
+        XCTAssertEqual(status["without"], ["accounts", "dapp", "feeds"])
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<SwarmPermission>()), 1)
+    }
+
     /// More than one request holds.
     func testALongHistory() async throws {
         try XCTSkipUnless(Items("com.freedom.wallet").hadNone, "this simulator has a wallet of its own")

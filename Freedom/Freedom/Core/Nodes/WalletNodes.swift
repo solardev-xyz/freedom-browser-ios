@@ -168,7 +168,9 @@ final class WalletNodes: CoreListener {
             isHeld = false
             settle()
         }
-        return try await body()
+        let result = try await body()
+        forgetAgreements()
+        return result
     }
 
     // MARK: - What the user decides
@@ -198,6 +200,10 @@ final class WalletNodes: CoreListener {
         settle()
     }
 
+    /// Without a wallet the node may get something again, also while it is
+    /// off, and after the user said that what it had can be out of reach.
+    private func forgetAgreements() { defaults.removeObject(forKey: Self.agreed) }
+
     // MARK: - How
 
     private func settleOnce() async {
@@ -216,6 +222,7 @@ final class WalletNodes: CoreListener {
         do {
             let session = try await runtime.run().session
             let who: Identities = try await runtime.ask("nodes.identities")
+            if who.swarm.from == .own { forgetAgreements() }
             async let swarm: Void = isSwarmOn ? settle(who.swarm, session) : ()
             async let radicle: Void = isRadicleOn ? settle(who.radicle, session) : ()
             _ = await (swarm, radicle)
@@ -244,9 +251,6 @@ final class WalletNodes: CoreListener {
     @ObservationIgnored private var swarmStart: CoreNodeStart?
 
     private func settle(_ who: Identities.Swarm, _ session: CoreSession) async {
-        // Without a wallet the node may get something again, also after the
-        // user said that what it had can be out of reach.
-        if who.from == .own { defaults.removeObject(forKey: Self.agreed) }
         // Ant's own identity is in its folder. What was the wallet's there,
         // the engine has taken off.
         let hasOwn = FileManager.default.fileExists(atPath: config.dataDir.appending(path: "identity.json").path)

@@ -136,6 +136,7 @@ public final class RadicleNode {
         home: String = RadicleNode.defaultHome(), alias: String, session: CoreSession
     ) async -> CoreNodeStart {
         guard status == .idle || status == .stopped || status == .failed else { return .failed }
+        turn.begins()
         status = .starting
         defer { turn.isOver() }
         lastError = nil
@@ -174,8 +175,9 @@ public final class RadicleNode {
     /// Gracefully stop the node and join its thread, after its start if it is
     /// still at that.
     public func shutdown() async {
-        while status == .starting || status == .stopping { await turn.wait() }
-        guard status == .running else { return }
+        let run = turn.run
+        while turn.run == run, status == .starting || status == .stopping { await turn.wait() }
+        guard turn.run == run, status == .running else { return }
         status = .stopping
         defer { turn.isOver() }
         let decoded = Self.decode(await Self.inTurn { Self.take(freedom_core_stop_radicle()) })
@@ -202,7 +204,10 @@ public final class RadicleNode {
     // MARK: - Observable refreshers (node sheet)
 
     public func refreshIdentity() async {
+        let run = turn.run
         let decoded = Self.decode(await Self.blocking { RadicleKit.identity() })
+        // It may have been stopped meanwhile, and is nobody then.
+        guard turn.run == run, status == .running else { return }
         if let did = decoded["did"] as? String,
            let nid = decoded["nid"] as? String,
            let alias = decoded["alias"] as? String {
@@ -211,7 +216,9 @@ public final class RadicleNode {
     }
 
     public func refreshStatus() async {
+        let run = turn.run
         let decoded = Self.decode(await Self.blocking { RadicleKit.status() })
+        guard turn.run == run, status == .running else { return }
         connectedPeers = decoded["connectedPeers"] as? Int ?? 0
     }
 

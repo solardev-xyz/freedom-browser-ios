@@ -312,6 +312,37 @@ final class CoreStreamsTests: XCTestCase {
         await assertThrows(CoreEnd.hung) { _ = try await hangs.value }
     }
 
+    /// The node may need a while for all it was sent. Its answer ends that.
+    func testAnUploadIsWaitedForUntilTheNodeAnswers() async throws {
+        let engine = ScriptedEngine(closes: false)
+        let done = Gate(), current = Shared<CoreSession?>(nil)
+        let session = try await engine.session(
+            ["shell.swarm_call": { request in
+                let (_, body): (Head, CoreBody) = try await current.now!.body("swarm.body", Nothing(), for: request.id)
+                while try await body.next() != nil {}
+                await done.wait()
+                return Nothing()
+            }],
+            tick: .milliseconds(1)
+        )
+        current.now = session
+        let asked = Task { () -> Nothing in try await session.request("swarm.publish", as: .shell, deadline: .progress) }
+        let id = try await engine.request("swarm.publish")
+        engine.ask(1, "shell.swarm_call", #"{"for":\#(id)}"#)
+        let body = try await engine.request("swarm.body")
+        engine.answer(body, #""result":{"bytes":0}"#)
+        engine.send(CoreFrame.end, CoreFrame.stream(body))
+        let sent = await session.ticks
+        try await waitUntil { await session.ticks > sent + 200 }
+        done.open()
+        _ = try await engine.next()
+        let answered = await session.ticks
+        await assertThrows(CoreEnd.hung) { _ = try await asked.value }
+        let end = await session.ticks
+        XCTAssertLessThan(end, answered + 100)
+        current.now = nil
+    }
+
     /// Each piece of it gives it another minute, however many there are.
     func testALongUploadIsWaitedFor() async throws {
         let engine = ScriptedEngine(closes: false)
@@ -372,6 +403,7 @@ final class CoreStreamsTests: XCTestCase {
             return Nothing()
         }
         try await hangs("it has its answer", "shell.swarm_ready") { _ in Nothing() }
+        try await hangs("it has the node's whole answer", "shell.swarm_api") { _ in Nothing() }
         current.now = nil
     }
 }

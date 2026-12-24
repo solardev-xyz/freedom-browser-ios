@@ -312,6 +312,39 @@ final class WalletNodesTests: XCTestCase {
         XCTAssertEqual(swarm.walletAddress, Self.own)
     }
 
+    /// The node was off all the while.
+    func testWhatItGetsWhileItIsOffIsAskedAbout() async throws {
+        try hasOwnSwarm()
+        settings.radicleNodeEnabled = false
+        for deletes in [false, true] {
+            hasWallet()
+            settings.swarmNodeEnabled = true
+            holdings.now = WalletNodes.Holdings()
+            await nodes.settled()
+            try await until("it is the wallet's") { nodes.swarmAddress != nil }
+            settings.swarmNodeEnabled = false
+            await nodes.settled()
+            struct Declined: Error {}
+            do {
+                try await nodes.whileStopped {
+                    guard deletes else { throw Declined() }
+                    hasNoWallet()
+                }
+            } catch is Declined {}
+            await nodes.settled()
+            holdings.now = WalletNodes.Holdings(xdai: 5, xbzz: 0, hasChequebook: false, batches: 1)
+            hasWallet()
+            settings.swarmNodeEnabled = true
+            await nodes.settled()
+            if deletes {
+                try await until("the user is asked") { nodes.ownSwarm != nil }
+                XCTAssertEqual(swarm.walletAddress, Self.own)
+            } else {
+                XCTAssertNotNil(nodes.swarmAddress, "the wallet never went, and the user had agreed")
+            }
+        }
+    }
+
     func testNobodyIsAskedAboutAWalletThatIsGone() async throws {
         try hasOwnSwarm()
         hasWallet()
