@@ -221,6 +221,8 @@ final class CorePagesTests: XCTestCase {
         try await connect(tab)
         var answer = await pages.request("eth_chainId", nil, from: contract)
         XCTAssertEqual(answer, .result("0x1"))
+        // It hears of it once, however many pages the tab has shown.
+        tab.load("https://app.example/other", 3)
         answer = await pages.request("wallet_switchEthereumChain", [["chainId": "0x1"]], from: tab)
         XCTAssertEqual(answer, .result(.null))
         XCTAssertEqual(phone.selected, 1)
