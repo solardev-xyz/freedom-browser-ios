@@ -240,8 +240,9 @@ struct OldStores {
             defaults.removeObject(forKey: WalletDefaults.activeUserWalletIndex)
         case .dapp: try context.delete(model: DappPermission.self)
         case .swarm:
-            try context.delete(model: SwarmPermission.self)
+            // If this fails, both are still there for another try.
             if exists(claimsFile) { try FileManager.default.removeItem(at: claimsFile) }
+            try context.delete(model: SwarmPermission.self)
         case .manifests: if exists(manifestsFile) { try FileManager.default.removeItem(at: manifestsFile) }
         case .feeds:
             try context.delete(model: SwarmFeedRecord.self)

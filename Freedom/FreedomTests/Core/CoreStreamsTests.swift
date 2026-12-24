@@ -198,8 +198,9 @@ final class CoreStreamsTests: XCTestCase {
         let (id, body) = try await open(session, engine)
         engine.send(CoreFrame.data, CoreFrame.stream(id, Data("ab".utf8)))
         engine.send(CoreFrame.abort, CoreFrame.stream(id, Data(#"{"code":"internal","message":"x"}"#.utf8)))
-        await assertThrows(try CoreStreamError(json: Data(#"{"code":"internal","message":"x"}"#.utf8))) { _ = try await body.next() }
+        // By then it has all of that.
         try await assertAnswers(session, engine)
+        await assertThrows(try CoreStreamError(json: Data(#"{"code":"internal","message":"x"}"#.utf8))) { _ = try await body.next() }
     }
 
     /// The engine hears it, and what it had sent by then harms nobody.

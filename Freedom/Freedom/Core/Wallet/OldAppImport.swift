@@ -207,8 +207,9 @@ final class OldAppImport: CoreListener {
     /// The engine takes no claims at all if there is one it can't read: it
     /// can't say then which batch that is about.
     private func loss(of store: OldStores.Store, _ error: Error) -> Failure.Loss {
-        let isRefused = store == .swarm && !claimsAreLost && (error as? CoreError)?.code == "invalid_argument"
-        return error is OldStores.ClaimsUnreadable || isRefused ? .claims : .store(store)
+        let isRefused = ["invalid_argument", "too_large"].contains((error as? CoreError)?.code)
+        let isAboutClaims = store == .swarm && !claimsAreLost && isRefused
+        return error is OldStores.ClaimsUnreadable || isAboutClaims ? .claims : .store(store)
     }
 
     private func take(_ store: OldStores.Store) async throws {
@@ -253,7 +254,7 @@ final class OldAppImport: CoreListener {
         set { stores.defaults.set(newValue, forKey: "oldAppTakenRows") }
     }
 
-    private static func digest(_ rows: [JSONValue]) throws -> String {
+    static func digest(_ rows: [JSONValue]) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         var hash = SHA256()
@@ -262,24 +263,34 @@ final class OldAppImport: CoreListener {
     }
 
     /// The rows the engine has, once. What it left stays where it is, and so
-    /// does all of a store the user went on without. So does what the old app
-    /// has written since, on a phone that went back to it: nobody has that.
+    /// does all of a store the user went on without. And all of it stays if
+    /// the old app has written since, on a phone that went back to it: nobody
+    /// has that, and the stores are about each other.
     private func cleanUpStores() async {
         stores.defaults.removeObject(forKey: Self.samePhrase)
-        var taken = takenRows
+        let taken = takenRows
         guard !taken.isEmpty, let status: Status = try? await runtime.ask("old_app.status") else { return }
+        OldKeychain.removeSwarmPassword()
         // What belongs to a connected site goes before the connections: its
         // rows say what the site was allowed.
-        for store in OldStores.Store.allCases.reversed() {
-            guard let digest = taken[store.rawValue] else { continue }
-            if status.taken[store.rawValue]?.left?.isEmpty == true,
-               let rows = try? stores.rows(of: store), (try? Self.digest(rows)) == digest {
-                do { try stores.remove(store) } catch { break }
-            }
-            taken[store.rawValue] = nil
+        let whole = OldStores.Store.allCases.reversed().filter {
+            taken[$0.rawValue] != nil && status.taken[$0.rawValue]?.left?.isEmpty == true
         }
-        takenRows = taken
-        OldKeychain.removeSwarmPassword()
+        // A connection says which feeds its site may write, and that is with
+        // the feeds' rows.
+        let compared = Set(whole).union(taken["feeds"] == nil ? [] : [.feeds])
+        // What doesn't read or go now may at the next start.
+        do {
+            guard try compared.allSatisfy({ try Self.digest(stores.rows(of: $0)) == taken[$0.rawValue] }) else {
+                takenRows = [:]
+                return
+            }
+            for store in whole {
+                try stores.remove(store)
+                takenRows[store.rawValue] = nil
+            }
+            takenRows = [:]
+        } catch {}
     }
 
     /// Whether the user wanted a copy of the wallet that was taken over.

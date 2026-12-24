@@ -349,18 +349,57 @@ final class OldAppImportTests: XCTestCase {
         {"version":1,"claims":{"\(batch)":{"origin":"app.eth","addedAt":"\(time.ISO8601Format())"}}}
         """.utf8).write(to: claims)
         context.insert(RadiclePermission(origin: "https://later.example", connectedAt: time))
+        let connected = SwarmPermission(origin: "app.eth", connectedAt: time)
+        context.insert(connected)
+        context.insert(SwarmFeedIdentity(origin: "app.eth", identityMode: .beeWallet, grantedAt: time))
+        let feeds = try OldAppImport.digest(stores.rows(of: .feeds))
+        connected.feedGrantedAt = time
         try context.save()
-        // Also if the app ended before it had removed what was taken.
-        for left in [nil, ["swarm": "other rows", "radicle": "other rows"]] {
+        // Also if the app ended before it had removed what was taken. Then
+        // one changed store keeps the others: they are about each other.
+        let swarm = try OldAppImport.digest(stores.rows(of: .swarm))
+        for left in [
+            nil, ["swarm": "other rows", "radicle": "other rows"], ["swarm": swarm, "radicle": "other rows"],
+            ["swarm": swarm, "feeds": feeds],
+        ] {
             left.map { defaults.set($0, forKey: "oldAppTakenRows") }
             start()
             try await settled { $0 == .done }
             try await Task.sleep(for: .milliseconds(500))
             XCTAssertTrue(FileManager.default.fileExists(atPath: claims.path))
+            XCTAssertEqual(try context.fetchCount(FetchDescriptor<SwarmPermission>()), 1)
             XCTAssertEqual(try context.fetchCount(FetchDescriptor<RadiclePermission>()), 1)
             XCTAssertEqual(defaults.dictionary(forKey: "oldAppTakenRows")?.count ?? 0, 0)
             _ = await door.shut(runtime)
         }
+    }
+
+    /// What can't be removed at once is tried again.
+    func testWhatCannotGoYetGoesLater() async throws {
+        try XCTSkipUnless(Items("com.freedom.wallet").hadNone, "this simulator has a wallet of its own")
+        let claims = folder.appending(path: "swarm-storage-claims.json")
+        let claim = #"{"version":1,"claims":{"\#(batch)":{"origin":"app.eth","addedAt":"\#(time.ISO8601Format())"}}}"#
+        try Data(claim.utf8).write(to: claims)
+        context.insert(SwarmPermission(origin: "app.eth", connectedAt: time))
+        try context.save()
+        // Nothing leaves the folder for now.
+        try FileManager.default.createDirectory(at: folder.appending(path: "core"), withIntermediateDirectories: true)
+        chmod(folder.path, 0o500)
+        defer { chmod(folder.path, 0o700) }
+        start()
+        try await settled { $0 == .done }
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: claims.path))
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<SwarmPermission>()), 1)
+        _ = await door.shut(runtime)
+        chmod(folder.path, 0o700)
+        start()
+        try await settled { $0 == .done }
+        for _ in 0..<100 where try context.fetchCount(FetchDescriptor<SwarmPermission>()) > 0 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<SwarmPermission>()), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: claims.path))
     }
 
     /// Nobody asks for a face behind the user's back.
@@ -472,6 +511,9 @@ final class OldAppImportTests: XCTestCase {
         context.insert(SwarmPermission(origin: String(repeating: "a", count: 1 << 20), connectedAt: time))
         try context.save()
         start()
+        // It could as well be one of the claims.
+        try await settled { if case .failed(let failure) = $0 { failure.loss == .claims } else { false } }
+        takeover.skip()
         try await settled { if case .failed(let failure) = $0 { failure.loss == .store(.swarm) } else { false } }
         takeover.skip()
         try await settled { $0 == .done }
