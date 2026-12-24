@@ -489,9 +489,10 @@ private struct HelloParams: Encodable {
     let auto_lock_ms = 15 * 60 * 1000
     let frames = ["fragment", "stream"]
     let grant_root: String
-    /// The stores the app has handed to the engine: none yet.
+    /// The stores that are the engine's alone to write. `vault_meta`, the
+    /// wallet's accounts, always is in an app.
     let grant_moved: [String] = []
-    let store_moved: [String] = []
+    let store_moved = ["vault_meta"]
 
     init(appVersion: String, freedomRoot: URL) {
         shell_version = appVersion
