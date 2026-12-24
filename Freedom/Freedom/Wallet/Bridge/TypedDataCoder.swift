@@ -22,7 +22,8 @@ enum TypedDataCoder {
     }
 
     /// Throws for a payload that can't be signed, so the page gets its
-    /// error before the user is asked anything.
+    /// error before the user is asked anything. What it returns holds only
+    /// what gets signed.
     static func decode(_ param: Any) throws -> TypedData {
         let data: Data
         if let string = param as? String {
@@ -36,6 +37,6 @@ enum TypedDataCoder {
         }
         let typed = try JSONDecoder().decode(TypedData.self, from: data)
         _ = try TypedDataHasher.signableHash(typed)
-        return typed
+        return TypedDataHasher.signedPart(of: typed)
     }
 }

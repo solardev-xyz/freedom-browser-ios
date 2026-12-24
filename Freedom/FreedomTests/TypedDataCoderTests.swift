@@ -119,6 +119,31 @@ final class TypedDataCoderTests: XCTestCase {
         XCTAssertEqual(try TypedDataHasher.signableHash(typed), try typed.signableHash())
     }
 
+    /// A page could otherwise show "Uniswap" over a signature that names
+    /// no one.
+    func testWhatIsNotSignedIsNotShown() throws {
+        let signed: [String: Any] = [
+            "types": [
+                "EIP712Domain": [["name": "chainId", "type": "uint256"]],
+                "Cart": [["name": "items", "type": "Item[][1]"], ["name": "buyer", "type": "Buyer"]],
+                "Item": [["name": "id", "type": "uint8"]], "Buyer": [["name": "ids", "type": "uint8[]"]],
+            ],
+            "primaryType": "Cart",
+            "domain": ["chainId": 100],
+            "message": ["items": [[["id": 1], ["id": 2]]], "buyer": ["ids": [3, 4]]],
+        ]
+        var padded = signed
+        padded["domain"] = ["chainId": 100, "name": "Uniswap"]
+        padded["message"] = [
+            "items": [[["id": 1, "note": "a"], ["id": 2, "note": ["b": 1]]]], "buyer": ["ids": [3, 4], "Item": 1], "to": "c",
+        ] as [String: Any]
+        let shown = try TypedDataCoder.decode(padded)
+        XCTAssertEqual(shown, try TypedDataCoder.decode(signed))
+        XCTAssertEqual(shown, try JSONDecoder().decode(TypedData.self, from: JSONSerialization.data(withJSONObject: signed)))
+        let asSent = try JSONDecoder().decode(TypedData.self, from: JSONSerialization.data(withJSONObject: padded))
+        XCTAssertEqual(try TypedDataHasher.signableHash(shown), try TypedDataHasher.signableHash(asSent))
+    }
+
     /// What a hostile page can make the app chew on has to stay small.
     func testRefusesOversizedTypes() {
         let many = Dictionary(uniqueKeysWithValues: (0..<300).map { ("T\($0)", mailType) })

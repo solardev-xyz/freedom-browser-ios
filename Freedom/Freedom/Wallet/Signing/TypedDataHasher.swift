@@ -29,6 +29,25 @@ struct TypedDataHasher {
         return (Data([0x19, 0x01]) + domain + message).web3.keccak256
     }
 
+    /// `typed` without what its types don't declare. Such values aren't in
+    /// the hash, so the user must not be shown them as if they were signed.
+    static func signedPart(of typed: TypedData) -> TypedData {
+        var signed = typed
+        signed.domain = declared(typed.domain, type: "EIP712Domain", in: typed.types)
+        signed.message = declared(typed.message, type: typed.primaryType, in: typed.types)
+        return signed
+    }
+
+    private static func declared(_ value: JSON, type: String, in types: [String: [TypedVariable]]) -> JSON {
+        if let array = ArrayType(type), let elements = value.arrayValue {
+            return .array(elements.map { declared($0, type: array.element, in: types) })
+        }
+        guard let fields = types[type], let object = value.objectValue else { return value }
+        return .object(fields.reduce(into: [:]) { signed, field in
+            signed[field.name] = object[field.name].map { declared($0, type: field.type, in: types) }
+        })
+    }
+
     /// Bounds on the type text a page can make the app hash. Real payloads
     /// have a handful of types.
     private static let maxTypes = 256
@@ -111,7 +130,7 @@ struct TypedDataHasher {
         }
         var names: Set<String> = []
         return try types[type, default: []].compactMap { field in
-            guard Self.isName(field.name), names.insert(field.name).inserted else {
+            guard Self.isFieldName(field.name), names.insert(field.name).inserted else {
                 throw Error.invalid("\(type) has an invalid field name.")
             }
             guard field.type.utf8.count <= Self.maxNameLength else {
@@ -129,9 +148,15 @@ struct TypedDataHasher {
     /// structure, which could make two sets of types read the same. Wider
     /// than an identifier on purpose: Hyperliquid signs
     /// `HyperliquidTransaction:Withdraw`.
-    private static func isName(_ name: String) -> Bool {
+    private static func isName(_ name: some StringProtocol) -> Bool {
         (1...maxNameLength).contains(name.utf8.count)
             && name.utf8.allSatisfy { (0x21...0x7e).contains($0) && !"()[],".utf8.contains($0) }
+    }
+
+    /// A field may be called `Token name`: no type has a space in it, so the
+    /// first one still ends the type.
+    private static func isFieldName(_ name: String) -> Bool {
+        name.utf8.count <= maxNameLength && name.split(separator: " ", omittingEmptySubsequences: false).allSatisfy(isName)
     }
 
     /// `Order[]` or `Order[2]`, one dimension at a time from the outside.

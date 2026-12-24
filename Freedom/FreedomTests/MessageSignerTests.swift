@@ -100,4 +100,25 @@ final class MessageSignerTests: XCTestCase {
         let recovered = try KeyUtil.recoverPublicKey(message: hash, signature: sigBytes)
         XCTAssertEqual(recovered.lowercased(), account0)
     }
+
+    /// `fixed-struct-array` of `typed-data-vectors.json`, which web3.swift's
+    /// own encoder hashes differently from ethers.
+    func testTypedDataSignsTheHashEthersGives() async throws {
+        let vault = try await makeUnlockedVault()
+        let typed = try TypedDataCoder.decode(#"""
+        {
+          "types": {
+            "EIP712Domain": [{"name": "name", "type": "string"}],
+            "M": [{"name": "a", "type": "S[2]"}],
+            "S": [{"name": "n", "type": "string"}]
+          },
+          "primaryType": "M",
+          "domain": {"name": "N"},
+          "message": {"a": [{"n": "x"}, {"n": "y"}]}
+        }
+        """#)
+        let signature = try XCTUnwrap(MessageSigner.signTypedData(typed, vault: vault).web3.hexData)
+        let hash = try XCTUnwrap("0x1964e757428b421b16b88399369e496a1e6f4226c7e723746463817884ff2816".web3.hexData)
+        XCTAssertEqual(try KeyUtil.recoverPublicKey(message: hash, signature: signature).lowercased(), account0)
+    }
 }
