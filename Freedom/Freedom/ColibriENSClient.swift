@@ -144,6 +144,7 @@ final class ColibriENSClient {
         // set explicitly rather than relying on the binding's default so a
         // future default change upstream can't silently widen our window.
         client.maxLatestAgeSeconds = 60
+        client.skipForkSchedule = ColibriDiskStorage.skipForkSchedule
         // `checkpointz` is left empty on purpose: since 1.1.30 the binding
         // falls back to its per-chain public checkpointz defaults at
         // runtime (plus witness verification across the Weak Subjectivity
@@ -223,8 +224,15 @@ enum ColibriDiskStorage {
     /// state costs verified resolution entirely.
     /// The pinned colibri-stateless-swift version. Also drives the
     /// proof-request `version` field for checkpoint recovery (below).
-    static let packageVersion = "3.2.4"
+    static let packageVersion = "3.2.5"
     private static let storageFormatVersion = packageVersion
+
+    /// 3.2.5 can learn of a new fork from a beacon host, by asking for its
+    /// `/eth/v1/config/fork_schedule` before a read. Off on every client,
+    /// as on desktop: one more server would see when the user reads
+    /// something, and the forks known today are built in. A fork scheduled
+    /// later needs a package bump.
+    nonisolated static let skipForkSchedule = true
 
     /// The encoded client version a remote prover routes proof formats
     /// by: `major * 65536 + minor * 256 + patch` of the installed package
