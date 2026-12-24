@@ -26,6 +26,8 @@ final class LogScanRoutingTests: XCTestCase {
             .failure(URLError(.cannotConnectToHost))
         }
         private(set) var hits: [(host: String, from: Int, to: Int)] = []
+        /// How long a host takes.
+        var delays: [String: Duration] = [:]
 
         var closure: ChainDataRouter.Transport {
             { [self] url, body, _ in
@@ -34,10 +36,11 @@ final class LogScanRoutingTests: XCTestCase {
                 let from = LogScanRange.blockNumber(filter?["fromBlock"]) ?? -1
                 let to = LogScanRange.blockNumber(filter?["toBlock"]) ?? -1
                 let host = url.host ?? ""
-                let respond = lock.withLock { () -> (String, Int, Int) -> Result<Data, Error> in
+                let (respond, delay) = lock.withLock {
                     hits.append((host, from, to))
-                    return self.respond
+                    return (self.respond, delays[host])
                 }
+                if let delay { try await Task.sleep(for: delay) }
                 return try respond(host, from, to).get()
             }
         }
@@ -209,10 +212,12 @@ final class LogScanRoutingTests: XCTestCase {
     }
 
     /// Whatever the user set: three answers wanted and the third missing,
-    /// or "Direct RPC" read first.
+    /// or "Direct RPC" read first. The one that lists the transfer answers
+    /// last, and the one that is down is out of the pool the second time.
     func testDisagreementIsNeverSettledWhateverThePolicy() async throws {
         let from = transfers[1].block - 100
         let scan = scanRequest(from: from, to: from + 4_999)
+        transport.delays = ["capped.example": .milliseconds(60)]
         for policy in [
             ChainAccessPolicy(readOrder: [.quorum, .direct], broadcastOrder: [.direct], quorumK: 3, quorumM: 3),
             ChainAccessPolicy(readOrder: [.direct, .quorum], broadcastOrder: [.direct], quorumK: 3, quorumM: 2),
@@ -233,10 +238,48 @@ final class LogScanRoutingTests: XCTestCase {
             }
         }
         // Agreeing answers are a quorum's, also with "Direct RPC" first.
-        publicEndpoints(logs: transfers)
         now += LogRangeMemory.cooldown
+        publicEndpoints(logs: transfers)
         let tier = await source(scan)
         XCTAssertEqual(tier, .quorum)
+    }
+
+    /// Whoever wants three to agree is told what three can serve, and gets
+    /// no single answer for the rest.
+    func testAStricterUserNeverGetsOneEndpointsWord() async throws {
+        bundle.registry.policyOverrides[gnosis] = ChainAccessPolicy(
+            readOrder: [.quorum, .direct], broadcastOrder: [.direct], quorumK: 3, quorumM: 3
+        )
+        publicEndpoints(logs: transfers)
+        for _ in 0..<2 {
+            let response = try await serve(scanRequest(from: deployBlock, to: head))
+            XCTAssertNil(response["result"], "\(response)")
+        }
+    }
+
+    /// Three of five: as many as were asked for decide, also when two that
+    /// agree on less were faster, and nobody does where they can't be had and
+    /// the rest disagree.
+    func testTheMajorityTheUserAskedForDecides() async throws {
+        bundle.chainStore.updateRPCURLs(forChainID: gnosis, ["a", "b", "c", "d", "e"].map { "https://\($0).example" })
+        bundle.registry.policyOverrides[gnosis] = ChainAccessPolicy(
+            readOrder: [.quorum, .direct], broadcastOrder: [.direct], quorumK: 5, quorumM: 3
+        )
+        let from = transfers[1].block - 100
+        transport.delays = ["c.example": .milliseconds(30), "d.example": .milliseconds(30), "e.example": .milliseconds(30)]
+        for isDown in [false, true] {
+            transport.respond = { [unowned self] host, _, _ in
+                switch host {
+                case "a.example", "b.example": .success(result([Any]()))
+                case "c.example" where isDown: .failure(URLError(.cannotConnectToHost))
+                default: .success(result([rpcLog(transfers[1])]))
+                }
+            }
+            for _ in 0..<2 {
+                let response = try await serve(scanRequest(from: from, to: from + 4_999))
+                XCTAssertEqual((response["result"] as? [Any])?.count, isDown ? nil : 1, "\(response)")
+            }
+        }
     }
 
     /// The lone endpoint left must not settle a span two have served,

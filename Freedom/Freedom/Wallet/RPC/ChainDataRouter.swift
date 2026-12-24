@@ -204,9 +204,13 @@ final class ChainDataRouter {
         var keeper = ErrorKeeper(rank: logRange.map { range in { range.rankOfEndpoint($0) } } ?? options.rankError)
 
         var order = options.sources.map { sources in policy.readOrder.filter(sources.contains) } ?? policy.readOrder
-        // Nobody notices a log that one server leaves out, so its word is a
-        // scan's last resort, whatever order the user reads in.
-        if logRange != nil { order = order.filter { $0 != .direct } + order.filter { $0 == .direct } }
+        // Nobody notices a log that one server leaves out. So its word is a
+        // scan's last resort, whatever order the user reads in, and none for
+        // a user who wants more than two to agree.
+        if logRange != nil, order.contains(.quorum), let direct = order.firstIndex(of: .direct) {
+            order.remove(at: direct)
+            if policy.effectiveQuorumM <= 2 { order.append(.direct) }
+        }
         for (index, source) in order.enumerated() {
             if (directOnly || options.directOnly) && source != .direct { continue }
             try Task.checkCancellation()
@@ -902,14 +906,13 @@ final class ChainDataRouter {
         )
     }
 
-    /// A span that two endpoints have answered is never settled by the word
-    /// of one: they can disagree, also when the quorum asks for more than
-    /// two. Counts the whole pool: a member quarantined for being down does
-    /// not make its span anyone's.
+    /// A span a quorum has verified is never settled by one endpoint's
+    /// word. Counts the whole pool: a member quarantined for being down
+    /// does not make its span anyone's.
     private func quorumOwns(_ range: LogScanRange, chainID: Int, policy: ChainAccessPolicy) -> Bool {
         logRanges.quorumHasServed(
             chainID: chainID, urls: registry.configuredRPCURLs(forChainID: chainID),
-            m: min(2, policy.effectiveQuorumM), span: range.span
+            m: policy.effectiveQuorumM, span: range.span
         )
     }
 
