@@ -23,6 +23,7 @@ final class RecordingBridgeReplies: SwarmBridgeReplies {
 @MainActor
 final class StubBridgeHost: SwarmBridgeHost {
     var displayURL: URL?
+    var listener: OriginIdentity? { OriginIdentity.from(displayURL: displayURL) }
     var pendingSwarmApproval: ApprovalRequest? {
         didSet {
             if let request = pendingSwarmApproval {
