@@ -87,7 +87,13 @@ final class SwarmSubscriptionRegistryTests: XCTestCase {
             )
         }
         let leaving = Leaving()
-        leaving.committed = { [owner] in registry.cancelByOwner(owner) }
+        // The harness keeps its stand-ins, so the real socket goes by itself.
+        var socket: SwarmSubscriptionSocket? = SwarmSubscriptionSocket(kind: "gsoc", key: Self.key)
+        weak let released = socket
+        leaving.committed = { [owner] in
+            registry.cancelByOwner(owner)
+            socket = nil
+        }
         let view = WKWebView()
         view.navigationDelegate = leaving
         await withCheckedContinuation { finished in
@@ -96,6 +102,7 @@ final class SwarmSubscriptionRegistryTests: XCTestCase {
         }
         XCTAssertEqual(registry.activeCount(origin: "https://a.example"), 0)
         XCTAssertTrue(harness.handles.values.allSatisfy(\.cancelled))
+        XCTAssertNil(released)
     }
 
     func testUnsubscribeIsOriginScopedAndReleasesLastPipeline() async throws {
