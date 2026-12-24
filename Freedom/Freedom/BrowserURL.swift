@@ -194,8 +194,7 @@ enum BrowserURL: Hashable {
     /// What is encoded already stays (`foo.eth/a%20b/ü`), where `URL(string:)`
     /// would encode its `%` again.
     private static func typedTail(_ typed: Substring) -> String? {
-        let asTyped = URL(string: "ens://name\(typed)", encodingInvalidCharacters: false)
-        if let asTyped { return extractTail(asTyped) }
+        if URL(string: "ens://name\(typed)", encodingInvalidCharacters: false) != nil { return String(typed) }
         let encoded = typed.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).map { part in
             let pieces = part.split(separator: "%", omittingEmptySubsequences: false)
             return pieces.enumerated().map { index, piece in
@@ -204,7 +203,7 @@ enum BrowserURL: Hashable {
                     + (piece.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")
             }.joined()
         }.joined(separator: "#")
-        return URL(string: "ens://name\(encoded)", encodingInvalidCharacters: false).map(extractTail)
+        return URL(string: "ens://name\(encoded)", encodingInvalidCharacters: false) == nil ? nil : encoded
     }
 
     private static func looksLikeHostname(_ s: String) -> Bool {
