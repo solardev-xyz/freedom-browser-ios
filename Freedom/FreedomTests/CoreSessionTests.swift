@@ -26,6 +26,24 @@ final class CoreSessionTests: XCTestCase {
         XCTAssertEqual(names, [Name(name: "one"), Name(name: "two")])
     }
 
+    func testAPagesRequestSaysWhichPageItIs() async throws {
+        let engine = ScriptedEngine()
+        let session = try await engine.session()
+        let page = CorePage(origin: "ens://a.eth", top_origin: "", frame: 0, navigation: 7, agent: false)
+        async let answer: Nothing = session.request("a", as: .page(page), deadline: .steps)
+        let asked = try await engine.next()
+        nonisolated struct Asked: Decodable {
+            struct Context: Decodable { let caller: String; let page: CorePage }
+            let context: Context
+        }
+        let context = try JSONDecoder().decode(Asked.self, from: Data(asked.utf8)).context
+        XCTAssertEqual(context.caller, "page")
+        XCTAssertEqual(context.page, page)
+        XCTAssertFalse(asked.contains("transport_key"), asked)
+        engine.answer(2, #""result":{}"#)
+        _ = try await answer
+    }
+
     func testAnErrorIsThrownWithItsDetails() async throws {
         let engine = ScriptedEngine()
         let session = try await engine.session()
@@ -400,6 +418,24 @@ final class CoreSessionTests: XCTestCase {
         }
     }
 
+    func testEventsAreHeardInTheirOrder() async throws {
+        let engine = ScriptedEngine()
+        let (events, feed) = AsyncStream.makeStream(of: CoreEvent.self)
+        let session = try await engine.session(events: feed)
+        for number in 1...3 {
+            engine.message(#"{"type":"event","event":"a.\#(number)","data":{"name":"\#(number)"}}"#)
+        }
+        engine.message(#"{"type":"event","event":"b"}"#)
+        engine.end(.closed)
+        engine.message(#"{"type":"event","event":"late"}"#)
+        var heard: [CoreEvent] = []
+        for await event in events { heard.append(event) }
+        let end = await session.ended()
+        XCTAssertEqual(end, .closed)
+        XCTAssertEqual(heard.map(\.name), ["a.1", "a.2", "a.3", "b"])
+        XCTAssertEqual(heard.map { $0.data(Name.self)?.name }, ["1", "2", "3", nil])
+    }
+
     // MARK: - The end
 
     func testTheEndFailsWhatWaits() async throws {
@@ -504,7 +540,7 @@ final class CoreSessionTests: XCTestCase {
         let session = try await engine.session()
         let stack = try ChainStackBundle()
         let naming = CoreNaming(
-            runtime: CoreRuntime { _ in session },
+            runtime: CoreRuntime { _, _ in session },
             configure: { NameResolver.configuration(settings: stack.settings, chains: stack.chainStore, endpoints: $0) },
             availability: { .init(ready: false, enabled: false) }, deadline: .milliseconds(300)
         )
@@ -537,7 +573,7 @@ final class CoreSessionTests: XCTestCase {
         final class Answered { var isOn = false }
         let answered = Answered()
         let naming = CoreNaming(
-            runtime: CoreRuntime { _ in session },
+            runtime: CoreRuntime { _, _ in session },
             configure: {
                 if answered.isOn { Thread.sleep(forTimeInterval: 1.2) }
                 return NameResolver.configuration(settings: stack.settings, chains: stack.chainStore, endpoints: $0)
@@ -569,6 +605,30 @@ final class CoreSessionTests: XCTestCase {
         let end = await session.ended()
         XCTAssertEqual(end, .hung)
         try await assertStopsReading(session.reader)
+    }
+
+    /// The time a user takes to answer a prompt isn't the engine's.
+    func testAPromptStopsItsRequestsClock() async throws {
+        let engine = ScriptedEngine(closes: false)
+        let answered = Gate()
+        let session = try await engine.session(
+            ["approval.request": { _ in
+                await answered.wait()
+                return Nothing()
+            }],
+            tick: .milliseconds(1)
+        )
+        let asked = Task { () -> Nothing in try await session.request("a", deadline: .steps) }
+        let id = try await engine.request("a")
+        engine.ask(1, "approval.request")
+        // More ticks than the request has.
+        try await waitUntil { await session.ticks > 300 }
+        answered.open()
+        _ = try await engine.next()
+        engine.answer(id, #""result":{}"#)
+        _ = try await asked.value
+        let hangs = Task { () -> Nothing in try await session.request("a", deadline: .steps) }
+        await assertThrows(CoreEnd.hung) { _ = try await hangs.value }
     }
 
     func testAnEngineThatNeverEndsIsNoticed() async throws {
@@ -613,8 +673,9 @@ final class CoreSessionTests: XCTestCase {
 
     func testAnotherProtocolIsRefused() async throws {
         for hello in [
-            #""result":{"protocol":3,"core_version":"9","capabilities":["fragments","streams"]}"#,
-            #""result":{"protocol":2,"core_version":"9","capabilities":["fragments"]}"#,
+            #""result":{"protocol":3,"core_version":"9","capabilities":["fragments","streams"],"old_app":"done"}"#,
+            #""result":{"protocol":2,"core_version":"9","capabilities":["fragments"],"old_app":"done"}"#,
+            #""result":{"protocol":2,"core_version":"9","capabilities":["fragments","streams"]}"#,
             #""result":{}"#,
             #""error":{"code":"protocol_mismatch","message":""}"#,
         ] {
@@ -825,17 +886,20 @@ private nonisolated final class ScriptedEngine: CoreLink, @unchecked Sendable {
 
     init(
         closes: Bool = true,
-        hello: String = #""result":{"protocol":2,"core_version":"1","capabilities":["fragments","streams"]}"#
+        hello: String = #""result":{"protocol":2,"core_version":"1","capabilities":["fragments","streams"],"old_app":"open"}"#
     ) {
         self.closes = closes
         self.hello = hello
     }
 
     func session(
-        _ handlers: [String: CoreSession.Handler] = [:], tick: Duration = .seconds(1)
+        _ handlers: [String: CoreSession.Handler] = [:], events: AsyncStream<CoreEvent>.Continuation? = nil,
+        tick: Duration = .seconds(1)
     ) async throws -> CoreSession {
         let profile = CoreProfile(root: URL(filePath: "/x/"), swarmFolder: URL(filePath: "/x/swarm/"), hasOldApp: true)
-        return try await CoreSession.open(profile, appVersion: "test", handlers: handlers, tick: tick) { events in
+        return try await CoreSession.open(
+            profile, appVersion: "test", handlers: handlers, events: events, tick: tick
+        ) { events in
             self.lock.withLock { self.events = events }
             return self
         }

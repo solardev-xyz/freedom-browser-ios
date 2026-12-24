@@ -2,11 +2,56 @@ import Foundation
 
 /// Who asks (freedom-core design 0001, Caller context). The app says it, a
 /// page never does.
-public enum CoreCaller: String, Codable, Sendable {
+public enum CoreCaller: Encodable, Sendable, Equatable {
     /// The app's own screens.
     case chrome
     /// The app's own work, with no tap behind it.
     case shell
+    /// A web page, as the app knows it.
+    case page(CorePage)
+
+    private enum Keys: CodingKey { case caller, page }
+
+    public func encode(to encoder: Encoder) throws {
+        var members = encoder.container(keyedBy: Keys.self)
+        switch self {
+        case .chrome: try members.encode("chrome", forKey: .caller)
+        case .shell: try members.encode("shell", forKey: .caller)
+        case .page(let page):
+            try members.encode("page", forKey: .caller)
+            try members.encode(page, forKey: .page)
+        }
+    }
+}
+
+/// The document a page's request came from (freedom-core design 0012,
+/// PageContext).
+public struct CorePage: Codable, Sendable, Hashable {
+    /// The key its permissions are under, or nothing for a document without
+    /// one. What is read from outside is asked for it all the same.
+    public var origin: String
+    /// The same of the page at the top of its tab.
+    public var top_origin: String
+    public var frame: Int
+    /// The document's own number. No two in one run have the same.
+    public var navigation: Int
+    /// Whether an agent holds the tab. A request that doesn't say so gets no
+    /// "Always allow". What the engine sends about a page has it never.
+    public var agent: Bool?
+    /// The `ipns://` key a page with a DNS name was loaded from. The engine
+    /// checks before each use of a permission that the name still leads there.
+    public var transport_key: String?
+
+    public init(
+        origin: String, top_origin: String, frame: Int, navigation: Int, agent: Bool?, transport_key: String? = nil
+    ) {
+        self.origin = origin
+        self.top_origin = top_origin
+        self.frame = frame
+        self.navigation = navigation
+        self.agent = agent
+        self.transport_key = transport_key
+    }
 }
 
 /// The engine's answer to a request it didn't fulfil.
@@ -60,6 +105,24 @@ public struct CoreRequest: Sendable, Equatable {
     public func members() throws -> CoreMembers { try CoreMembers(json) }
 }
 
+/// Something the engine says by itself. It says that something has changed,
+/// and never what a screen needs: that is asked for.
+public struct CoreEvent: Sendable, Equatable {
+    /// `vault.locked`, `approval.changed`, `send.changed`, …
+    public let name: String
+    private let json: Data?
+
+    init(name: String, data: Data?) {
+        self.name = name
+        json = data
+    }
+
+    /// The members the event defines, or nil when they aren't of that shape.
+    public func data<Content: Decodable>(_: Content.Type = Content.self) -> Content? {
+        json.flatMap { try? JSONDecoder().decode(Content.self, from: $0) }
+    }
+}
+
 /// A reply that is JSON already. It goes out as it is written, and only
 /// whole: nothing else can hold one.
 public struct CoreJSON: Encodable, Sendable, Equatable {
@@ -92,7 +155,7 @@ enum CoreMessage: Equatable {
     case request(id: UInt64, CoreRequest)
     case response(id: UInt64, CoreOutcome)
     case cancel(id: UInt64)
-    case event(String)
+    case event(CoreEvent)
 
     init(_ json: Data) throws {
         let members = try CoreMembers(json)
@@ -116,7 +179,7 @@ enum CoreMessage: Equatable {
             default: throw CoreMalformed()
             }
         case "cancel": self = .cancel(id: try id())
-        case "event": self = .event(try members.read("event"))
+        case "event": self = .event(CoreEvent(name: try members.read("event"), data: members["data"]))
         default: throw CoreMalformed()
         }
     }
@@ -124,7 +187,7 @@ enum CoreMessage: Equatable {
     // MARK: - Writing them
 
     static func request(_ id: UInt64, _ method: String, _ params: some Encodable, _ caller: CoreCaller) throws -> Data {
-        try encode(RequestEnvelope(id: id, method: method, params: params, context: .init(caller: caller)))
+        try encode(RequestEnvelope(id: id, method: method, params: params, context: caller))
     }
 
     static func cancel(_ id: UInt64) -> Data {
@@ -384,13 +447,11 @@ private extension Data {
 // Outside the functions that use them: Swift nests no type in a generic one.
 
 private struct RequestEnvelope<Params: Encodable>: Encodable {
-    struct Context: Encodable { let caller: CoreCaller }
-
     let type = "request"
     let id: UInt64
     let method: String
     let params: Params
-    let context: Context
+    let context: CoreCaller
 }
 
 private struct ReplyEnvelope<Value: Encodable>: Encodable {

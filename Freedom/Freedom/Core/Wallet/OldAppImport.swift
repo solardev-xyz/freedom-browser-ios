@@ -1,0 +1,274 @@
+import CoreKit
+import Foundation
+import Observation
+
+/// The wallet of the app before the engine, in one of the Keychain's places.
+nonisolated struct OldWallet: Codable, Identifiable, Equatable, Sendable {
+    let place: WalletCopy.Place
+    let address: String
+
+    var id: String { "\(place.rawValue) \(address)" }
+}
+
+/// Takes over what the app before the engine left on the phone
+/// (freedom-core's design 0021). Until it is done the engine loads none of
+/// it, so nothing is lost by waiting, and nothing half taken is ever used.
+@MainActor
+@Observable
+final class OldAppImport: CoreListener {
+    enum State: Equatable {
+        /// The engine hasn't said, or can't.
+        case unknown
+        case working
+        /// The wallet has to be opened once, which takes the user.
+        case needsWallet(Found)
+        case failed(Failure)
+        case done
+    }
+
+    struct Found: Equatable {
+        var wallets: [OldWallet] = []
+        /// How many places have one that doesn't read, or not yet: iCloud
+        /// may still be bringing it.
+        var unread = 0
+        /// It has been taken over, and is locked again.
+        var isHere = false
+    }
+
+    struct Failure: Equatable {
+        /// Nil where it is none of them.
+        let store: OldStores.Store?
+        let why: String
+        /// The user can go on without what doesn't read.
+        var canSkip: Bool { store != nil }
+    }
+
+    private(set) var state = State.unknown
+
+    @ObservationIgnored private let runtime: CoreRuntime
+    @ObservationIgnored private let wallet: PhoneWallet
+    @ObservationIgnored private let stores: OldStores
+    @ObservationIgnored private var work: Task<Void, Never>?
+    /// What the user goes on without, and the old app's file of claims if
+    /// that doesn't read.
+    @ObservationIgnored private var skipped: Set<OldStores.Store> = []
+    @ObservationIgnored private var claimsAreLost = false
+    /// The user typed the phrase in, and says that it is the old wallet's.
+    @ObservationIgnored private var isSamePhrase = false
+
+    init(runtime: CoreRuntime, wallet: PhoneWallet, stores: OldStores) {
+        self.runtime = runtime
+        self.wallet = wallet
+        self.stores = stores
+        runtime.add(self)
+    }
+
+    // MARK: - The engine
+
+    func began(_ run: CoreRuntime.Run) { proceed() }
+    func ended(_: CoreEnd) {}
+
+    func heard(_ event: CoreEvent) {
+        guard event.name == "vault.unlocked" else { return }
+        if state == .done { cleanUpWallet() } else { proceed() }
+    }
+
+    // MARK: - What the user can do
+
+    /// Makes a wallet of the old app the engine's own. iOS asks for a face.
+    func open(_ old: OldWallet, withCopy: Bool) async throws {
+        try await hold {
+            stores.defaults.set(withCopy, forKey: Self.copyWanted)
+            _ = try await wallet.takeOver(old, withCopy: withCopy)
+        }
+    }
+
+    /// For one that doesn't read. `isOldOne` is what the user says of it.
+    func open(phrase: String, isOldOne: Bool, withCopy: Bool) async throws {
+        try await hold {
+            isSamePhrase = isOldOne
+            _ = try await wallet.restore(phrase: phrase, withCopy: withCopy)
+        }
+    }
+
+    /// The last choice: the accounts, the sites' connections to the wallet
+    /// and their feeds are lost.
+    func goOnWithoutWallet() {
+        skipped.formUnion(OldStores.Store.ofTheWallet)
+        proceed()
+    }
+
+    func tryAgain() { proceed() }
+
+    /// Goes on without what doesn't read.
+    func skip() {
+        guard case .failed(let failure) = state, let store = failure.store else { return }
+        if store == .swarm { claimsAreLost = true } else { skipped.insert(store) }
+        proceed()
+    }
+
+    // MARK: - Step by step
+
+    /// The wallet's own events begin the rest, once it is there for good.
+    private func hold(_ body: () async throws -> Void) async throws {
+        await work?.value
+        isHeld = true
+        defer {
+            isHeld = false
+            proceed()
+        }
+        try await body()
+    }
+
+    @ObservationIgnored private var isHeld = false
+
+    private func proceed() {
+        guard !isHeld else { return }
+        let before = work
+        work = Task {
+            await before?.value
+            do { try await go() } catch { failed(nil, error) }
+        }
+    }
+
+    private func go() async throws {
+        let run = try await runtime.run()
+        switch run.oldApp {
+        case .done:
+            state = .done
+            await cleanUpStores()
+        case .taken:
+            state = .working
+            try await runtime.restart()
+        case .open:
+            guard try await isWalletReady() else { return }
+            state = .working
+            guard try await takeStores() else { return }
+            try await runtime.restart()
+        }
+    }
+
+    /// Whether the rest can go on, with the wallet or without.
+    private func isWalletReady() async throws -> Bool {
+        if skipped.isSuperset(of: OldStores.Store.ofTheWallet) { return true }
+        let vault: VaultStatus = try await runtime.ask("vault.status")
+        if vault.exists {
+            if vault.unlocked { return true }
+            state = .needsWallet(Found(isHere: true))
+            return false
+        }
+        let list: Listed = try await runtime.ask("old_wallet.list")
+        guard try list.wallets.isEmpty && list.failed.isEmpty && !stores.needWallet() else {
+            state = .needsWallet(Found(wallets: list.wallets, unread: list.failed.count))
+            return false
+        }
+        skipped.formUnion(OldStores.Store.ofTheWallet)
+        return true
+    }
+
+    /// False where one of them didn't go, which `state` has then.
+    private func takeStores() async throws -> Bool {
+        let status: Status = try await runtime.ask("old_app.status")
+        for store in OldStores.Store.allCases where status.taken[store.rawValue] == nil && !skipped.contains(store) {
+            do {
+                try await take(store)
+            } catch let error as CoreError where store == .accounts && error.code == "other_wallet" {
+                // The list is of another phrase, and would name this one's
+                // accounts wrongly.
+                skipped.insert(store)
+            } catch {
+                failed(store, error)
+                return false
+            }
+        }
+        let _: CoreSession.Nothing = try await runtime.ask(
+            "old_app.finish", Finish(without: skipped.map(\.rawValue).sorted())
+        )
+        return true
+    }
+
+    private func take(_ store: OldStores.Store) async throws {
+        let isLost = store == .swarm && claimsAreLost
+        let rows = try isLost ? stores.swarmWithoutClaims() : stores.rows(of: store)
+        var from = 0
+        repeat {
+            // A request has to fit one frame, which is a mebibyte.
+            var to = from, bytes = 0
+            while to < rows.count {
+                bytes += try JSONEncoder().encode(rows[to]).count + 1
+                guard bytes < 512 * 1024 || to == from else { break }
+                to += 1
+            }
+            let _: Answer = try await runtime.ask("old_app.take", Take(
+                store: store.rawValue, from: from, rows: Array(rows[from..<to]), last: to == rows.count,
+                same_phrase: store == .accounts && isSamePhrase ? true : nil, claims: isLost ? "unknown" : nil
+            ))
+            from = to
+        } while from < rows.count
+    }
+
+    private func failed(_ store: OldStores.Store?, _ error: Error) {
+        state = .failed(Failure(store: store, why: (error as? CoreError)?.message ?? error.localizedDescription))
+    }
+
+    // MARK: - Afterwards
+
+    /// The rows the engine has. What it left stays where it is, and so does
+    /// all of a store the user went on without.
+    private func cleanUpStores() async {
+        guard let status: Status = try? await runtime.ask("old_app.status") else { return }
+        for (name, answer) in status.taken where answer.left?.isEmpty == true {
+            if let store = OldStores.Store(rawValue: name) { try? stores.remove(store) }
+        }
+    }
+
+    /// Whether the user wanted a copy of the wallet that was taken over.
+    private static let copyWanted = "oldWalletCopyWanted"
+
+    /// The old wallet goes once the new one has opened, in an engine after
+    /// the one that took it over. The one in the iCloud Keychain stays: the
+    /// user's other phones may still be using it.
+    private func cleanUpWallet() {
+        Task {
+            let list: Listed = try await runtime.ask("old_wallet.list")
+            try await wallet.read()
+            guard let old = list.wallets.first(where: { $0.place == .device }),
+                  old.address == wallet.accounts.first?.address else { return }
+            if stores.defaults.bool(forKey: Self.copyWanted) {
+                let copies = try await wallet.copies().copies
+                if !copies.contains(where: { $0.is_this_wallets == true }) { try await wallet.makeCopy() }
+            }
+            let _: CoreSession.Nothing = try await runtime.ask("old_wallet.delete", old)
+            stores.defaults.removeObject(forKey: Self.copyWanted)
+        }
+    }
+}
+
+// MARK: - What it asks and is told
+
+nonisolated private struct VaultStatus: Decodable { let exists, unlocked: Bool }
+
+nonisolated private struct Listed: Decodable {
+    struct Failed: Decodable {}
+
+    let wallets: [OldWallet]
+    let failed: [Failed]
+}
+
+nonisolated private struct Answer: Decodable {
+    struct Left: Decodable {}
+
+    let left: [Left]?
+}
+
+nonisolated private struct Status: Decodable { let taken: [String: Answer] }
+nonisolated private struct Finish: Encodable { let without: [String] }
+
+nonisolated private struct Take: Encodable {
+    let store: String
+    let from: Int
+    let rows: [JSONValue]
+    let last: Bool
+    let same_phrase: Bool?
+    let claims: String?
+}

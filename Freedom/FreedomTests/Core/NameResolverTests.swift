@@ -320,7 +320,7 @@ final class NameResolverTests: XCTestCase {
     }
 
     func testAnEngineThatCannotStart() async throws {
-        let runtime = CoreRuntime { _ in throw CoreEnd.storage }
+        let runtime = CoreRuntime { _, _ in throw CoreEnd.storage }
         let resolver = NameResolver(
             runtime: runtime, settings: stack.settings, chains: stack.chainStore, myotis: light
         )

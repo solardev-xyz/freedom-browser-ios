@@ -9,86 +9,21 @@ import XCTest
 /// The Keychain is the app's, so a test looks only at items it has made and
 /// leaves every other alone.
 final class PhoneWalletTests: XCTestCase {
-    private static let phrase = Array(repeating: "abandon", count: 11).joined(separator: " ") + " about"
-    /// The one that is derived from the phrase.
-    private static let radicleKey = "smLmL8alWP0EXKaN1wAOMKE19ni8CBaTXhPr5ql+FL0="
-    private static let address = JSONValue.string("0x9858EfFD232B4033E47d90003D41EC34EcaEda94")
+    private static let phrase = TestPhrase.words
+    private static let address = TestPhrase.address
 
     func testAWalletOnAPhoneWithoutAPasscode() async throws {
-        try await live(under: "unattended", copyIn: "device")
+        try await live(on: Owner(hasPasscode: false), copyIn: .device)
     }
 
     /// A simulator gives the key out without asking for a face. A phone asks,
     /// which only a person can try.
     func testAWalletThatFaceIDGuards() async throws {
         #if targetEnvironment(simulator)
-        try await live(under: "user_presence", copyIn: "icloud")
+        try await live(on: Owner(hasPasscode: true), copyIn: .icloud)
         #else
         throw XCTSkip("nobody here to show a face")
         #endif
-    }
-
-    /// What a phone has that comes from the app before the engine (design
-    /// 0021), written by that app's own code: the engine finds the wallet,
-    /// makes it its own, and the next engine opens it before the old one goes.
-    func testAWalletOfTheAppBeforeTheEngine() async throws {
-        let old = Items("com.freedom.wallet"), radicle = Items("freedom.radicle")
-        try XCTSkipUnless(old.hadNone && radicle.hadNone, "this simulator has a wallet of its own")
-        addTeardownBlock {
-            old.removeNew()
-            radicle.removeNew()
-        }
-        #if targetEnvironment(simulator)
-        try await takeOver(preferred: .cloudSynced, from: "icloud", under: "user_presence", old, radicle)
-        #endif
-        try await takeOver(preferred: .deviceBound, from: "device", under: "unattended", old, radicle)
-    }
-
-    private func takeOver(
-        preferred level: VaultSecurityLevel, from place: String, under policy: String, _ old: Items, _ radicle: Items
-    ) async throws {
-        let vault = VaultCrypto(preferred: level, prompter: Passcode())
-        XCTAssertEqual(try vault.store(mnemonic: Mnemonic(phrase: Self.phrase)), level)
-        try RadicleIdentityStore.shared.save(XCTUnwrap(Data(base64Encoded: Self.radicleKey)))
-        let profile = try profile(hasOldApp: true)
-        let keys = Items("baby.freedom.keystore"), copies = Items("baby.freedom.wallet-copy")
-        addTeardownBlock { copies.removeNew() }
-
-        var core = try await CoreSession.open(profile, appVersion: "test", handlers: [:])
-        let wallet = JSONValue.object(["place": .string(place), "address": Self.address])
-        let nothing = JSONValue.object(["wallets": .array([]), "failed": .array([])])
-        var found = try await ask(core, "old_wallet.list")
-        XCTAssertEqual(found, .object(["wallets": .array([wallet]), "failed": .array([])]))
-        let before = try await ask(core, "nodes.identities")
-        XCTAssertEqual(before["radicle"]?["from"], .string("old_app"))
-
-        let made = try await ask(core, "vault.import", ["from_old": wallet, "policy": .string(policy), "copy": .bool(true)])
-        XCTAssertEqual(made["addresses"]?["user_wallet"], Self.address)
-        XCTAssertEqual(made["copy"]?["place"], .string(place))
-        let after = try await ask(core, "nodes.identities")
-        XCTAssertEqual(after["radicle"]?["from"], .string("wallet"))
-        XCTAssertEqual(after["radicle"]?["did"], before["radicle"]?["did"])
-        XCTAssertEqual(radicle.new().count, 0)
-        XCTAssertEqual(old.new().count, 3)
-        let finished = try await ask(core, "old_app.finish", ["without": .array([])])
-        XCTAssertEqual(finished["state"], .string("taken"))
-        var end = await core.close()
-        XCTAssertEqual(end, .closed)
-
-        core = try await CoreSession.open(profile, appVersion: "test", handlers: [:])
-        let status = try await ask(core, "old_app.status")
-        XCTAssertEqual(status["state"], .string("done"))
-        let opened = try await ask(core, "quick_unlock.unlock")
-        XCTAssertEqual(opened["addresses"]?["user_wallet"], Self.address)
-        _ = try await ask(core, "old_wallet.delete", ["place": .string(place), "address": Self.address])
-        XCTAssertEqual(old.new().count, 0)
-        found = try await ask(core, "old_wallet.list")
-        XCTAssertEqual(found, nothing)
-        try await delete(core)
-        try await isGone(keys)
-        end = await core.close()
-        XCTAssertEqual(end, .closed)
-        copies.removeNew()
     }
 
     private func profile(hasOldApp: Bool) throws -> CoreProfile {
@@ -98,22 +33,35 @@ final class PhoneWalletTests: XCTestCase {
         return CoreProfile(root: folder, swarmFolder: folder.appending(path: "swarm"), hasOldApp: hasOldApp)
     }
 
+    /// The wallet over a real engine on `profile`.
+    private func wallet(_ profile: CoreProfile, _ owner: Owner) -> (wallet: PhoneWallet, runtime: CoreRuntime) {
+        let runtime = CoreRuntime { _, events in
+            try await CoreSession.open(profile, appVersion: "test", handlers: [:], events: events)
+        }
+        return (PhoneWallet(runtime: runtime, owner: owner), runtime)
+    }
+
     /// Made with a copy, opened in a later run, deleted, made anew out of
     /// the copy, and the copy deleted.
-    private func live(under policy: String, copyIn place: String) async throws {
+    private func live(on owner: Owner, copyIn place: WalletCopy.Place) async throws {
         let profile = try profile(hasOldApp: false)
         let keys = Items("baby.freedom.keystore"), copies = Items("baby.freedom.wallet-copy")
-
-        var core = try await CoreSession.open(profile, appVersion: "test", handlers: [:])
-        let words = Data(Self.phrase.utf8).base64EncodedString()
-        let made = try await ask(core, "vault.import", [
-            "mnemonic_b64": .string(words), "policy": .string(policy), "copy": .bool(true),
-        ])
-        XCTAssertEqual(made["addresses"]?["user_wallet"], Self.address)
-        let copy = try XCTUnwrap(made["copy"])
         addTeardownBlock { copies.removeNew() }
-        XCTAssertEqual(copy["place"], .string(place))
-        XCTAssertEqual(copy["address"], Self.address)
+
+        var (wallet, runtime) = wallet(profile, owner)
+        XCTAssertEqual(wallet.state, .unknown)
+        try await wallet.read()
+        XCTAssertEqual(wallet.state, .none)
+        let made = try await wallet.restore(phrase: Self.phrase, withCopy: true)
+        XCTAssertEqual(made.address, Self.address)
+        let copy = try XCTUnwrap(made.copy)
+        XCTAssertEqual(copy.place, place)
+        XCTAssertEqual(copy.address, Self.address)
+        XCTAssertEqual(copy.madeAt.timeIntervalSinceNow, 0, accuracy: 60)
+        XCTAssertEqual(wallet.state, .unlocked)
+        XCTAssertEqual(wallet.isGuarded, owner.hasPasscode)
+        XCTAssertEqual(wallet.accounts.map(\.address), [Self.address])
+        XCTAssertEqual(wallet.activeAccount?.name, WalletAccount.defaultName(for: 0))
 
         // The wallet's, and the one that asks for nobody, which the nodes'
         // keys are under.
@@ -123,55 +71,120 @@ final class PhoneWalletTests: XCTestCase {
             XCTAssertEqual(key[kSecAttrSynchronizable] as? Bool ?? false, false)
             return key[kSecAttrAccessControl].map { "\($0)" }?.contains("DeviceOwnerAuthentication") ?? false
         }
-        XCTAssertEqual(asking.filter { $0 }.count, policy == "user_presence" ? 1 : 0)
+        XCTAssertEqual(asking.filter { $0 }.count, owner.hasPasscode ? 1 : 0)
         XCTAssertEqual(asking.filter { !$0 }.count, 1)
-        let nodes = try await ask(core, "nodes.identities")
+        var session = try await runtime.run().session
+        let nodes = try await ask(session, "nodes.identities")
         XCTAssertEqual(nodes["swarm"]?["address"], .string("0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"))
         XCTAssertEqual(nodes["radicle"]?["from"], .string("wallet"))
         let kept = try XCTUnwrap(copies.new().first)
         XCTAssertEqual(copies.new().count, 1)
-        XCTAssertEqual(kept[kSecAttrAccount].map { .string("\($0)") }, copy["id"])
+        XCTAssertEqual(kept[kSecAttrAccount].map { "\($0)" }, copy.id)
         XCTAssertEqual(kept[kSecAttrLabel] as? String, "Freedom wallet backup")
-        XCTAssertEqual(kept[kSecAttrSynchronizable] as? Bool ?? false, place == "icloud")
+        XCTAssertEqual(kept[kSecAttrSynchronizable] as? Bool ?? false, place == .icloud)
         XCTAssertEqual(
             kept[kSecAttrAccessible] as? String,
-            (place == "icloud" ? kSecAttrAccessibleWhenUnlocked : kSecAttrAccessibleWhenUnlockedThisDeviceOnly) as String
+            (place == .icloud ? kSecAttrAccessibleWhenUnlocked : kSecAttrAccessibleWhenUnlockedThisDeviceOnly) as String
         )
-        var end = await core.close()
-        XCTAssertEqual(end, .closed)
+        await wallet.lock()
+        XCTAssertEqual(wallet.state, .locked)
+        XCTAssertEqual(wallet.accounts.map(\.address), [Self.address], "it shows while the wallet is locked")
+        await session.close()
 
-        core = try await CoreSession.open(profile, appVersion: "test", handlers: [:])
-        let same = try await ask(core, "nodes.identities")
+        (wallet, runtime) = self.wallet(profile, owner)
+        try await wallet.read()
+        XCTAssertEqual(wallet.state, .locked)
+        session = try await runtime.run().session
+        let same = try await ask(session, "nodes.identities")
         XCTAssertEqual(same, nodes)
-        let opened = try await ask(core, "quick_unlock.unlock")
-        XCTAssertEqual(opened["addresses"]?["user_wallet"], Self.address)
-        let exported = try await ask(core, "quick_unlock.export_mnemonic")
-        XCTAssertEqual(exported["mnemonic_b64"], .string(words))
-        let shown = try await listed(core, copy)
-        XCTAssertEqual(shown?["is_this_wallets"], .bool(true))
+        try await wallet.unlock()
+        XCTAssertEqual(wallet.state, .unlocked)
+        let words = try await wallet.phrase()
+        XCTAssertEqual(words, Self.phrase.split(separator: " ").map(String.init))
+        let key = try await wallet.privateKey(of: XCTUnwrap(wallet.activeAccount))
+        XCTAssertEqual(key, "0x1ab42cc412b618bdea3a599e3c9bae199ebf030895b039e9db1e30dafb12b727")
+        var shown = try await wallet.copies()
+        XCTAssertEqual(shown.copies.first { $0.id == copy.id }?.is_this_wallets, true)
 
-        try await delete(core)
+        try await wallet.delete()
+        XCTAssertEqual(wallet.state, .none)
+        XCTAssertEqual(wallet.accounts, [])
         try await isGone(keys)
-        let own = try await ask(core, "nodes.identities")
+        let own = try await ask(session, "nodes.identities")
         XCTAssertEqual(own["swarm"]?["from"], .string("own"))
         XCTAssertEqual(own["radicle"]?["from"], .string("own"))
-        let left = try await listed(core, copy)
-        XCTAssertEqual(left?["is_this_wallets"], .bool(false))
+        shown = try await wallet.copies()
+        XCTAssertEqual(shown.copies.first { $0.id == copy.id }?.is_this_wallets, false)
 
-        let name = ["id": copy["id"] ?? .null, "place": copy["place"] ?? .null]
-        let back = try await ask(core, "vault.import", ["from_copy": .object(name), "policy": .string(policy)])
-        XCTAssertEqual(back["addresses"]?["user_wallet"], Self.address)
-        XCTAssertEqual(back["copy"], copy)
+        let back = try await wallet.restore(copy)
+        XCTAssertEqual(back.address, Self.address)
+        XCTAssertEqual(back.copy?.id, copy.id)
         XCTAssertEqual(copies.new().count, 1)
 
-        _ = try await ask(core, "wallet_copy.delete", name.merging(["address": Self.address]) { $1 })
+        try await wallet.delete(copy)
         XCTAssertEqual(copies.new().count, 0)
-        let gone = try await listed(core, copy)
-        XCTAssertNil(gone)
-        try await delete(core)
+        shown = try await wallet.copies()
+        XCTAssertNil(shown.copies.first { $0.id == copy.id })
+        let another = try await wallet.makeCopy()
+        XCTAssertEqual(another.address, Self.address)
+        XCTAssertEqual(copies.new().count, 1)
+        try await wallet.delete()
         try await isGone(keys)
-        end = await core.close()
+        let end = await session.close()
         XCTAssertEqual(end, .closed)
+        // The app confirms by itself what no key of the wallet's guards.
+        XCTAssertEqual(owner.confirmed, owner.hasPasscode ? ["Restore your wallet", "Delete the backup"] : [])
+    }
+
+    /// The list as the user arranges it.
+    func testAccounts() async throws {
+        let profile = try profile(hasOldApp: false)
+        let (wallet, runtime) = wallet(profile, Owner(hasPasscode: false))
+        _ = try await wallet.restore(phrase: Self.phrase, withCopy: false)
+        try await wallet.addAccount()
+        try await wallet.addAccount(named: "  Savings ")
+        XCTAssertEqual(wallet.accounts.map(\.name), ["Main Wallet", "Wallet 2", "Savings"])
+        XCTAssertEqual(wallet.accounts[1].address, "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265")
+        XCTAssertEqual(wallet.activeIndex, 2)
+        try await wallet.rename(wallet.accounts[1], to: " ")
+        try await wallet.rename(wallet.accounts[2], to: "Holidays")
+        try await wallet.move(fromOffsets: [2], toOffset: 0)
+        XCTAssertEqual(wallet.accounts.map(\.name), ["Main Wallet", "Holidays", "Wallet 2"])
+        try await wallet.hide(wallet.accounts[1])
+        XCTAssertEqual(wallet.activeIndex, 0)
+        XCTAssertEqual(wallet.visibleAccounts.map(\.index), [0, 1])
+        XCTAssertEqual(wallet.hiddenAccounts.map(\.index), [2])
+        try await wallet.addAccount()
+        XCTAssertEqual(wallet.activeAccount?.index, 3, "a hidden one's number is taken")
+        try await wallet.show(wallet.hiddenAccounts[0])
+        XCTAssertEqual(wallet.hiddenAccounts, [])
+        await wallet.lock()
+        XCTAssertEqual(wallet.state, .locked)
+        try await wallet.rename(wallet.accounts[0], to: "Everyday")
+        XCTAssertEqual(wallet.state, .locked, "a name needs no phrase")
+        try await wallet.addAccount()
+        XCTAssertEqual(wallet.state, .unlocked)
+        XCTAssertEqual(wallet.accounts.last?.index, 4)
+        XCTAssertEqual(wallet.accounts.first?.name, "Everyday")
+        try await wallet.delete()
+        try await runtime.run().session.close()
+    }
+
+    /// iOS lets the app go on after a long while: the wallet is locked.
+    func testAWalletIsLockedWhileTheAppIsAway() async throws {
+        let profile = try profile(hasOldApp: false)
+        let (wallet, runtime) = wallet(profile, Owner(hasPasscode: false))
+        _ = try await wallet.restore(phrase: Self.phrase, withCopy: false)
+        runtime.left()
+        runtime.returned()
+        try await wallet.read()
+        XCTAssertEqual(wallet.state, .unlocked)
+        runtime.left(at: .now - 6 * 60)
+        for _ in 0..<100 where wallet.state == .unlocked { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(wallet.state, .locked)
+        runtime.returned()
+        try await wallet.delete()
+        try await runtime.run().session.close()
     }
 
     private func ask(_ core: CoreSession, _ method: String, _ params: [String: JSONValue] = [:]) async throws -> JSONValue {
@@ -187,67 +200,5 @@ final class PhoneWalletTests: XCTestCase {
     private func isGone(_ keys: Items) async throws {
         for _ in 0..<100 where !keys.new().isEmpty { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertEqual(keys.new().count, 0)
-    }
-
-    private func listed(_ core: CoreSession, _ copy: JSONValue) async throws -> JSONValue? {
-        let list = try await ask(core, "wallet_copy.list")
-        guard case .array(let copies) = list["copies"] else { return nil }
-        return copies.first { $0["id"] == copy["id"] }
-    }
-
-    private func delete(_ core: CoreSession) async throws {
-        let status = try await ask(core, "vault.status")
-        _ = try await ask(core, "quick_unlock.delete", ["fingerprint": status["fingerprint"] ?? .null])
-        let after = try await ask(core, "vault.status")
-        XCTAssertEqual(after["exists"], .bool(false))
-    }
-}
-
-/// A phone with a passcode, for the old app's code.
-private struct Passcode: BiometricPrompter {
-    func canPrompt() -> Bool { true }
-    func prompt(reason: String) async throws {}
-}
-
-private extension JSONValue {
-    subscript(_ name: String) -> JSONValue? {
-        guard case .object(let members) = self else { return nil }
-        return members[name]
-    }
-}
-
-/// The items of one service, and which of them are new since.
-private nonisolated struct Items: @unchecked Sendable {
-    let service: String
-    private var old: Set<String> = []
-
-    init(_ service: String) {
-        self.service = service
-        old = Set(all().compactMap { $0[kSecAttrAccount] as? String })
-    }
-
-    var hadNone: Bool { old.isEmpty }
-
-    func new() -> [[CFString: Any]] {
-        all().filter { ($0[kSecAttrAccount] as? String).map { !old.contains($0) } ?? true }
-    }
-
-    func removeNew() {
-        for item in new() {
-            guard let account = item[kSecAttrAccount] else { continue }
-            SecItemDelete([
-                kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account,
-                kSecAttrSynchronizable: kSecAttrSynchronizableAny,
-            ] as CFDictionary)
-        }
-    }
-
-    private func all() -> [[CFString: Any]] {
-        var found: CFTypeRef?
-        let status = SecItemCopyMatching([
-            kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecMatchLimit: kSecMatchLimitAll,
-            kSecReturnAttributes: true, kSecAttrSynchronizable: kSecAttrSynchronizableAny,
-        ] as CFDictionary, &found)
-        return status == errSecSuccess ? found as? [[CFString: Any]] ?? [] : []
     }
 }

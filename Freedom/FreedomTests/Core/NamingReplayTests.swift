@@ -35,7 +35,7 @@ final class NamingReplayTests: XCTestCase {
             http: StubHTTP.client { [world] in await world!.http($0, $1) },
             gateway: { [world] url, body, _ in try await world!.gateway(url, body) }
         )
-        runtime = CoreRuntime { [world, profile] endpoints in
+        runtime = CoreRuntime { [world, profile] endpoints, _ in
             let files = CoreProfile(root: profile!, swarmFolder: profile!.appending(path: "swarm"), hasOldApp: true)
             return try await CoreSession.open(
                 files, appVersion: "test", handlers: shell.handlers(endpoints)
