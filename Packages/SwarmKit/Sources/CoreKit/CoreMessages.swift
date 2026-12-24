@@ -149,6 +149,14 @@ public enum CoreRefusal: String, Error, Sendable {
     case busy
 }
 
+/// Which of a method's rules the engine's request broke, where the design
+/// has the app say so (0015, Requests the core makes).
+public struct CoreBrokenRule: Error, Sendable, Equatable {
+    public let rule: String
+
+    public init(_ rule: String) { self.rule = rule }
+}
+
 /// A message, checked as far as the protocol goes. A value in it is still
 /// JSON, for whoever it is for to read.
 enum CoreMessage: Equatable {
@@ -204,6 +212,11 @@ enum CoreMessage: Equatable {
     static func refusal(_ id: UInt64, _ refusal: CoreRefusal) -> Data {
         let code = refusal.rawValue
         return Data(#"{"type":"response","id":\#(id),"error":{"code":"\#(code)","message":"\#(code)"}}"#.utf8)
+    }
+
+    static func refusal(_ id: UInt64, _ broken: CoreBrokenRule) -> Data {
+        let error = #"{"code":"invalid_argument","message":"\#(broken.rule)","data":{"rule":"\#(broken.rule)"}}"#
+        return Data(#"{"type":"response","id":\#(id),"error":\#(error)}"#.utf8)
     }
 
     /// The engine reads a body in base64 as it is written, so no slash may

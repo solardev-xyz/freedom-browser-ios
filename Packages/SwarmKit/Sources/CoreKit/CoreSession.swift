@@ -19,18 +19,24 @@ public struct CoreDeadline: Sendable {
     /// A page's wallet request. While the app shows one of its prompts, it
     /// is the user who takes their time.
     public static let steps = CoreDeadline(seconds: 2 * 60, waitsForPrompts: true)
-    /// A lookup or a chain read, by the `deadline_ms` it is given.
+    /// A lookup, a chain read or a page's Swarm request, by the
+    /// `deadline_ms` it is given.
     public static func session(_ milliseconds: Int) -> CoreDeadline {
         CoreDeadline(seconds: (milliseconds + 999) / 1000)
     }
+    /// An upload, however long it takes: a minute after the engine last had
+    /// anything to do with the app.
+    public static let progress = CoreDeadline(seconds: 60, isProgress: true)
 
     private let seconds: Int
     fileprivate let waitsForPrompts: Bool
+    fileprivate let isProgress: Bool
     fileprivate var patience: Int { seconds + 15 }
 
-    private init(seconds: Int, waitsForPrompts: Bool = false) {
+    private init(seconds: Int, waitsForPrompts: Bool = false, isProgress: Bool = false) {
         self.seconds = seconds
         self.waitsForPrompts = waitsForPrompts
+        self.isProgress = isProgress
     }
 }
 
@@ -65,7 +71,28 @@ public actor CoreSession {
     private struct Pending {
         let reply: CheckedContinuation<CoreOutcome, Error>
         var expires: Int
-        let waitsForPrompts: Bool
+        let deadline: CoreDeadline
+        /// Whether a result has a body behind it.
+        let hasBody: Bool
+    }
+
+    /// A body the app is sending.
+    private struct Sending {
+        let task: Task<Void, Never>?
+        /// Bytes sent that the engine hasn't let go of.
+        var outstanding = 0
+        /// Waits for it to let go of some.
+        var waiting: CheckedContinuation<Void, Never>?
+    }
+
+    /// A body the engine is sending.
+    private struct Receiving {
+        /// Arrived, and not read.
+        var held = Data()
+        /// Nil until it is over.
+        var end: Result<Void, CoreStreamError>?
+        var reader: CheckedContinuation<Data?, Error>?
+        var expires = 0
     }
 
     /// One of the engine's requests that the app is at.
@@ -103,6 +130,13 @@ public actor CoreSession {
 
     private var lastServedID: UInt64 = 0
     private(set) var serving: [UInt64: Served] = [:]
+
+    /// By the engine's requests.
+    private var sending: [UInt64: Sending] = [:]
+    /// By the app's.
+    private var receiving: [UInt64: Receiving] = [:]
+    /// Bodies nobody reads any more, until the engine has heard.
+    private var retired: Set<UInt64> = []
 
     private(set) var outbox = CoreOutbox()
     private var isWriting = false
@@ -172,6 +206,7 @@ public actor CoreSession {
     deinit {
         reader?.cancel()
         serving.values.forEach { $0.task.cancel() }
+        sending.values.forEach { $0.task?.cancel() }
         events?.finish()
         link.close()
     }
@@ -190,13 +225,30 @@ public actor CoreSession {
     /// Asks the engine and waits for its answer: the result, a `CoreError`,
     /// or the `CoreEnd` of a run that ended first. Cancelling the task
     /// cancels the request, unless the engine has already done it.
+    ///
+    /// `begun` gets the request's number before the engine gets the request:
+    /// what the engine asks for it says that number.
     public nonisolated func request<Result: Decodable & Sendable>(
         _ method: String,
         _ params: some Encodable & Sendable = Nothing(),
         as caller: CoreCaller = .chrome,
-        deadline: CoreDeadline
+        deadline: CoreDeadline,
+        begun: (@Sendable (UInt64) -> Void)? = nil
     ) async throws -> Result {
-        try await ask(method, params, caller, deadline) { try $0.value() }
+        try await ask(method, params, caller, deadline, begun) { try $0.value() }
+    }
+
+    /// The same, for an answer with a body behind it.
+    public nonisolated func body<Head: Decodable & Sendable>(
+        _ method: String,
+        _ params: some Encodable & Sendable,
+        as caller: CoreCaller = .shell,
+        deadline: CoreDeadline
+    ) async throws -> (head: Head, body: CoreBody) {
+        let (id, outcome) = try await exchange(method, params, caller, deadline, hasBody: true)
+        if case .error(let error) = outcome { throw error }
+        let body = CoreBody(self, id)
+        return (try outcome.value(), body)
     }
 
     /// The same, for an answer with JSON in it that is handed on as the
@@ -212,9 +264,10 @@ public actor CoreSession {
 
     private nonisolated func ask<Result>(
         _ method: String, _ params: some Encodable & Sendable, _ caller: CoreCaller, _ deadline: CoreDeadline,
+        _ begun: (@Sendable (UInt64) -> Void)? = nil,
         _ read: (CoreOutcome) throws -> Result
     ) async throws -> Result {
-        let outcome = try await exchange(method, params, caller, deadline)
+        let (_, outcome) = try await exchange(method, params, caller, deadline, begun: begun)
         do {
             return try read(outcome)
         } catch let error as CoreError where error.code == "cancelled" && Task.isCancelled {
@@ -223,8 +276,9 @@ public actor CoreSession {
     }
 
     private func exchange(
-        _ method: String, _ params: some Encodable & Sendable, _ caller: CoreCaller, _ deadline: CoreDeadline
-    ) async throws -> CoreOutcome {
+        _ method: String, _ params: some Encodable & Sendable, _ caller: CoreCaller, _ deadline: CoreDeadline,
+        hasBody: Bool = false, begun: (@Sendable (UInt64) -> Void)? = nil
+    ) async throws -> (id: UInt64, outcome: CoreOutcome) {
         switch state {
         case .running: break
         case .closing: throw CoreEnd.closed
@@ -240,10 +294,11 @@ public actor CoreSession {
         try Task.checkCancellation()
         lastID += 1
         let id = lastID
-        return try await withTaskCancellationHandler {
+        begun?(id)
+        let outcome = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { reply in
                 pending[id] = Pending(
-                    reply: reply, expires: ticks + deadline.patience, waitsForPrompts: deadline.waitsForPrompts
+                    reply: reply, expires: ticks + deadline.patience, deadline: deadline, hasBody: hasBody
                 )
                 outbox.append(CoreFrame.message, message, request: id)
                 write()
@@ -252,6 +307,7 @@ public actor CoreSession {
         } onCancel: {
             Task { await self.cancel(id) }
         }
+        return (id, outcome)
     }
 
     /// A request that has left still waits for its answer: the engine may
@@ -316,6 +372,9 @@ public actor CoreSession {
 
     private func take(_ kind: UInt8, _ payload: Data) throws {
         guard payload.count <= CoreFrame.maxPayload else { throw CoreMalformed() }
+        for (id, request) in pending where request.deadline.isProgress {
+            pending[id]?.expires = ticks + request.deadline.patience
+        }
         switch kind {
         case CoreFrame.message:
             try take(message: payload)
@@ -341,6 +400,10 @@ public actor CoreSession {
             guard case .running = state else { return }
             try outbox.returnCredit()
             write()
+        case CoreFrame.data, CoreFrame.end, CoreFrame.abort:
+            try take(pieceOfBody: kind, payload)
+        case CoreFrame.streamCredit:
+            try take(streamCredit: payload)
         default:
             throw CoreMalformed()
         }
@@ -358,6 +421,8 @@ public actor CoreSession {
         case .cancel(let id):
             if let served = serving[id] {
                 served.task.cancel()
+            } else if sending[id] != nil {
+                abort(id, .cancelled)
             } else if outbox.withdraw(reply: id) {
                 post(CoreFrame.message, CoreMessage.refusal(id, .cancelled))
             }
@@ -368,7 +433,77 @@ public actor CoreSession {
 
     private func answer(_ id: UInt64, _ outcome: CoreOutcome) throws {
         guard let request = pending.removeValue(forKey: id) else { throw CoreMalformed() }
+        if request.hasBody, case .result = outcome { receiving[id] = Receiving() }
         request.reply.resume(returning: outcome)
+    }
+
+    // MARK: - Bodies the engine sends
+
+    private func take(pieceOfBody kind: UInt8, _ payload: Data) throws {
+        let (id, rest) = try CoreFrame.read(stream: payload)
+        guard receiving[id] != nil, receiving[id]?.end == nil else {
+            guard retired.contains(id) else { throw CoreMalformed() }
+            if kind != CoreFrame.data { retired.remove(id) }
+            return
+        }
+        switch kind {
+        case CoreFrame.data:
+            guard (1...CoreFrame.maxData).contains(rest.count),
+                  receiving[id]!.held.count + rest.count <= CoreFrame.window else { throw CoreMalformed() }
+            receiving[id]!.held.append(rest)
+        case CoreFrame.end:
+            guard rest.isEmpty else { throw CoreMalformed() }
+            receiving[id]!.end = .success(())
+        default:
+            receiving[id]!.end = .failure(try CoreStreamError(json: rest))
+        }
+        if let reader = receiving[id]!.reader {
+            receiving[id]!.reader = nil
+            reader.resume(with: Result { try read(body: id)! })
+        }
+    }
+
+    /// What there is to read: a piece, nil at the end, or nothing yet.
+    private func read(body id: UInt64) throws -> Data?? {
+        guard let body = receiving[id] else { throw CoreStreamError.cancelled }
+        switch body.end {
+        // What was sent before it broke off is of no use.
+        case .failure(let error):
+            receiving[id] = nil
+            throw error
+        case _ where !body.held.isEmpty:
+            receiving[id]!.held = Data()
+            if body.end == nil { post(CoreFrame.streamCredit, CoreFrame.stream(id, UInt32(body.held.count).bytes)) }
+            return body.held
+        case .success:
+            receiving[id] = nil
+            return .some(nil)
+        case nil: return nil
+        }
+    }
+
+    func next(ofBody id: UInt64) async throws -> Data? {
+        if case .ended(let end) = state { throw end }
+        if case .cutOff(let end, _) = state { throw end }
+        if let piece = try read(body: id) { return piece }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { reader in
+                receiving[id]!.reader = reader
+                receiving[id]!.expires = ticks + CoreDeadline.progress.patience
+                watch()
+            }
+        } onCancel: {
+            Task { await self.retire(body: id) }
+        }
+    }
+
+    /// Nobody reads it any more.
+    func retire(body id: UInt64) {
+        guard let body = receiving.removeValue(forKey: id) else { return }
+        body.reader?.resume(throwing: CancellationError())
+        guard body.end == nil else { return }
+        retired.insert(id)
+        post(CoreFrame.message, CoreMessage.cancel(id))
     }
 
     // MARK: - Doing what the engine asks
@@ -377,20 +512,29 @@ public actor CoreSession {
         guard case .running = state else { return }
         let handler = handlers[request.method]
         let task = Task { [weak self] in
-            let reply = await Self.reply(to: request, id, handler)
-            await self?.served(id, reply)
+            var body: CoreStreamedReply?
+            let reply = await Self.reply(to: request, id, handler, &body)
+            guard await self?.served(id, reply, body) == true, let body else { return }
+            await self?.send(body, id)
         }
         serving[id] = Served(task: task, isPrompt: request.method == "approval.request")
     }
 
-    private nonisolated static func reply(to request: CoreRequest, _ id: UInt64, _ handler: Handler?) async -> Data {
+    private nonisolated static func reply(
+        to request: CoreRequest, _ id: UInt64, _ handler: Handler?, _ body: inout CoreStreamedReply?
+    ) async -> Data {
         guard let handler else {
             log.fault("nothing does \(request.method, privacy: .public)")
             return CoreMessage.refusal(id, .refused)
         }
         do {
             try Task.checkCancellation()
-            return try CoreMessage.result(id, try await handler(request))
+            let result = try await handler(request)
+            let message = try CoreMessage.result(id, result)
+            body = result as? CoreStreamedReply
+            return message
+        } catch let broken as CoreBrokenRule {
+            return CoreMessage.refusal(id, broken)
         } catch let refusal as CoreRefusal {
             return CoreMessage.refusal(id, refusal)
         } catch {
@@ -400,8 +544,18 @@ public actor CoreSession {
         }
     }
 
-    private func served(_ id: UInt64, _ reply: Data) {
-        guard let served = serving.removeValue(forKey: id) else { return }
+    /// Says whether `body` may follow.
+    private func served(_ id: UInt64, _ reply: Data, _ body: CoreStreamedReply?) -> Bool {
+        guard let served = serving.removeValue(forKey: id) else { return false }
+        if body != nil {
+            guard !served.task.isCancelled else {
+                post(CoreFrame.message, CoreMessage.refusal(id, .cancelled))
+                return false
+            }
+            sending[id] = Sending(task: served.task)
+            post(CoreFrame.message, reply)
+            return true
+        }
         if reply.count > CoreFrame.maxPayload, served.task.isCancelled {
             // Nobody waits for it, and others may wait behind it.
             post(CoreFrame.message, CoreMessage.refusal(id, .cancelled))
@@ -413,6 +567,54 @@ public actor CoreSession {
             outbox.append(reply: reply, to: id)
             write()
         }
+        return false
+    }
+
+    // MARK: - Bodies the app sends
+
+    /// Until its end, or until the engine or the run no longer wants it.
+    private func send(_ body: CoreStreamedReply, _ id: UInt64) async {
+        do {
+            while let piece = try await body.next() {
+                var rest = piece[...]
+                while !rest.isEmpty {
+                    if sending[id]?.outstanding == CoreFrame.window {
+                        await withCheckedContinuation { sending[id]!.waiting = $0 }
+                    }
+                    guard let outstanding = sending[id]?.outstanding else { return }
+                    let part = rest.prefix(min(CoreFrame.maxData, CoreFrame.window - outstanding))
+                    rest = rest.dropFirst(part.count)
+                    sending[id]!.outstanding += part.count
+                    outbox.append(piece: CoreFrame.stream(id, part), of: id)
+                    write()
+                }
+            }
+            guard sending.removeValue(forKey: id) != nil else { return }
+            post(CoreFrame.end, CoreFrame.stream(id))
+        } catch {
+            abort(id, error as? CoreStreamError ?? .failed)
+        }
+    }
+
+    private func abort(_ id: UInt64, _ error: CoreStreamError) {
+        guard let body = sending.removeValue(forKey: id) else { return }
+        body.task?.cancel()
+        body.waiting?.resume()
+        outbox.withdraw(piecesOf: id)
+        guard let error = try? JSONEncoder().encode(error) else { return }
+        post(CoreFrame.abort, CoreFrame.stream(id, error))
+    }
+
+    private func take(streamCredit payload: Data) throws {
+        let (id, rest) = try CoreFrame.read(stream: payload)
+        let credit = rest.reduce(0) { $0 << 8 | Int($1) }
+        guard rest.count == 4, credit > 0, id <= lastServedID else { throw CoreMalformed() }
+        // One that has ended meanwhile needs none.
+        guard let body = sending[id] else { return }
+        guard credit <= body.outstanding else { throw CoreMalformed() }
+        sending[id]!.outstanding -= credit
+        sending[id]!.waiting = nil
+        body.waiting?.resume()
     }
 
     // MARK: - The end
@@ -468,6 +670,12 @@ public actor CoreSession {
     private func stopServing() {
         serving.values.forEach { $0.task.cancel() }
         serving = [:]
+        let bodies = sending.values
+        sending = [:]
+        bodies.forEach {
+            $0.task?.cancel()
+            $0.waiting?.resume()
+        }
         outbox = CoreOutbox()
     }
 
@@ -476,6 +684,9 @@ public actor CoreSession {
         pending = [:]
         arriving = nil
         failed.forEach { $0.reply.resume(throwing: end) }
+        let readers = receiving.values.compactMap(\.reader)
+        (receiving, retired) = ([:], [])
+        readers.forEach { $0.resume(throwing: end) }
     }
 
     /// How long an engine asked to end may take: its start, the writes under
@@ -504,13 +715,19 @@ public actor CoreSession {
 
     private func count() {
         ticks += 1
-        guard serving.values.contains(where: \.isPrompt) else { return }
-        for id in pending.keys where pending[id]?.waitsForPrompts == true { pending[id]?.expires += 1 }
+        let isAsking = serving.values.contains(where: \.isPrompt), isAtWork = !serving.isEmpty || !sending.isEmpty
+        for (id, request) in pending
+        where request.deadline.waitsForPrompts && isAsking || request.deadline.isProgress && isAtWork {
+            pending[id]?.expires += 1
+        }
+        // The engine makes a body of what the app sends it.
+        guard isAtWork else { return }
+        for id in receiving.keys { receiving[id]?.expires += 1 }
     }
 
     private var isWaiting: Bool {
         switch state {
-        case .running: !pending.isEmpty
+        case .running: !pending.isEmpty || receiving.values.contains { $0.reader != nil }
         case .closing, .cutOff: true
         case .ended: false
         }
@@ -518,7 +735,9 @@ public actor CoreSession {
 
     private var isOverdue: Bool {
         switch state {
-        case .running: pending.values.contains { $0.expires <= ticks }
+        case .running:
+            pending.values.contains { $0.expires <= ticks }
+                || receiving.values.contains { $0.reader != nil && $0.expires <= ticks }
         case .closing(let since), .cutOff(_, let since): ticks - since >= Self.endSeconds
         case .ended: false
         }
@@ -566,4 +785,8 @@ private struct Hello: Decodable {
     let old_app: CoreOldApp
 
     var isUsable: Bool { `protocol` == 2 && ["fragments", "streams"].allSatisfy(capabilities.contains) }
+}
+
+private extension UInt32 {
+    var bytes: Data { withUnsafeBytes(of: bigEndian) { Data($0) } }
 }
