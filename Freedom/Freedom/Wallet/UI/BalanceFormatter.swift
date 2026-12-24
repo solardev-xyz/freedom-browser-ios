@@ -81,6 +81,7 @@ enum BalanceFormatter {
         let trimmed = String(truncated.reversed().drop(while: { $0 == "0" }).reversed())
 
         if trimmed.isEmpty {
+            guard whole == 0 else { return "\(whole)" }
             // Non-zero but smaller than our precision — surface that
             // explicitly rather than rounding away to zero.
             return "<0.\(String(repeating: "0", count: maxFractionDigits - 1))1"
