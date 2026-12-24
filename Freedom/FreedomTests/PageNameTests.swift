@@ -1123,13 +1123,15 @@ final class NamedPageTabTests: XCTestCase {
         }
         XCTAssertEqual(Array(resolver.asked.dropFirst(count)), ["fourth.eth", "fifth.eth", "fifth.eth"])
         // Two pages of one site.
-        for paths in [["/first", "/last"], ["/a", "/b", "/a"], ["", "/last?a=b%20c#%C3%BC"]] {
+        for (paths, end) in [
+            (["/first", "/last"], "/last"), (["/a", "/b", "/a"], "/a"), (["", "/last?a=b%20c#%C3%BC"], "/last?a=b%20c#%C3%BC"),
+            (["/post", "/docs/../post"], "/post"), (["/a/", "/b", "/../a/b/%2e%2E"], "/a/"), (["/a//", "/a/.//./"], "/a//"),
+        ] {
             tab.webView.evaluateJavaScript("for (let end = Date.now() + 1200; Date.now() < end;) {}", completionHandler: nil)
             for path in paths {
                 open("sixth.eth", path)
                 try await Task.sleep(for: .milliseconds(250))
             }
-            let end = paths.last!
             await until(end) { $0.webView.url?.absoluteString == "bzz://sixth.eth" + end && $0.currentTrust != nil && !$0.isLoading }
             let shown = await text()
             let part = try await part()
