@@ -155,6 +155,25 @@ final class BrowserURLTests: XCTestCase {
         XCTAssertEqual(path, "/blog")
     }
 
+    /// `URLComponents` ends the app over a tail that isn't encoded.
+    func testATypedPathIsEncoded() throws {
+        for (typed, tail) in [
+            ("foo.eth/für", "/f%C3%BCr"), ("ens://foo.eth/a b?c=d e#ü", "/a%20b?c=d%20e#%C3%BC"),
+            ("🦇.eth/<b>?\"x\"=1", "/%3Cb%3E?%22x%22=1"), ("foo.gwei/f%C3%BCr", "/f%C3%BCr"), ("foo.tez/ü", "/%C3%BC"),
+            ("foo.eth?ü", "?%C3%BC"), ("foo.eth#ü#ü", "#%C3%BC%23%C3%BC"), ("ens://foo.eth", ""), ("foo.eth/%zz ü", nil),
+        ] {
+            let url = try XCTUnwrap(BrowserURL.parse(typed) ?? BrowserURL.parse("foo.eth/"), typed)
+            let path = switch url {
+            case .ens(_, let path, _): path
+            case .tez(_, let path): path
+            default: "none"
+            }
+            if let tail { XCTAssertEqual(path, tail, typed) }
+            XCTAssertNotNil(URL(string: "ens://name" + path, encodingInvalidCharacters: false), typed)
+            _ = url.url
+        }
+    }
+
     func testEnsURLRoundTripPreservesPath() {
         // .ens → .url → classify → .ens — path survives a write-read cycle
         // through the pseudo `ens://` form used for in-flight display +

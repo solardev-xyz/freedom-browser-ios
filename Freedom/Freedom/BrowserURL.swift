@@ -141,7 +141,7 @@ enum BrowserURL: Hashable {
             let name = tail.prefix(while: { $0 != "/" && $0 != "?" && $0 != "#" })
             guard !name.isEmpty, !name.contains(" "), NameSystem.isPotentialEnsName(name),
                   !TezosDomains.isName(name) else { return nil }
-            return .ens(name: name.lowercased(), path: String(tail.dropFirst(name.count)))
+            return typedTail(tail.dropFirst(name.count)).map { .ens(name: name.lowercased(), path: $0) }
         }
 
         if let url = URL(string: trimmed), let classified = classify(url) {
@@ -157,11 +157,11 @@ enum BrowserURL: Hashable {
             let host = trimmed.prefix(while: { $0 != "/" && $0 != "?" && $0 != "#" })
             let lowerHost = host.lowercased()
             if TezosDomains.isName(lowerHost) {
-                return .tez(name: lowerHost, path: String(trimmed.dropFirst(host.count)))
+                return typedTail(trimmed.dropFirst(host.count)).map { .tez(name: lowerHost, path: $0) }
             }
             if NameSystem.navigableSuffixes.contains(where: lowerHost.hasSuffix),
                NameSystem.isPotentialEnsName(lowerHost) {
-                return .ens(name: lowerHost, path: String(trimmed.dropFirst(host.count)))
+                return typedTail(trimmed.dropFirst(host.count)).map { .ens(name: lowerHost, path: $0) }
             }
         }
 
@@ -187,6 +187,12 @@ enum BrowserURL: Hashable {
         }
 
         return nil
+    }
+
+    /// A name's path as typed, which may have spaces and letters no URL has
+    /// (`foo.eth/für alle`), in the percent-encoded form a tail has.
+    private static func typedTail(_ typed: Substring) -> String? {
+        URL(string: "ens://name\(typed)").map(extractTail)
     }
 
     private static func looksLikeHostname(_ s: String) -> Bool {

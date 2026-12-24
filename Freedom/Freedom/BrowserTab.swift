@@ -328,6 +328,8 @@ final class BrowserTab {
         let url: URL
         let visit: PageName.Visit?
         let navigation: WKNavigation?
+        /// How often it was asked for.
+        let count: Int
         /// When WebKit let go of it, for something the page wants.
         var isLost: ContinuousClock.Instant?
     }
@@ -764,7 +766,7 @@ final class BrowserTab {
             pageName.goesElsewhere()
         } else {
             // What comes last goes first.
-            if !isOwn(url) { errand = nil }
+            if !isOwn(url), errand?.url.isWritten(like: url) != true { errand = nil }
             if isLookingUp { drop() }
             pageName.goes(to: url)
         }
@@ -774,8 +776,14 @@ final class BrowserTab {
     /// WebKit looks for a place in the page it has, and says so when the tab
     /// asked for that.
     fileprivate func pageStays(for url: URL) {
-        if isOwn(url) { errand = nil }
-        guard let visit = pageName.stays(for: url) else { return }
+        // Here too. WebKit lets go of what it had begun to load.
+        if !isOwn(url), isLookingUp { drop() }
+        errand = nil
+        guard let visit = pageName.stays(for: url) else {
+            judgePage()
+            showVerdict()
+            return
+        }
         showVerdict()
         Task { [weak self] in
             // Until WebKit is there. It doesn't say when.
@@ -813,7 +821,9 @@ final class BrowserTab {
             if step == .overtaken { return true }
         }
         if pageName.isPast(url, goesBack: type == .backForward) { return true }
-        if isTouched, [.linkActivated, .formSubmitted, .formResubmitted, .backForward].contains(type) { return false }
+        if hasTouched, [.linkActivated, .formSubmitted, .formResubmitted, .backForward].contains(type) { return false }
+        // It has got in the way too often. As in Safari, it then has its way.
+        if let errand, errand.isLost != nil, errand.count > 3 { self.errand = nil }
         return pendingGate != nil || isUsers && isLookingUp || errand != nil && !isErrand(action, url)
     }
 
@@ -823,12 +833,18 @@ final class BrowserTab {
         guard let errand else { return false }
         if let isLost = errand.isLost { return isLost.duration(to: .now) > .seconds(1) }
         guard action.navigationType == .other else { return false }
-        if isOwn(url) { return true }
+        if isOwn(url) || errand.url.isWritten(like: url) { return true }
         // WebKit doesn't say what is a redirect. By now its address is the
         // tab's, but that is only known of these versions. In doubt it is
         // one, and as in Safari the page can take a web address's place.
         if #available(iOS 26.3, *) { return false }
         return ["http", "https"].contains(errand.url.scheme?.lowercased())
+    }
+
+    /// Whether what the page does now can be the user's doing. Who uses it
+    /// by VoiceOver or a switch doesn't touch it.
+    private var hasTouched: Bool {
+        isTouched || UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning
     }
 
     /// Whether the tab itself has WebKit load `url`.
@@ -841,7 +857,7 @@ final class BrowserTab {
     fileprivate func resume() {
         guard let errand, errand.isLost != nil else { return }
         clearGate()
-        loadInWebView(errand.url, errand.visit)
+        loadInWebView(errand.url, errand.visit, count: errand.count + 1)
     }
 
     private var isLookingUp: Bool {
@@ -964,7 +980,7 @@ final class BrowserTab {
 
     /// A page sends the tab to a name or an onchain app.
     fileprivate func follow(_ browserURL: BrowserURL, _ type: WKNavigationType) {
-        if type == .linkActivated, isTouched { return navigate(to: browserURL) }
+        if type == .linkActivated, hasTouched { return navigate(to: browserURL) }
         // Where a name's website leads on, it is still what they asked for.
         if ledBy.isEmpty { isUsers = false }
         go(to: browserURL)
@@ -1259,11 +1275,11 @@ final class BrowserTab {
         presenter.present(alert, animated: true)
     }
 
-    private func loadInWebView(_ url: URL, _ visit: PageName.Visit? = nil) {
+    private func loadInWebView(_ url: URL, _ visit: PageName.Visit? = nil, count: Int = 1) {
         adblock.updateURL(url, for: contentController)
-        if let visit { pageName.bring(visit) } else { pageName.bring(url) }
+        pageName.bring(url, visit)
         let navigation = webView.load(URLRequest(url: url))
-        errand = isUsers ? Errand(url: url, visit: visit, navigation: navigation) : nil
+        errand = isUsers ? Errand(url: url, visit: visit, navigation: navigation, count: count) : nil
         showVerdict()
     }
 
@@ -1455,10 +1471,16 @@ final class BrowserTab {
         showVerdict()
         // The page that is shown may be waiting for an answer of its own.
         if !isOverPage, webView.backForwardList.currentItem != nil { return judgePage() }
-        if isOverPage, let left = pageName.refuses(in: webView) {
-            steps(webView.go(to: left))
-        } else {
+        guard isOverPage, let (left, name, isGone) = pageName.refuses(in: webView) else {
             hasNavigated = false
+            return
+        }
+        guard isGone else { return steps(webView.go(to: left)) }
+        let there = BrowserURL.classify(left.url)
+        if let name, there?.isName != true {
+            navigate(to: .ens(name: name, path: BrowserURL.extractTail(left.url), codec: nil))
+        } else {
+            navigate(to: there ?? .web(left.url))
         }
     }
 
