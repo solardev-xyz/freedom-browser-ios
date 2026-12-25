@@ -213,6 +213,51 @@ final class ChainSendTests: XCTestCase {
         }
     }
 
+    // MARK: - Once more
+
+    /// The light client says "sent" once a single peer has it. The servers
+    /// say more.
+    func testOnceMoreGoesPastTheLightClient() async throws {
+        stack.light.isReady = true
+        stack.light.broadcast = .sent(hash: txHash)
+        take("a.example")
+        let sent = try await chain.sendAgain(raw, chainID: 100)
+        XCTAssertEqual(sent, SentTransaction(hash: txHash, isCertain: true))
+        XCTAssertEqual(stack.light.sent, [])
+        XCTAssertEqual(hosts, ["a.example"])
+    }
+
+    func testWhereNoServerMaySendItGoesTheOldWay() async throws {
+        use(["https://a.example"], [.myotis])
+        stack.light.isReady = true
+        stack.light.broadcast = .sent(hash: txHash)
+        let sent = try await chain.sendAgain(raw, chainID: 100)
+        XCTAssertEqual(sent, SentTransaction(hash: txHash, isCertain: true))
+        XCTAssertEqual(stack.light.sent, [raw])
+        XCTAssertEqual(hosts, [])
+    }
+
+    /// Only if all of them do, and none may have it.
+    func testWhetherEveryServerTurnedItDown() async throws {
+        func wasRefused() async -> Bool? {
+            do {
+                let sent = try await chain.sendAgain(raw, chainID: 100)
+                XCTAssertFalse(sent.isCertain)
+                return nil
+            } catch { return (error as? ChainFailure)?.wasRefused }
+        }
+        refuse("a.example", -32000, "transaction underpriced")
+        refuse("b.example", -32000, "insufficient funds for gas * price + value")
+        var refused = await wasRefused()
+        XCTAssertEqual(refused, true)
+        answer("a.example", "oops", status: 502)
+        refused = await wasRefused()
+        XCTAssertNil(refused)
+        servers.withLock { $0 = [:] }
+        refused = await wasRefused()
+        XCTAssertEqual(refused, false, "nobody was there")
+    }
+
     // MARK: - Ends
 
     /// The user has approved it, so it goes on without whoever asked for it,
