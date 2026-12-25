@@ -33,8 +33,44 @@ nonisolated enum JSONValue: Codable, Equatable, Sendable {
         }
     }
 
-    /// What a page's script sent, as `JSON.stringify` would write it.
-    init(_ value: Any) {
+    /// How far arrays and objects may be in each other in what a page or a
+    /// paired computer sends. The engine ends over 128, and the stack of a
+    /// thread not far beyond.
+    static let deepest = 100
+
+    /// JSON of a page's, or nil for what is none or goes too deep.
+    init?(ofPage text: String) {
+        guard Self.isShallow(text), let value = try? JSONDecoder().decode(Self.self, from: Data(text.utf8)) else {
+            return nil
+        }
+        self = value
+    }
+
+    static func isShallow(_ text: String) -> Bool {
+        var (depth, isInString, isEscaped) = (0, false, false)
+        for byte in text.utf8 {
+            if isInString {
+                if isEscaped { isEscaped = false } else if byte == UInt8(ascii: "\\") { isEscaped = true } else {
+                    isInString = byte != UInt8(ascii: "\"")
+                }
+                continue
+            }
+            switch byte {
+            case UInt8(ascii: "\""): isInString = true
+            case UInt8(ascii: "["), UInt8(ascii: "{"):
+                depth += 1
+                if depth > deepest { return false }
+            case UInt8(ascii: "]"), UInt8(ascii: "}"): depth -= 1
+            default: break
+            }
+        }
+        return true
+    }
+
+    /// What a script sent, as `JSON.stringify` would write it. Nil if it
+    /// goes too deep.
+    init?(_ value: Any, within levels: Int = Self.deepest) {
+        guard levels >= 0 else { return nil }
         switch value {
         case let string as String: self = .string(string)
         case let number as NSNumber:
@@ -43,8 +79,20 @@ nonisolated enum JSONValue: Codable, Equatable, Sendable {
             } else {
                 self = number.doubleValue.isFinite ? .number(number.doubleValue) : .null
             }
-        case let array as [Any]: self = .array(array.map(JSONValue.init(_:)))
-        case let object as [String: Any]: self = .object(object.mapValues(JSONValue.init(_:)))
+        case let array as [Any]:
+            var items: [JSONValue] = []
+            for item in array {
+                guard let item = JSONValue(item, within: levels - 1) else { return nil }
+                items.append(item)
+            }
+            self = .array(items)
+        case let object as [String: Any]:
+            var members: [String: JSONValue] = [:]
+            for (name, member) in object {
+                guard let member = JSONValue(member, within: levels - 1) else { return nil }
+                members[name] = member
+            }
+            self = .object(members)
         default: self = .null
         }
     }

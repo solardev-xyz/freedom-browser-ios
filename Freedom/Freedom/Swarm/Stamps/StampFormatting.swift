@@ -13,7 +13,7 @@ enum StampFormatting {
         if gb >= 1 { return String(format: "%.1f GB", gb) }
         let mb = Double(bytes) / 1_000_000
         if mb >= 1 { return String(format: "%.0f MB", mb) }
-        return "\(bytes) B"
+        return bytes >= 1000 ? String(format: "%.0f kB", Double(bytes) / 1000) : "\(bytes) B"
     }
 
     static func ttl(_ seconds: Int) -> String {

@@ -10,7 +10,16 @@ nonisolated struct PageDocument: Equatable, Sendable {
     /// permissions.
     let site: SiteIdentity?
     /// The network of an app that lives in a contract. It has no other.
-    var chainID: Int?
+    private(set) var chainID: Int?
+
+    init(navigation: Int, site: SiteIdentity) { (self.navigation, self.site) = (navigation, site) }
+
+    /// One a tab has, at the address WebKit gives for it.
+    init(navigation: Int, at address: URL?) {
+        self.navigation = navigation
+        site = address.map(BrowserTab.presented).flatMap(OriginIdentity.init(page:)).map(SiteIdentity.page)
+        chainID = address.flatMap(OnchainAppRef.parse)?.app.chainID
+    }
 
     /// What its permissions are under.
     var key: String { site?.key ?? "" }
@@ -26,24 +35,58 @@ nonisolated struct PageDocument: Equatable, Sendable {
 protocol PageHost: AnyObject {
     /// The one it shows now.
     var document: PageDocument? { get }
+    /// Where that is, which may change as long as it is shown.
+    var address: URL? { get }
     /// At most one at a time.
     var prompt: CorePrompt? { get set }
     func hear(_ event: PageEvent)
 }
 
-/// What a page's `window.ethereum` tells it by itself.
+extension PageHost {
+    var address: URL? { nil }
+}
+
+/// What a page's `window.ethereum` or `window.swarm` tells it by itself.
 nonisolated enum PageEvent: Equatable, Sendable {
     case accountsChanged([String])
     case connect(chainID: Int)
     case chainChanged(Int)
+    /// `connect`, `disconnect` or `message`, with what goes with it.
+    case swarm(String, JSONValue)
 }
 
-/// The engine's answer to a page: a result, or an error in EIP-1193's form.
+/// The answer to a page.
 nonisolated enum PageAnswer: Equatable, Sendable {
     case result(JSONValue)
-    case error(code: Int, message: String, data: JSONValue?)
+    case error(PageRefusal)
+}
 
-    static func failed(_ message: String) -> PageAnswer { .error(code: -32603, message: message, data: nil) }
+/// Why a page doesn't get what it asked for, as it is told.
+nonisolated struct PageRefusal: Error, Equatable {
+    let code: Int
+    let message: String
+    var data: JSONValue?
+
+    init(_ code: Int, _ message: String, _ data: JSONValue? = nil) {
+        (self.code, self.message, self.data) = (code, message, data)
+    }
+
+    init(_ code: Int, _ message: String, reason: String) { self.init(code, message, ["reason": .string(reason)]) }
+
+    static let invalid = PageRefusal(-32602, "Invalid parameters")
+    static let late = PageRefusal(-32603, "Request timed out")
+    static let noAddress = PageRefusal(4100, "This page has no address to connect from yet", reason: "no_address")
+    static let disconnected = PageRefusal(
+        4100, "The origin is not authorized for this operation", reason: "not_connected"
+    )
+    static let rejected = PageRefusal(4001, "User rejected the request")
+
+    static func failed(_ message: String) -> PageRefusal { PageRefusal(-32603, message) }
+
+    /// `provider` is `swarm` or `radicle`.
+    static func notConnected(to provider: String) -> PageRefusal {
+        PageRefusal(4100, "Origin not authorized. Call \(provider)_requestAccess first.")
+    }
 }
 
 /// Between the pages and the engine (freedom-core's designs 0011 and 0012).
@@ -104,17 +147,17 @@ final class CorePages {
         _ method: String, _ params: JSONValue?, from host: any PageHost,
         _ send: (CoreRuntime.Run, PageDocument, Asked) async throws -> Answered
     ) async -> PageAnswer {
-        guard let runtime, let document = host.document else { return .failed("The wallet isn't available") }
-        hosts = hosts.filter { $0.it != nil && $0.it !== host } + [Host(it: host)]
+        guard let runtime, let document = host.document else { return .error(.failed("The wallet isn't available")) }
+        see(host)
         do {
             try await settings.settle()
             let run = try await runtime.run()
             let asked = Asked(method: method, params: params, world: world(for: document))
             return try await send(run, document, asked).answer(without: run.endpoints)
         } catch let error as CoreError where error.code == "old_app_pending" {
-            return .failed("Open your wallet in the app once, then try again")
+            return .error(.failed("Open your wallet in the app once, then try again"))
         } catch {
-            return .failed("The wallet isn't available")
+            return .error(.failed("The wallet isn't available"))
         }
     }
 
@@ -124,6 +167,37 @@ final class CorePages {
             networks: Dictionary(settings.networks().map { ("\($0.id)", $0) }) { first, _ in first }
                 .mapValues { World.Network(name: $0.name, available: $0.isAvailable, symbol: $0.symbol) }
         )
+    }
+
+    /// The engine is about to hear of the page, and may ask about it.
+    func see(_ host: any PageHost) {
+        hosts = hosts.filter { $0.it != nil && $0.it !== host } + [Host(it: host)]
+    }
+
+    // MARK: - The app's own questions
+
+    /// Asks the user, once no other question of the tab's is open. `opens`
+    /// is called when the question is shown.
+    func ask(
+        _ kind: CorePrompt.Kind, by host: any PageHost, for document: PageDocument, opens: () -> Void
+    ) async -> CorePrompt.Decision {
+        while let open = host.prompt, !Task.isCancelled { await open.over() }
+        guard !Task.isCancelled else { return .closed(.cancelled) }
+        guard host.document == document, let site = document.site else { return .closed(.navigated) }
+        opens()
+        let decision = await show(CorePrompt(id: UUID().uuidString, site: site, kind: kind), by: host)
+        return host.document == document ? decision : .closed(.navigated)
+    }
+
+    private func show(_ prompt: CorePrompt, by host: any PageHost) async -> CorePrompt.Decision {
+        host.prompt = prompt
+        let decision = await withTaskCancellationHandler {
+            await prompt.decision()
+        } onCancel: {
+            Task { @MainActor in prompt.decide(.closed(.cancelled)) }
+        }
+        if host.prompt === prompt { host.prompt = nil }
+        return decision
     }
 
     // MARK: - The engine's questions
@@ -161,14 +235,7 @@ final class CorePages {
             return Told(prompt: ask.prompt, closed: CorePrompt.Decision.Reason.navigated.rawValue)
         }
         guard host.prompt == nil else { return Told(prompt: ask.prompt, busy: true) }
-        let prompt = CorePrompt(id: ask.prompt, site: site, kind: kind)
-        host.prompt = prompt
-        let decision = await withTaskCancellationHandler {
-            await prompt.decision()
-        } onCancel: {
-            Task { @MainActor in prompt.decide(.closed(.cancelled)) }
-        }
-        if host.prompt === prompt { host.prompt = nil }
+        let decision = await show(CorePrompt(id: ask.prompt, site: site, kind: kind), by: host)
         // Decided about a page that has gone meanwhile.
         guard host.document == document else {
             return Told(prompt: ask.prompt, closed: CorePrompt.Decision.Reason.navigated.rawValue)
@@ -192,13 +259,18 @@ final class CorePages {
     // MARK: - Telling the pages
 
     /// A site was connected to an account, or to another, or to none any
-    /// more. All of its pages hear it that have asked for anything yet.
+    /// more. All of its pages hear it.
     func accountsChanged(to accounts: [String], of key: String, isNew: Bool) {
         for host in hosts.compactMap(\.it) {
             guard let document = host.document, document.key == key else { continue }
             host.hear(.accountsChanged(accounts))
             if isNew { host.hear(.connect(chainID: document.chainID ?? settings.selected())) }
         }
+    }
+
+    /// Tells every page of a site's.
+    func tell(_ key: String, _ event: PageEvent) {
+        for host in hosts.compactMap(\.it) where host.document?.key == key { host.hear(event) }
     }
 
     /// The user or a site has picked another network. An app that lives in a
@@ -254,10 +326,9 @@ nonisolated private struct Answered: Decodable, Sendable {
         guard let error else { return .result(result ?? .null) }
         // It may quote a server, which may quote the address it was asked at
         // and the key in it. Neither is a page's to know.
-        return .error(
-            code: error.code, message: endpoints.withoutSecrets(error.message),
-            data: error.data?.mapStrings(endpoints.withoutSecrets)
-        )
+        return .error(PageRefusal(
+            error.code, endpoints.withoutSecrets(error.message), error.data?.mapStrings(endpoints.withoutSecrets)
+        ))
     }
 }
 
@@ -304,7 +375,7 @@ nonisolated private struct Told: Encodable, Sendable {
     var busy: Bool?
 }
 
-nonisolated private extension JSONValue {
+nonisolated extension JSONValue {
     func mapStrings(_ change: (String) -> String) -> JSONValue {
         switch self {
         case .string(let string): .string(change(string))

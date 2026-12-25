@@ -90,9 +90,12 @@ public struct CoreError: Error, Sendable, Equatable {
 /// One of the engine's own requests: something only the app can do.
 public struct CoreRequest: Sendable, Equatable {
     public let method: String
+    /// Its number, for what the app asks the engine about it.
+    public let id: UInt64
     private let json: Data
 
-    init(method: String, params: Data) {
+    init(id: UInt64, method: String, params: Data) {
+        self.id = id
         self.method = method
         json = params
     }
@@ -160,7 +163,7 @@ public struct CoreBrokenRule: Error, Sendable, Equatable {
 /// A message, checked as far as the protocol goes. A value in it is still
 /// JSON, for whoever it is for to read.
 enum CoreMessage: Equatable {
-    case request(id: UInt64, CoreRequest)
+    case request(CoreRequest)
     case response(id: UInt64, CoreOutcome)
     case cancel(id: UInt64)
     case event(CoreEvent)
@@ -175,7 +178,7 @@ enum CoreMessage: Equatable {
         switch try members.read("type") as String {
         case "request":
             guard let params = members["params"] else { throw CoreMalformed() }
-            self = .request(id: try id(), CoreRequest(method: try members.read("method"), params: params))
+            self = .request(CoreRequest(id: try id(), method: try members.read("method"), params: params))
         case "response":
             switch (members["result"], members["error"]) {
             case (let result?, nil): self = .response(id: try id(), .result(result))

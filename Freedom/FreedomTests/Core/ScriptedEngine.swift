@@ -15,6 +15,19 @@ nonisolated func waitUntil(
 
 nonisolated struct NeverCame: Error {}
 
+/// What a test and the code it tests both look at.
+nonisolated final class Shared<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) { self.value = value }
+
+    var now: Value {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
+    }
+}
+
 /// Lets nobody through before it is opened, cancelled or not.
 nonisolated final class Gate: @unchecked Sendable {
     private let lock = NSLock()
@@ -127,8 +140,8 @@ nonisolated final class ScriptedEngine: CoreLink, @unchecked Sendable {
     func isClosed() async throws { try await waitUntil { self.hasClosed } }
     var unread: [CoreFrame] { lock.withLock { frames } }
 
-    func nextFrame() async throws -> CoreFrame {
-        try await waitUntil { !self.unread.isEmpty }
+    func nextFrame(line: UInt = #line) async throws -> CoreFrame {
+        try await waitUntil(line: line) { !self.unread.isEmpty }
         return lock.withLock { frames.removeFirst() }
     }
 
@@ -148,8 +161,8 @@ nonisolated final class ScriptedEngine: CoreLink, @unchecked Sendable {
         }
     }
 
-    func next() async throws -> String {
-        let frame = try await nextFrame()
+    func next(line: UInt = #line) async throws -> String {
+        let frame = try await nextFrame(line: line)
         XCTAssertEqual(frame.kind, CoreFrame.message)
         return String(decoding: frame.payload, as: UTF8.self)
     }

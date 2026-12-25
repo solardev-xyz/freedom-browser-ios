@@ -114,7 +114,7 @@ final class RPCRouter {
 
     private func read(_ method: String, params: [Any], chain: Chain, origin: OriginIdentity) async throws -> Any {
         let answer = try await chains.read(
-            ChainAsk(chainID: chain.id, method: method, params: params.map(JSONValue.init(_:)), page: origin.key)
+            ChainAsk(chainID: chain.id, method: method, params: params.map { JSONValue($0) ?? .null }, page: origin.key)
         )
         return try JSONSerialization.jsonObject(with: answer.json, options: .fragmentsAllowed)
     }

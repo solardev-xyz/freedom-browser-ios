@@ -6,7 +6,7 @@ import web3
 import XCTest
 
 /// The real engine with a wallet of the tests' own phrase, on a phone
-/// without a passcode, and Gnosis Chain with one server to it.
+/// without a passcode, Gnosis Chain with one server to it, and a Swarm node.
 @MainActor
 final class ScriptedPhone {
     let node = ScriptedNode()
@@ -16,8 +16,29 @@ final class ScriptedPhone {
     let pages: CorePages
     let sites: SiteConnections
     let payments: Payments
+    let gateway: ScriptedSwarm
+    let swarm: SwarmPages
+    let swarmSites: SwarmSites
+    let swarmStores: SwarmStores
+    let publisher: SwarmPublisher
+    let world = SwarmWorld()
     /// The network the user has selected.
     var selected: Int { choice.chain }
+
+    /// What else there is of Swarm, but for the node's API.
+    final class SwarmWorld {
+        var phase = SwarmNodePhase.ready
+        var whyNotPublishing: String?
+        /// By their addresses; there are no others.
+        let manifests = Shared<[String: String]>([:])
+        let manifestsRead = Shared<[String]>([])
+        /// A node has eight at most, for all pages.
+        var sockets: [String: StubSubscriptionHandle] = [:]
+        /// Why the user was sent to the publishing setup.
+        var setUps: [String] = []
+
+        nonisolated deinit {}
+    }
 
     private final class Choice {
         var chain = 100
@@ -57,7 +78,23 @@ final class ScriptedPhone {
         ))
         choice.pages = pages
         self.pages = pages
-        let handlers = pages.handlers
+        gateway = try await ScriptedSwarm()
+        let world = world
+        let subscriptions = SwarmSubscriptionRegistry { kind, key, _ in
+            let socket = StubSubscriptionHandle()
+            if world.sockets.values.count(where: { !$0.cancelled }) >= 8 { socket.establishError = .nodeSubscriptionLimit }
+            world.sockets["\(kind):\(key)"] = socket
+            return socket
+        }
+        let parents = SwarmParents()
+        let swarmShell = SwarmShell(
+            door: SwarmDoor(
+                phase: { world.phase }, whyNotPublishing: { world.whyNotPublishing }, patience: .milliseconds(300)
+            ),
+            gateway: SwarmGateway(address: gateway.address), parents: parents,
+            unsubscribe: { await subscriptions.cancel($0) }
+        )
+        let handlers = pages.handlers.merging(swarmShell.handlers) { $1 }
         runtime = CoreRuntime { endpoints, events in
             try await CoreSession.open(
                 profile, appVersion: "test", handlers: shell.handlers(endpoints).merging(handlers) { $1 }, events: events
@@ -72,6 +109,19 @@ final class ScriptedPhone {
         wallet = PhoneWallet(runtime: runtime, owner: Owner(hasPasscode: false))
         sites = SiteConnections(runtime: runtime, wallet: wallet, pages: pages)
         payments = Payments(runtime: runtime, chains: chains, wallet: wallet)
+        swarmSites = SwarmSites(runtime: runtime, pages: pages, subscriptions: subscriptions)
+        swarmStores = SwarmStores(runtime: runtime)
+        publisher = SwarmPublisher(stores: swarmStores, parents: parents)
+        swarm = SwarmPages(
+            runtime: runtime, pages: pages, sites: swarmSites, wallet: wallet, parents: parents,
+            subscriptions: subscriptions,
+            readManifest: { [manifests = world.manifests, read = world.manifestsRead] url in
+                read.now.append(url.absoluteString)
+                guard let text = manifests.now[url.absoluteString] else { return (404, Data()) }
+                return (200, Data(text.utf8))
+            },
+            setUp: { world.setUps.append($0) }
+        )
         _ = try await wallet.restore(phrase: TestPhrase.words, withCopy: false)
     }
 
@@ -79,6 +129,7 @@ final class ScriptedPhone {
     func end() async {
         try? await wallet.delete()
         _ = await (try? runtime.run())?.session.close()
+        gateway.stop()
         try? FileManager.default.removeItem(at: folder)
     }
 }
