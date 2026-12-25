@@ -1,4 +1,5 @@
 @testable import CoreKit
+@testable import Freedom
 import XCTest
 
 /// `CoreSession` against a scripted engine: what the protocol asks of the
@@ -162,10 +163,20 @@ final class CoreSessionTests: XCTestCase {
         for broken in [
             "[1,]", "[,1]", "[1 2]", "[1:2]", #"{"b":1,}"#, #"{"b"}"#, #"{"b" 1}"#, #"{1:1}"#, #"{"b":[}]"#,
             "01", "-", "+1", "1.", ".5", "1e", "NaN", "tru", "truefalse", "nullx",
+            #""\q""#, #""\u12g4""#, #""\u12""#, #""\\\""#, "\"\n\"", "\"12345678\t\"", "\"1234567\u{1f}\"", #"{"\x":1}"#,
         ] {
             for json in [#"{"a":\#(broken)}"#, #"{"a":[\#(broken)]}"#] {
                 XCTAssertThrowsError(try CoreMembers(Data(json.utf8)), json)
             }
+        }
+    }
+
+    func testWhatIsInAString() throws {
+        for value in [#""\"\\\/\b\f\n\r\t\uD83E\udd8a""#, "\"\u{7f}é🦊 \u{80}\"", #""""#, "\"\(String(repeating: "~ ", count: 9))\""] {
+            XCTAssertEqual(try CoreMembers(Data(#"{"a":\#(value)}"#.utf8)).values, ["a": Data(value.utf8)])
+        }
+        for bytes in [[0xff], [0xc3], [0xed, 0xa0, 0x80], [0xc0, 0xaf]] as [[UInt8]] {
+            XCTAssertThrowsError(try CoreMembers(Data(#"{"a":""#.utf8) + bytes + Data(#""}"#.utf8)), "\(bytes) isn't UTF-8")
         }
     }
 
@@ -459,6 +470,7 @@ final class CoreSessionTests: XCTestCase {
             (CoreFrame.message, #"{"type":"response","id":2,"error":{"code":"busy"}}"#),
             (CoreFrame.message, #"{"type":"response","result":{}}"#),
             (CoreFrame.message, #"{"type":"response","id":2,"result":{"a":[1,]}}"#),
+            (CoreFrame.message, #"{"type":"response","id":2,"result":{"a":"\q"}}"#),
             (CoreFrame.message, "[]"),
             (CoreFrame.message, #"{"type":"request","id":2}"#),
             (CoreFrame.message, #"{"type":"request","id":0,"method":"shell.echo","params":{}}"#),
@@ -482,6 +494,72 @@ final class CoreSessionTests: XCTestCase {
             let end = await session.ended()
             XCTAssertEqual(end, .protocolError, payload)
         }
+    }
+
+    /// The engine's clock starts when a lookup arrives, and its answer takes
+    /// a while to get here.
+    @MainActor
+    func testALookupThatIsAnsweredTooLate() async throws {
+        let engine = ScriptedEngine()
+        let session = try await engine.session()
+        let stack = try ChainStackBundle()
+        let naming = CoreNaming(
+            runtime: CoreRuntime { _ in session },
+            configure: { NameResolver.configuration(settings: stack.settings, chains: stack.chainStore, endpoints: $0) },
+            availability: { .init(ready: false, enabled: false) }, deadline: .milliseconds(300)
+        )
+        nonisolated struct Subject: Encodable { let name = "site.eth" }
+        let caller = Task { () -> CoreNaming.Answer<Nothing> in
+            try await naming.lookup("naming.resolve_content", Subject(), in: .ens)
+        }
+        engine.answer(try await engine.request("naming.configure"), #""result":{"ens":1,"tezos":1,"lifecycle":1}"#)
+        engine.answer(try await engine.request("naming.availability"), #""result":{"lifecycle":2}"#)
+        let id = try await engine.request("naming.resolve_content")
+        switch await caller.result {
+        case .success: XCTFail("found")
+        case .failure(let failure as CoreNaming.Failure):
+            XCTAssertEqual(failure.message, CoreNaming.Failure.tookTooLong.message)
+        case .failure(let error): XCTFail("\(error)")
+        }
+        // The engine is told, and may still answer.
+        let cancel = try await engine.next()
+        XCTAssertEqual(cancel, #"{"type":"cancel","id":\#(id)}"#)
+        engine.answer(id, #""result":{"generations":{"ens":1,"tezos":1,"lifecycle":2},"attempts":1,"result":{}}"#)
+        try await assertAnswers(session, engine)
+    }
+
+    /// The answer comes in time, and then the settings take too long to read.
+    @MainActor
+    func testALookupThatIsSettledTooLate() async throws {
+        let engine = ScriptedEngine()
+        let session = try await engine.session()
+        let stack = try ChainStackBundle()
+        final class Answered { var isOn = false }
+        let answered = Answered()
+        let naming = CoreNaming(
+            runtime: CoreRuntime { _ in session },
+            configure: {
+                if answered.isOn { Thread.sleep(forTimeInterval: 1.2) }
+                return NameResolver.configuration(settings: stack.settings, chains: stack.chainStore, endpoints: $0)
+            },
+            availability: { .init(ready: false, enabled: false) }, deadline: .seconds(1)
+        )
+        nonisolated struct Subject: Encodable { let name = "site.eth" }
+        let caller = Task { () -> CoreNaming.Answer<Nothing> in
+            try await naming.lookup("naming.resolve_content", Subject(), in: .ens)
+        }
+        engine.answer(try await engine.request("naming.configure"), #""result":{"ens":1,"tezos":1,"lifecycle":1}"#)
+        engine.answer(try await engine.request("naming.availability"), #""result":{"lifecycle":2}"#)
+        let id = try await engine.request("naming.resolve_content")
+        answered.isOn = true
+        engine.answer(id, #""result":{"generations":{"ens":1,"tezos":1,"lifecycle":2},"attempts":1,"result":{}}"#)
+        do {
+            _ = try await caller.value
+            XCTFail("found")
+        } catch let failure as CoreNaming.Failure {
+            XCTAssertEqual(failure.message, CoreNaming.Failure.tookTooLong.message)
+        }
+        await session.close()
     }
 
     func testAHangIsNoticed() async throws {

@@ -103,7 +103,7 @@ final class ChainDataQuorumTests: XCTestCase {
         XCTAssertEqual(r.trust.queried, ["a.example", "b.example", "c.example"])
         XCTAssertEqual(r.trust.k, 3)
         XCTAssertEqual(r.trust.m, 2)
-        XCTAssertEqual(r.trust.block.number, 0, "generic quorum is unpinned")
+        XCTAssertEqual(r.trust.block?.number, 0, "generic quorum is unpinned")
         while transport.cancelled.isEmpty { await Task.yield() }
         XCTAssertEqual(transport.cancelled, ["c.example"], "the straggler is cancelled once the wave settles")
     }

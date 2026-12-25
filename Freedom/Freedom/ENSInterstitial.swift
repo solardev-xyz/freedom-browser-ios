@@ -14,6 +14,7 @@ struct ENSInterstitial: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 header
+                address
                 explanation
                 details
                 actions
@@ -30,6 +31,17 @@ struct ENSInterstitial: View {
                 .font(.system(size: 44))
                 .foregroundStyle(headerColor)
             Text(headerTitle).font(.title2).bold()
+        }
+    }
+
+    /// What the question is about, in full: the address bar may be too short
+    /// for it.
+    @ViewBuilder private var address: some View {
+        if let url = tab.addressURL {
+            Text(url.hostOrAbsolute)
+                .font(.headline.monospaced())
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -200,8 +212,17 @@ private struct TrustSummary: View {
             detailsHeader
             LabeledContent("Responded", value: trust.agreed.first ?? "—")
                 .font(.caption)
-            LabeledContent("Block", value: String(trust.block.number))
-                .font(.caption)
+            BlockRow(trust: trust)
+        }
+    }
+}
+
+private struct BlockRow: View {
+    let trust: ENSTrust
+
+    var body: some View {
+        if let block = trust.block {
+            LabeledContent("Block", value: String(block.number)).font(.caption)
         }
     }
 }
@@ -227,8 +248,7 @@ private struct ConflictGroups: View {
                 .background(Color(.secondarySystemBackground))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
             }
-            LabeledContent("Block", value: String(trust.block.number))
-                .font(.caption)
+            BlockRow(trust: trust)
         }
     }
 

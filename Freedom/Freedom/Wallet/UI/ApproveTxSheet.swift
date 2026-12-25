@@ -105,7 +105,7 @@ struct ApproveTxSheet: View {
                 // Surfaces verified ✓ or the unverified-claim ⚠ here —
                 // the latter is exactly what the user needs to see before
                 // approving a send to that address.
-                ENSNameLabel(resolution: details.recipientName)
+                AddressNameLabel(name: details.recipientName)
             }
             // Checksum-cased so the user can cross-check addresses against
             // explorers / dapp UIs that already render in EIP-55 form.

@@ -1,5 +1,4 @@
 import XCTest
-import web3
 @testable import Freedom
 
 /// ENSv2 readiness: "any dot-separated string may be an ENS name". The
@@ -90,6 +89,16 @@ final class ENSNameCandidateTests: XCTestCase {
         XCTAssertNil(BrowserURL.parse("ens://"))
     }
 
+    /// What WebKit asks a scheme handler for, and Back and Forward go to.
+    func testAnEmojiNameSurvivesItsURL() {
+        var page = URLComponents()
+        (page.scheme, page.host) = ("bzz", "🦇.eth")
+        XCTAssertEqual(page.url?.ensName, "🦇.eth")
+        XCTAssertEqual(URL(string: "ipfs://xn--9s9h.eth/a")?.ensName, "🦊.eth")
+        XCTAssertEqual(URL(string: "bzz://xn--bcher-kva.example/")?.ensName, "bücher.example")
+        XCTAssertEqual(URL(string: "https://xn--bcher-kva.eth/")?.ensName, "bücher.eth")
+    }
+
     func testBareUnicodeEthNameWithPathRoutesToENS() {
         guard case .ens(let name, let path, _) = BrowserURL.parse("🦇.eth/blog") else {
             return XCTFail("expected .ens")
@@ -118,48 +127,5 @@ final class ENSNameCandidateTests: XCTestCase {
         guard case .ipfs = BrowserURL.parse("ipfs://ipfs.io/ipfs/\(cid)") else {
             return XCTFail("gateway-form must stay .ipfs")
         }
-    }
-
-    // MARK: - Resolver: DNS name + IPNS contenthash loads by content key
-
-    private var settings: SettingsStore!
-    private var pool: EthereumRPCPool!
-
-    private func resolver(contenthash: Data) -> ENSResolver {
-        let defaults = UserDefaults(suiteName: "ENSNameCandidateTests-\(UUID().uuidString)")!
-        settings = SettingsStore(defaults: defaults)
-        settings.ensResolutionMethod = .quorum
-        settings.enableEnsQuorum = false
-        let alpha = URL(string: "https://alpha.example.com")!
-        settings.ensPublicRpcProviders = [alpha.absoluteString]
-        pool = mainnetPool(settings: settings)
-        let anchor = AnchorCorroboration(
-            pool: pool, settings: settings,
-            fetchHead: { _, _, _ in 1000 }, fetchHash: { _, _, _ in "0xblock" }
-        )
-        return ENSResolver(
-            pool: pool, settings: settings, anchor: anchor,
-            legRunner: makeLegRunner([
-                alpha: .data(resolvedData: abiEncodeBytes(contenthash),
-                             resolverAddress: "0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe"),
-            ])
-        )
-    }
-
-    private var ipnsContenthash: Data {
-        Data([0xe5, 0x01, 0x01, 0x72, 0x12, 0x20]) + Data(repeating: 0xab, count: 32)
-    }
-
-    func testDnsNameWithIpnsContenthashLoadsByContentKey() async throws {
-        let result = try await resolver(contenthash: ipnsContenthash).resolveContent("example.com")
-        XCTAssertEqual(result.codec, .ipns)
-        XCTAssertEqual(result.uri.host, result.contentRef,
-                       "ipns://example.com would mean DNSLink; a DNS ENS name loads by key")
-        XCTAssertEqual(result.name, "example.com")
-    }
-
-    func testEthNameWithIpnsContenthashKeepsNameHost() async throws {
-        let result = try await resolver(contenthash: ipnsContenthash).resolveContent("vitalik.eth")
-        XCTAssertEqual(result.uri.absoluteString, "ipns://vitalik.eth")
     }
 }

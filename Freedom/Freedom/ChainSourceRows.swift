@@ -53,10 +53,13 @@ enum ChainSourceRows {
         return Badge(text: "Syncing", kind: .warning)
     }
 
+    /// Nothing counts as verified by agreement where fewer can be asked.
+    static let minQuorumProviders = 3
+
     static func quorumBadge(m: Int, k: Int, available: Int) -> Badge {
-        available >= AnchorCorroboration.minQuorumProviders && k >= 2 && m >= 1
+        available >= minQuorumProviders && k >= 2 && m >= 1
             ? Badge(text: "\(m) of \(k)", kind: .ready)
-            : Badge(text: "Needs \(AnchorCorroboration.minQuorumProviders) endpoints", kind: .warning)
+            : Badge(text: "Needs \(minQuorumProviders) endpoints", kind: .warning)
     }
 
     /// One row of an order list: name, badge, switch, chevron. The list

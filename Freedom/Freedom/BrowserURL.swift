@@ -69,7 +69,7 @@ enum BrowserURL: Hashable {
         // A `.tez` host is a Tezos Domains name on any scheme the browser
         // resolves names for (`tez://`, a content scheme, https typed by
         // hand). `ens://name.tez` is deliberately not a name: .tez isn't ENS.
-        if let host = url.host(percentEncoded: false)?.lowercased(), TezosDomains.isName(host),
+        if let host = url.nameHost, TezosDomains.isName(host),
            let scheme = url.scheme?.lowercased(), ["tez", "ipfs", "ipns", "bzz", "http", "https"].contains(scheme) {
             return .tez(name: host, path: extractTail(url))
         }
@@ -93,7 +93,7 @@ enum BrowserURL: Hashable {
             return .web(url)
         case "ens":
             // `.tez` is not ENS (desktop rejects `ens://name.tez` too).
-            guard let host = url.host?.lowercased(), !TezosDomains.isName(host) else { return nil }
+            guard let host = url.nameHost, !TezosDomains.isName(host) else { return nil }
             return .ens(name: host, path: extractTail(url))
         default: return nil
         }
@@ -101,7 +101,7 @@ enum BrowserURL: Hashable {
 
     /// The transport a `<codec>://name` URL asserts; nil for `ens://`,
     /// `https://` and bare names.
-    private static func assertedCodec(_ url: URL) -> ENSContentCodec? {
+    static func assertedCodec(_ url: URL) -> ENSContentCodec? {
         switch url.scheme?.lowercased() {
         case "bzz": .bzz
         case "ipfs": .ipfs
@@ -113,7 +113,7 @@ enum BrowserURL: Hashable {
     /// Glues `URLComponents.percentEncodedPath` + `?query` + `#fragment`
     /// into a single tail string. Returns `""` for URLs with no
     /// path/query/fragment so the `.ens` case can use a clean default.
-    private static func extractTail(_ url: URL) -> String {
+    static func extractTail(_ url: URL) -> String {
         guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return ""
         }

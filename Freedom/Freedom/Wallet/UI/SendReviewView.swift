@@ -8,7 +8,7 @@ struct SendReviewView: View {
     /// Display-only — set when the user typed an ENS name in SendFlow, OR
     /// when reverse lookup hit on a hex-typed recipient. Bridge tx send
     /// (M5.6) doesn't go through this view, so this is forward-only here.
-    var recipientName: ENSReverseResolution = .none
+    var recipientName: AddressName = .none
     let amount: BigUInt
     let quote: TransactionService.Quote
     let chain: Chain
@@ -108,7 +108,7 @@ struct SendReviewView: View {
                 HStack(alignment: .firstTextBaseline) {
                     Text("To").foregroundStyle(.secondary)
                     Spacer()
-                    ENSNameLabel(resolution: recipientName)
+                    AddressNameLabel(name: recipientName)
                 }
                 Text(recipient.toChecksumAddress())
                     .font(.caption2.monospaced())

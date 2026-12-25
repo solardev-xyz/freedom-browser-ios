@@ -414,30 +414,19 @@ Built in six incremental milestones, each committed separately:
 
 Twelve milestones (M4.1 through M4.12). Turns input like `vitalik.eth` or `ens://foo.eth` into a navigable `bzz://<hash>` URL, with cross-provider consensus against lying or stale public Ethereum RPCs.
 
-**Full writeup**: [`docs/ens-resolution.md`](./ens-resolution.md) — covers the algorithm, the Swift file map, the trust-tier TTLs, and the UI surface.
+**Full writeup**: [`docs/ens-resolution.md`](./ens-resolution.md) — covers the threat model, what freedom-core does and what the app does, the settings, the files and the tests.
 
-### The security-critical shape
+### Where it happens
 
-- **ENSIP-15 normalization** via `adraffy/ENSNormalize.swift` (first-party Swift port of `@adraffy/ens-normalize.js` by the same author).
-- **Universal Resolver contract** at `0xeEeE…eEeE` — one call replaces `registry → supportsWildcard → contenthash`. We call it directly via JSON-RPC (EIP-1898 block-hash pinning), bypassing `web3.swift`'s `EthereumClient` because its `EthereumBlock` enum doesn't surface hash tags.
-- **Anchor corroboration**: median head across ≥3 providers, hash agreement at `median − safetyDepth` with a plurality-plus-strict-majority threshold (not just user-M — attacker-plurality is in scope).
-- **Quorum wave**: K parallel legs, NO_RESOLVER / NO_CONTENTHASH bucket separately, early-resolve on M agreement, second-wave escalation only on all-errored.
-- **Trust tiers** propagate through `ENSResolver.consensusResolve`'s result and surface as: green/blue/amber/red shield in the address bar (`TrustShield.swift`), and full-webArea interstitials for unverified (`blockUnverifiedEns` gated with "Continue once"), conflict, and anchorDisagreement (`ENSInterstitial.swift`).
+freedom-core resolves names, in the same Rust code as on desktop; the app's part is `Freedom/Freedom/Core/`. The engine is opened when the first name is looked up and gets the settings, the network and the light client from the app.
 
-### Dependency surface after M4
-
-Added to the Xcode project's Swift Package Manager graph, pinned to specific commit SHAs:
-
-- `argentlabs/web3.swift` (Ethereum RPC + ABI + keccak). With workaround: `GigaBitcoin/secp256k1.swift` transitively pinned to `0.19.0` because `0.20+` renamed the product from `secp256k1` to `P256K` and web3.swift hasn't caught up (upstream issue #388, open PR #379).
-- `adraffy/ENSNormalize.swift` (ENSIP-15 normalization).
-
-Both are pinned by SHA, not version — a future repo compromise can't silently swap our dependency mid-flight. Bumps require manual review + a commit.
+`argentlabs/web3.swift` (ABI, keccak, RPC types for the wallet) is pinned by commit, with `GigaBitcoin/secp256k1.swift` at `0.19.0`: `0.20+` renamed its product and web3.swift hasn't followed (issue #388).
 
 ### Navigation flow
 
 User types `foo.eth` → `BrowserURL.parse` detects bare `.eth` → `BrowserTab.navigate(.ens(name))` → resolver runs in a cancelable Task while the UI shows "Resolving foo.eth…" → on success, the bzz URL loads in the webview and the shield appears; on unverified-with-setting-on, the interstitial replaces the webview area; on conflict/anchorDisagreement, a red interstitial with no bypass. The address bar stays on `ens://foo.eth` so revisits re-resolve and pick up any content-hash rotation. Favicons key on the ens name, not the bzz hash, so they survive rotation.
 
-Back/Forward onto an ENS-backed entry (`bzz://`, `ipfs://`, `ipns://` or `ens://` with a `.eth` host) keeps WebKit's history traversal but never restores the verdict from the first visit (desktop #86): `BrowserTab.reverifyTrust` clears the shield, re-runs `resolveContent` under the current settings (the resolver cache applies — not a hard reload) and applies the fresh result — shield updated in place, the unverified interstitial over the restored page when "Block unverified" is on ("Continue once" keeps the page without pushing a duplicate entry), the red conflict / anchor-disagreement gate, or no verdict at all when resolution fails. The history stack is never changed.
+Back/Forward onto an ENS-backed entry (`bzz://`, `ipfs://`, `ipns://` or `ens://` with a `.eth` host) keeps WebKit's history traversal but never restores the verdict from the first visit (desktop #86): `BrowserTab.pageGoesBack` clears the shield, re-runs `resolveContent` under the current settings (freedom-core's cache applies — not a hard reload) and applies the fresh result — shield updated in place, the unverified interstitial over the restored page when "Block unverified" is on ("Continue once" keeps the page without pushing a duplicate entry), the red conflict / anchor-disagreement gate, or no verdict at all when resolution fails. The history stack is never changed.
 
 Input that is not a URL, hash, name or hostname (`BrowserURL.parse` returns nil) is a web search (desktop parity): `SearchEngine.buildURL` sends it to the engine chosen under Settings → Search — DuckDuckGo by default, or Google, Bing, Brave Search, Ecosia, Startpage, or a custom HTTPS template with one `{searchTerms}` / `%s` placeholder (`SearchEngine.normalizeTemplate` refuses anything else; an invalid custom engine or a stale id falls back to the default).
 
@@ -473,23 +462,11 @@ Input that is not a URL, hash, name or hostname (`BrowserURL.parse` returns nil)
 
 **Transaction history** (desktop's payment history for the kinds iOS signs): `WalletTransactionRecord` (SwiftData) is appended by `TransactionService.send` the moment a broadcast returns a hash — the wallet's Send flow passes the recipient / token / amount it showed, the dapp bridge describes an `eth_sendTransaction` as the transfer the user sees (`ERC20Coder.decodeTransfer` for `transfer(to, amount)`, native otherwise) with the dapp's permission key as origin. `WalletTransactionHistoryStore.track` follows `eth_getTransactionReceipt` at the chain's block cadence for up to ten minutes (`0x1` confirmed, `0x0` failed with "Reverted on chain", gas used and effective price kept); a row still pending at launch gets one receipt lookup (`repollPending`, desktop's namesake). Writes are best-effort and never fail a send. Wallet → **Activity** lists rows newest first with a status badge and a pending count on the home row; the detail view shows from / to / origin / chain / fee, opens the explorer in a new tab, copies the hash, and can remove the row.
 
-**Tezos Domains** (`.tez`, desktop's native Tezos Domains website resolution; [tezos-domains.md](tezos-domains.md)): `ContentNameResolver` fronts every name the browser resolves — `.tez` to `TezosDomainsResolver`, the rest to `ENSResolver` — and conforms to `ENSResolving`, so the tab, both content scheme handlers, the favicon store and the manifest fetcher take it unchanged. The resolver reads the mainnet registry through three public Tezos RPC endpoints pinned to one anchor block (min head − 8, median outlier rejection, strict-majority rules for heads, anchors and answers), discovers the registry's big maps from the proxy script, hashes the name with BLAKE2b-256 + base58check (`Tezos/Blake2b.swift`), honours expiry and `td:ttl`, and yields an `ENSTrust` with `system: .tezos`. `web:redirect_url` wins over `web:content_url`; HTTP(S) records navigate directly, IPFS / IPNS records are served under the name (`ipfs://name.tez/…`, origin stays the name, `IpfsSchemeHandler` prepends the record's base path). Records pointing at another dweb name are refused. `BrowserURL.tez` covers bare `name.tez`, `tez://` (display form) and content / http URLs with a `.tez` host; `OriginIdentity` keys `.tez` names bare; conflicts reuse the ENS interstitial with human-readable group values.
+**Tezos Domains** (`.tez`; [tezos-domains.md](tezos-domains.md)): resolved by freedom-core from three public Tezos nodes that must agree, and handed to the browser through the same `NameResolver` as every other name. HTTP(S) records navigate directly, IPFS / IPNS records are served under the name (`ipfs://name.tez/…`; the origin stays the name, and `IpfsSchemeHandler` puts the record's base path in front). `BrowserURL.tez` covers bare `name.tez`, `tez://` (the display form) and content / http URLs with a `.tez` host; `OriginIdentity` keys `name.tez`.
 
 **Reopen closed tab** (desktop Cmd+Shift+T): `RecentlyClosedTabs` is a bounded, most-recent-first list of what was closed this run (one per URL; private and empty tabs excluded; not persisted). It lives where Safari hides it: a long press on the tab overview's + lists the entries, a tap reopens one as a new tab in the front. No menu entry.
 
 **Tab overview as the base layer** (Safari's model): `TabsRoot` is the window's root — the overview (`TabSwitcher`) is always there, and the browsing surface (`ContentView`) is a `fullScreenCover` on top of it with `navigationTransition(.zoom(sourceID: activeRecordID))`; every card's thumbnail is a `matchedTransitionSource`. Revealing the overview is a dismissal: `TabsRoot.showTabs` snapshots the active tab first (so the card already shows the page), then the page shrinks into its card; picking a card, tapping + or Done presents the page growing out of the active card, and the transition's pinch / drag-down to leave a page comes for free. The overview lands on the active tab's group and card on every reveal (`revealToken`). Launch presents the page without a visible transition; `FREEDOM_DEBUG_SHOW=tabs` (DEBUG) starts on the overview. Consequence of the inversion: `ContentView` is recreated on every trip through the overview (its `@State` — edit mode, banners — resets; long-lived work stays on the root's `.task`s in `FreedomApp`), and its sheets present from the page layer.
-
-### Tests
-
-61 tests across 7 test files. Every security invariant has coverage: median-vs-outlier, plurality-below-majority-even-at-user-M, NO_RESOLVER-vs-NO_CONTENTHASH bucket isolation, M-agreement early-resolve, second-wave escalation, cache-hit-skips-consensus, in-flight dedup. UI layers (shield, interstitials) aren't unit-tested — they're tested on-device.
-
-### Deferred
-
-- **CCIP-Read** for `.box` / 3DNS names (web3.swift has `OffchainLookup`; wiring pending).
-- **Reverse resolution** (`addr` → `name`) — lands with the wallet.
-- **Public `invalidate()`** on `ENSResolver` — currently can't clear the resolution cache from outside; lands with settings UI when user edits can trigger it.
-- **Settings UI** — the 10 keys are persisted and respected, but there's no screen to edit them. Defaults work; advanced users need code-level access.
-- **Speculative gateway prefetch** — latency optimization, not a trust property.
 
 ---
 

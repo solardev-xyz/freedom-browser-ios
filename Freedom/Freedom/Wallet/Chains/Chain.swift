@@ -30,7 +30,7 @@ struct Chain: Equatable, Hashable, Identifiable {
     /// resolve only against mainnet; the active-chain default falls back to
     /// Gnosis. Surfaced as constants so call sites that must hard-pin don't
     /// depend on the value-type `static let`s sticking around forever.
-    static let mainnetID = 1
+    nonisolated static let mainnetID = 1
     static let gnosisID = 100
 
     static let mainnet = Chain(

@@ -71,15 +71,26 @@ private struct TrustDetailsSheet: View {
                 if isMyotis {
                     Section("Light Client") {
                         LabeledContent("Runs on", value: "this device")
-                        if trust.block.number > 0 {
-                            LabeledContent("Verified head") {
-                                Text("\(trust.block.number)").monospacedDigit()
+                        if let block = trust.block, block.number > 0 {
+                            LabeledContent("Read at block") {
+                                Text("\(block.number)").monospacedDigit()
                             }
                         }
                     }
                 } else if isColibri {
                     Section("Prover") {
                         ForEach(trust.queried, id: \.self) { hostRow($0) }
+                    }
+                } else if trust.system == .tezos {
+                    // Its servers are asked for the whole record, and what
+                    // counts is that they mean the same.
+                    blockSection
+                    Section("Tezos servers") {
+                        LabeledContent("Answered", value: "\(trust.k)")
+                        LabeledContent("Agree on the record", value: "\(trust.m)")
+                    }
+                    Section("Agreed (\(trust.agreed.count))") {
+                        ForEach(trust.agreed, id: \.self) { hostRow($0) }
                     }
                 } else if isDirect {
                     Section("Endpoint") {
@@ -96,21 +107,7 @@ private struct TrustDetailsSheet: View {
                         }
                     }
                 } else {
-                    Section("Pinned Block") {
-                        HStack {
-                            Text("Number")
-                            Spacer()
-                            Text("\(trust.block.number)").monospacedDigit()
-                        }
-                        HStack {
-                            Text("Hash")
-                            Spacer()
-                            Text(truncatedHash)
-                                .font(.caption).monospaced()
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                        }
-                    }
+                    blockSection
 
                     Section("Quorum") {
                         LabeledContent("Providers queried", value: "\(trust.k)")
@@ -171,6 +168,26 @@ private struct TrustDetailsSheet: View {
         .padding(.vertical, 4)
     }
 
+    @ViewBuilder private var blockSection: some View {
+        if let block = trust.block {
+            Section("Pinned Block") {
+                HStack {
+                    Text("Number")
+                    Spacer()
+                    Text("\(block.number)").monospacedDigit()
+                }
+                HStack {
+                    Text("Hash")
+                    Spacer()
+                    Text(Self.truncated(block.hash))
+                        .font(.caption).monospaced()
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+    }
+
     private func hostRow(_ host: String) -> some View {
         Text(host).font(.caption).monospaced().textSelection(.enabled)
     }
@@ -182,6 +199,9 @@ private struct TrustDetailsSheet: View {
     }
 
     private var summary: String {
+        if trust.system == .tezos, trust.level == .verified {
+            return "\(trust.m) of \(trust.k) successful lookups agreed on the record."
+        }
         if onchain != nil {
             switch trust.level {
             case .verified where isMyotis:
@@ -211,8 +231,7 @@ private struct TrustDetailsSheet: View {
             }
         }
         if isMyotis, trust.level == .verified {
-            // Like Colibri, the Myotis tier only ever mints `.verified`.
-            return "Resolved by this device's embedded Ethereum light client — Merkle-proven state anchored to beacon-chain finality, with no RPC provider or prover in the loop."
+            return "Resolved by this device's embedded Ethereum light client from proven state, with no RPC provider or prover in the loop. The block is attested by Ethereum's validators, not yet final."
         }
         if isColibri {
             switch trust.level {
@@ -236,9 +255,8 @@ private struct TrustDetailsSheet: View {
         }
     }
 
-    private var truncatedHash: String {
+    private static func truncated(_ hash: String) -> String {
         // Keep enough prefix to eyeball-distinguish, suffix for checksum sanity.
-        let hash = trust.block.hash
         guard hash.count > 20 else { return hash }
         return String(hash.prefix(10)) + "…" + String(hash.suffix(6))
     }

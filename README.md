@@ -23,7 +23,7 @@ A single combined `Mobile.xcframework` is required because two separately-bound 
 2. Swarm bootnodes are resolved from DNS TXT records (via Cloudflare DoH — see [docs/bootnode-resolution.md](docs/bootnode-resolution.md)), with a shipped fallback list. IPFS uses kubo's autoclient routing (delegated routing + a light DHT client) by default — configurable in Settings.
 3. Three custom `WKURLSchemeHandler`s — `bzz://`, `ipfs://`, `ipns://` — translate every WKWebView request into a call on the respective local HTTP gateway, so relative asset paths, sub-page links, and dynamic `fetch()` calls all resolve correctly.
 4. Origin isolation is preserved per scheme: `bzz://<siteHash>/`, `ipfs://<cid>/`, and `ipns://<name>/` are each their own page origin; cookies, `localStorage`, and service workers stay scoped per site.
-5. Typing an ENS name (bare `vitalik.eth`, `ens://foo.eth`, or `https://foo.eth`) triggers an **M-of-K consensus resolution** against public Ethereum RPCs at a corroborated block hash. The decoded EIP-1577 contenthash routes to `bzz://`, `ipfs://`, or `ipns://` depending on the codec; disagreements surface an interstitial rather than silently loading attacker-selected content. See [docs/ens-resolution.md](docs/ens-resolution.md).
+5. Typing an ENS name (bare `vitalik.eth`, `ens://foo.eth`, or `https://foo.eth`) is resolved by [freedom-core](https://github.com/solardev-xyz/freedom-core), as in the desktop browser: with a proof from the embedded light client, or by an **M-of-K consensus** of public Ethereum RPCs at a corroborated block hash. The decoded EIP-1577 contenthash routes to `bzz://`, `ipfs://`, or `ipns://` depending on the codec; disagreements surface an interstitial rather than silently loading attacker-selected content. See [docs/ens-resolution.md](docs/ens-resolution.md).
 6. Both node identities are deterministically derived from the user's BIP-39 mnemonic — the Swarm wallet via BIP-44 secp256k1 at `m/44'/60'/0'/0/1`, the IPFS PeerID via SLIP-0010 Ed25519 at `m/44'/73405'/0'/0'/0'`. Same seed phrase on iOS and desktop Freedom yields the same on-network identities on both platforms.
 
 ## Building
@@ -44,7 +44,7 @@ On first resolve, SPM downloads `Mobile.xcframework.zip` (~171 MB zipped, 533 MB
 ## Docs
 
 - [**architecture.md**](docs/architecture.md) — full end-to-end picture: repo layout, gomobile build pipeline, the gotchas we hit, SwarmKit / IPFSKit design, productization roadmap, operating notes.
-- [**ens-resolution.md**](docs/ens-resolution.md) — the M-of-K consensus resolution pipeline: threat model, anchor corroboration, trust tiers, CCIP-Read handling, settings.
+- [**ens-resolution.md**](docs/ens-resolution.md) — name resolution: threat model, what freedom-core does and what the app does, trust levels, settings.
 - [**bootnode-resolution.md**](docs/bootnode-resolution.md) — why DoH is on the startup path, what we ship today, and the migration path to get off the Cloudflare dependency.
 - [**ipfs-identity-golden-vectors.md**](docs/ipfs-identity-golden-vectors.md) — byte-level expected outputs of the BIP-39 → SLIP-0010 → libp2p PrivKey / PeerID chain, captured from desktop Freedom and used to cross-validate the iOS implementation.
 

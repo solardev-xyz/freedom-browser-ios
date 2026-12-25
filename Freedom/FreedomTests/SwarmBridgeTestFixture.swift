@@ -23,6 +23,7 @@ final class RecordingBridgeReplies: SwarmBridgeReplies {
 @MainActor
 final class StubBridgeHost: SwarmBridgeHost {
     var displayURL: URL?
+    var listener: OriginIdentity? { OriginIdentity.from(displayURL: displayURL) }
     var pendingSwarmApproval: ApprovalRequest? {
         didSet {
             if let request = pendingSwarmApproval {
@@ -146,6 +147,7 @@ final class SwarmBridgeTestFixture {
     let recorder: RecordingBridgeReplies
     let stubs: SwarmBridgeStubs
     let subscriptionRegistry: SwarmSubscriptionRegistry
+    let services: SwarmServices
     let bridge: SwarmBridge
 
     init() async throws {
@@ -339,6 +341,7 @@ final class SwarmBridgeTestFixture {
             ),
             storageClaims: storageClaims
         )
+        self.services = services
 
         let router = SwarmRouter(
             isConnected: { [permissionStore] in permissionStore.isConnected($0) },

@@ -57,55 +57,16 @@ final class SettingsStore {
     var customSearchTemplate: String {
         didSet { defaults.set(customSearchTemplate, forKey: Keys.customSearchTemplate) }
     }
-    /// Primary ENS resolution path. Default `.quorum` for now — Step 4 of
-    /// the Colibri rollout flips it to `.colibri` for fresh installs after
-    /// the trust popover + auto-migration land. While the default is
-    /// `.quorum`, switching to `.colibri` in settings activates the
-    /// cryptographically-verified path with `ensFallbackToQuorum` as a
-    /// safety net.
-    /// Legacy single-method picker, kept as a shim over the resolution
-    /// order: reading it reports the first enabled non-Myotis method,
-    /// setting it rewrites the order the way the one-time migration
-    /// does (desktop `legacyOrder`). Tests and old call sites use it.
-    var ensResolutionMethod: ENSResolutionMethod {
-        get {
-            ensEnabledResolutionMethods.first { $0 != .myotis } ?? .colibri
-        }
-        set {
-            defaults.set(newValue.rawValue, forKey: Keys.ensResolutionMethod)
-            applyLegacyOrder(primary: newValue)
-        }
-    }
-    /// Legacy "fall back to quorum" toggle for the Colibri method: now
-    /// simply whether RPC quorum is enabled after Colibri.
-    var ensFallbackToQuorum: Bool {
-        get { ensResolutionEnabled.contains(.quorum) }
-        set {
-            defaults.set(newValue, forKey: Keys.ensFallbackToQuorum)
-            setResolutionMethod(.quorum, enabled: newValue)
-        }
-    }
-    /// Legacy quorum switch. Turning it off enables Direct RPC in its
-    /// place, which is what the old single-source degrade did.
-    var enableEnsQuorum: Bool {
-        get { ensResolutionEnabled.contains(.quorum) }
-        set {
-            defaults.set(newValue, forKey: Keys.enableEnsQuorum)
-            setResolutionMethod(.quorum, enabled: newValue)
-            if !newValue { setResolutionMethod(.userConfigured, enabled: true) }
-        }
-    }
-
     /// Name-resolution methods in priority order, every method listed
     /// once (desktop "Resolution order"). `ensResolutionEnabled` says
     /// which of them run; `ensEnabledResolutionMethods` is the walk.
-    var ensResolutionOrder: [ENSResolutionMethod] {
+    var ensResolutionOrder: [NameMethod] {
         // No self-assignment here: under @Observable the observer would
-        // re-enter itself. Writers pass a permutation of
-        // `resolutionMethods` (see `setResolutionOrder`).
+        // re-enter itself. Writers pass every method once (see
+        // `setResolutionOrder`).
         didSet { defaults.set(ensResolutionOrder.map(\.rawValue), forKey: Keys.ensResolutionOrder) }
     }
-    var ensResolutionEnabled: Set<ENSResolutionMethod> {
+    var ensResolutionEnabled: Set<NameMethod> {
         didSet {
             defaults.set(ensResolutionEnabled.map(\.rawValue).sorted(), forKey: Keys.ensResolutionEnabled)
         }
@@ -116,59 +77,24 @@ final class SettingsStore {
         didSet { defaults.set(ensPreferVerified, forKey: Keys.ensPreferVerified) }
     }
 
-    var ensEnabledResolutionMethods: [ENSResolutionMethod] {
+    var ensEnabledResolutionMethods: [NameMethod] {
         ensResolutionOrder.filter { ensResolutionEnabled.contains($0) }
     }
 
-    /// The methods the order lists, in default priority. `.direct` is
-    /// the router's trust label, never an ENS method; `.userConfigured`
-    /// is the "Direct RPC" row (the user's own endpoint if set, else the
-    /// pool's first answer).
-    static let resolutionMethods: [ENSResolutionMethod] = [.myotis, .colibri, .quorum, .userConfigured]
-    static let defaultResolutionEnabled: Set<ENSResolutionMethod> = [.myotis, .colibri, .quorum]
+    static let defaultResolutionEnabled: Set<NameMethod> = [.myotis, .quorum]
 
-    func setResolutionMethod(_ method: ENSResolutionMethod, enabled: Bool) {
+    func setResolutionMethod(_ method: NameMethod, enabled: Bool) {
         if enabled { ensResolutionEnabled.insert(method) } else { ensResolutionEnabled.remove(method) }
     }
 
     /// Store an order; every method ends up listed exactly once.
-    func setResolutionOrder(_ order: [ENSResolutionMethod]) {
+    func setResolutionOrder(_ order: [NameMethod]) {
         ensResolutionOrder = Self.normalizedOrder(order)
     }
 
-    /// Desktop `legacyOrder`: Myotis first, then the primary and what it
-    /// used to fall back to.
-    private func applyLegacyOrder(primary: ENSResolutionMethod) {
-        let tail: [ENSResolutionMethod]
-        var enabled: Set<ENSResolutionMethod> = [.myotis]
-        switch primary {
-        case .userConfigured, .direct:
-            // Custom-RPC users chose their node for privacy: nothing
-            // public runs after it (the fail-closed policy predates the
-            // order and survives it).
-            tail = [.userConfigured, .quorum]
-            enabled.insert(.userConfigured)
-        case .quorum:
-            tail = [.quorum]
-            enabled.insert(.quorum)
-        case .colibri, .myotis:
-            tail = [.colibri, .quorum]
-            enabled.formUnion([.colibri, .quorum])
-        }
-        ensResolutionOrder = Self.normalizedOrder([.myotis] + tail)
-        ensResolutionEnabled = enabled
-    }
-
-    /// Every method exactly once, unknown entries dropped, missing ones
-    /// appended in default priority.
-    static func normalizedOrder(_ order: [ENSResolutionMethod]) -> [ENSResolutionMethod] {
-        var seen: Set<ENSResolutionMethod> = []
-        var out: [ENSResolutionMethod] = []
-        for method in order + resolutionMethods where resolutionMethods.contains(method) && !seen.contains(method) {
-            seen.insert(method)
-            out.append(method)
-        }
-        return out
+    /// Every method exactly once, missing ones appended in default priority.
+    static func normalizedOrder(_ order: [NameMethod]) -> [NameMethod] {
+        (order + NameMethod.allCases).reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
     }
 
     var ensColibriProverUrl: String {
@@ -351,12 +277,9 @@ final class SettingsStore {
             Keys.searchProvider: SearchEngine.default.rawValue,
             Keys.customSearchName: "",
             Keys.customSearchTemplate: "",
-            Keys.ensResolutionMethod: ENSResolutionMethod.colibri.rawValue,
-            Keys.ensFallbackToQuorum: true,
             Keys.ensPreferVerified: true,
             Keys.ensColibriProverUrl: "",
             Keys.ensColibriZkProof: true,
-            Keys.enableEnsQuorum: true,
             Keys.ensQuorumK: 3,
             Keys.ensQuorumM: 2,
             Keys.ensQuorumTimeoutMs: 5_000,
@@ -390,7 +313,7 @@ final class SettingsStore {
         self.ensColibriProverUrl = defaults.string(forKey: Keys.ensColibriProverUrl) ?? ""
         self.ensColibriZkProof = defaults.bool(forKey: Keys.ensColibriZkProof)
         self.ensPreferVerified = defaults.object(forKey: Keys.ensPreferVerified) as? Bool ?? true
-        let (order, enabled) = Self.migratedResolutionOrder(defaults: defaults)
+        let (order, enabled) = Self.savedResolutionOrder(defaults: defaults)
         self.ensResolutionOrder = order
         self.ensResolutionEnabled = enabled
         self.ensQuorumK = defaults.integer(forKey: Keys.ensQuorumK)
@@ -424,65 +347,40 @@ final class SettingsStore {
         self.radicleNodeEnabled = defaults.bool(forKey: Keys.radicleNodeEnabled)
     }
 
-    /// One-time migration for installs predating the `ensResolutionMethod`
-    /// key. Custom-RPC users deliberately pointed Freedom at their own
-    /// node — preserve that on `.userConfigured`. Everyone else (including
-    /// fresh installs, where `enableEnsCustomRpc` is false) moves to the
-    /// cryptographically-verified `.colibri` path. Idempotent: once the
-    /// marker is set, the persisted `ensResolutionMethod` is authoritative
-    /// and a later user choice in settings isn't clobbered.
-    private static func migratedResolutionMethod(defaults: UserDefaults) -> ENSResolutionMethod {
-        if defaults.bool(forKey: Keys.ensResolutionMethodMigrated) {
-            return defaults.string(forKey: Keys.ensResolutionMethod)
-                .flatMap(ENSResolutionMethod.init(rawValue:)) ?? .colibri
-        }
-        let method: ENSResolutionMethod =
-            defaults.bool(forKey: Keys.enableEnsCustomRpc) ? .userConfigured : .colibri
-        defaults.set(method.rawValue, forKey: Keys.ensResolutionMethod)
-        defaults.set(true, forKey: Keys.ensResolutionMethodMigrated)
-        return method
-    }
-
-    /// One-time migration to the ordered resolution policy. Installs
-    /// that already carry an order keep it; older ones derive it from
-    /// the single-method picker and its two switches so behaviour does
-    /// not change on update: Colibri primary → Myotis, Colibri, quorum
-    /// (quorum only if the fallback switch was on); quorum primary →
-    /// Myotis, quorum; custom RPC → Myotis, Direct RPC, quorum. A
-    /// disabled quorum switch turns Direct RPC on in its place, which
-    /// is what the old single-source degrade did. Custom-RPC users keep
-    /// their node as the only RPC method (fail-closed, as before).
-    private static func migratedResolutionOrder(
-        defaults: UserDefaults
-    ) -> ([ENSResolutionMethod], Set<ENSResolutionMethod>) {
+    /// The saved order, or the one an install from before there was an
+    /// order gets: Myotis and the quorum. Where the user had chosen their own
+    /// server, or one server instead of several, that one and nothing after.
+    ///
+    /// Colibri was a method until freedom-core took over names. Its proofs
+    /// don't cover the contract code a lookup runs, so a false answer could
+    /// have passed as verified. The quorum takes its place in a saved order,
+    /// after Myotis where that is on, as on desktop. Never Direct RPC alone,
+    /// which the user hadn't chosen to rely on.
+    private static func savedResolutionOrder(defaults: UserDefaults) -> ([NameMethod], Set<NameMethod>) {
+        let order: [NameMethod]
+        let enabled: Set<NameMethod>
         if defaults.bool(forKey: Keys.ensResolutionOrderMigrated),
-           let rawOrder = defaults.stringArray(forKey: Keys.ensResolutionOrder),
-           let rawEnabled = defaults.stringArray(forKey: Keys.ensResolutionEnabled) {
-            let order = normalizedOrder(rawOrder.compactMap(ENSResolutionMethod.init(rawValue:)))
-            let enabled = Set(rawEnabled.compactMap(ENSResolutionMethod.init(rawValue:)))
-                .intersection(resolutionMethods)
-            return (order, enabled)
+           let savedOrder = defaults.stringArray(forKey: Keys.ensResolutionOrder),
+           let savedEnabled = defaults.stringArray(forKey: Keys.ensResolutionEnabled) {
+            let hadColibri = savedEnabled.contains("colibri")
+            let known = Set(savedEnabled.compactMap(NameMethod.init(rawValue:)))
+            enabled = hadColibri || known.isEmpty ? known.union([.quorum]) : known
+            order = normalizedOrder(savedOrder.flatMap { method -> [NameMethod] in
+                guard method == "colibri" else { return NameMethod(rawValue: method).map { [$0] } ?? [] }
+                guard hadColibri else { return [] }
+                return known.contains(.myotis) ? [.myotis, .quorum] : [.quorum]
+            })
+        } else {
+            let method = defaults.bool(forKey: Keys.ensResolutionMethodMigrated)
+                ? defaults.string(forKey: Keys.ensResolutionMethod)
+                : defaults.bool(forKey: Keys.enableEnsCustomRpc) ? NameMethod.direct.rawValue : nil
+            let hadOwnServer = method == NameMethod.direct.rawValue
+            // The quorum with its switch off was one server, asked alone.
+            let hadOneServer = method == NameMethod.quorum.rawValue
+                && defaults.object(forKey: Keys.enableEnsQuorum) as? Bool == false
+            order = hadOwnServer ? [.myotis, .direct, .quorum] : [.myotis, .quorum, .direct]
+            enabled = hadOwnServer || hadOneServer ? [.myotis, .direct] : defaultResolutionEnabled
         }
-        let primary = migratedResolutionMethod(defaults: defaults)
-        let quorumSwitch = defaults.bool(forKey: Keys.enableEnsQuorum)
-        let fallbackSwitch = defaults.bool(forKey: Keys.ensFallbackToQuorum)
-        var order: [ENSResolutionMethod] = [.myotis]
-        var enabled: Set<ENSResolutionMethod> = [.myotis]
-        switch primary {
-        case .userConfigured, .direct:
-            // Fail-closed privacy choice: the user's node only, no public
-            // fallback (desktop's legacyOrder adds quorum; iOS never did).
-            order += [.userConfigured, .quorum]
-            enabled.insert(.userConfigured)
-        case .quorum:
-            order += [.quorum]
-            if quorumSwitch { enabled.insert(.quorum) } else { enabled.insert(.userConfigured) }
-        case .colibri, .myotis:
-            order += [.colibri, .quorum]
-            enabled.insert(.colibri)
-            if quorumSwitch && fallbackSwitch { enabled.insert(.quorum) }
-        }
-        order = normalizedOrder(order)
         defaults.set(order.map(\.rawValue), forKey: Keys.ensResolutionOrder)
         defaults.set(enabled.map(\.rawValue).sorted(), forKey: Keys.ensResolutionEnabled)
         defaults.set(true, forKey: Keys.ensResolutionOrderMigrated)
@@ -511,20 +409,19 @@ final class SettingsStore {
 
     private enum Keys {
         static let enableEnsCustomRpc = "enableEnsCustomRpc"
+        static let enableEnsQuorum = "enableEnsQuorum"
         static let ensRpcUrl = "ensRpcUrl"
         static let searchProvider = "searchProvider"
         static let customSearchName = "customSearchName"
         static let customSearchTemplate = "customSearchTemplate"
         static let ensResolutionMethod = "ensResolutionMethod"
         static let ensResolutionMethodMigrated = "ensResolutionMethodMigrated"
-        static let ensFallbackToQuorum = "ensFallbackToQuorum"
         static let ensResolutionOrder = "ensResolutionOrder"
         static let ensResolutionEnabled = "ensResolutionEnabled"
         static let ensResolutionOrderMigrated = "ensResolutionOrderMigrated"
         static let ensPreferVerified = "ensPreferVerified"
         static let ensColibriProverUrl = "ensColibriProverUrl"
         static let ensColibriZkProof = "ensColibriZkProof"
-        static let enableEnsQuorum = "enableEnsQuorum"
         static let ensQuorumK = "ensQuorumK"
         static let ensQuorumM = "ensQuorumM"
         static let ensQuorumTimeoutMs = "ensQuorumTimeoutMs"

@@ -81,6 +81,10 @@ final class MyotisStatusTests: XCTestCase {
             MyotisCallOutcome.decode(#"{"status":"ok","resultHex":"0xdeadbeef"}"#),
             .ok(resultHex: "0xdeadbeef")
         )
+        XCTAssertEqual(
+            MyotisCallOutcome.decode(#"{"status":"ok","resultHex":"0x","blockNumber":21000010,"verified":false}"#),
+            .ok(resultHex: "0x", block: 21_000_010)
+        )
     }
 
     func testRevertOutcome() {

@@ -1,6 +1,6 @@
 import Foundation
 
-enum ENSTrustLevel {
+nonisolated enum ENSTrustLevel {
     case verified
     case userConfigured
     case unverified
@@ -16,30 +16,19 @@ enum ENSTrustLevel {
     }
 }
 
-/// Which resolution method produced the trust result. `.myotis`,
-/// `.colibri` and `.quorum` can all yield `level == .verified` but with
-/// materially different threat models — the renderer surfaces the
-/// distinction in the trust popover so users understand whether trust
-/// comes from this device's own P2P light client, a sync-committee
-/// proof via a remote prover, or M-of-K RPC agreement.
-enum ENSResolutionMethod: String, CaseIterable, Equatable {
-    /// Embedded fully-P2P light client. Not user-selectable in the
-    /// method picker: it is an always-first tier gated only on node
-    /// availability; the picker chooses the fallback beneath it (see
-    /// `selectableCases`).
+/// How an answer was reached, for a name or for chain data. Several of these
+/// can be `verified` and still ask for different trust, so the trust sheet
+/// says which it was: this device's own light client, a proof from a remote
+/// prover, or several servers that agree.
+enum ENSResolutionMethod: String {
     case myotis
+    /// Chain data only. Its proofs don't cover the contract code a name
+    /// lookup runs.
     case colibri
     case quorum
     case userConfigured = "user-configured"
-    /// One RPC endpoint's unverified word — the chain-data router's
-    /// last tier. Never an ENS resolution method: kept out of the
-    /// picker, only ever minted by `ChainDataRouter`.
+    /// One server's word.
     case direct
-
-    /// The cases the ENS settings method picker offers.
-    static var selectableCases: [ENSResolutionMethod] {
-        allCases.filter { $0 != .myotis && $0 != .direct }
-    }
 
     var displayName: String {
         switch self {
@@ -50,6 +39,15 @@ enum ENSResolutionMethod: String, CaseIterable, Equatable {
         case .direct: "Direct RPC"
         }
     }
+}
+
+/// The ways a name can be looked up, in an order the user chooses.
+enum NameMethod: String, CaseIterable, Sendable {
+    case myotis
+    case quorum
+    /// The user's own server where they entered one, else the first public
+    /// one. (Its saved name is older than the second meaning.)
+    case direct = "user-configured"
 }
 
 struct ENSBlock: Hashable {
@@ -64,20 +62,27 @@ struct ENSTrust: Equatable {
     /// UI uses it to label trust with the right system name.
     var system: NameSystem = .ens
     let method: ENSResolutionMethod
-    let block: ENSBlock
+    /// The block it was read at. Nil when there was no single one.
+    let block: ENSBlock?
     let agreed: [String]
     let dissented: [String]
+    /// Every server asked, where the answer says.
     let queried: [String]
+    /// How many servers were to be asked, and how many had to agree. For a
+    /// Tezos name, how many answered and how many of those agree.
     let k: Int
     let m: Int
 }
 
-/// Outcome of an address → primary-name reverse lookup. `.unverified`
-/// carries the claimed name parsed out of UR's `ReverseAddressMismatch`
-/// revert — the UI surfaces it with a warning so users see that an
-/// address *claims* a primary name that doesn't forward-verify back.
-enum ENSReverseResolution: Equatable, Sendable {
+/// A name shown with an address, and what connects the two.
+enum AddressName: Equatable, Sendable {
     case none
-    case verified(name: String)
-    case unverified(claimedName: String?)
+    /// The address goes by this name, and the name leads back to it.
+    case primary(String, ENSTrustLevel)
+    /// The user entered this name, and it leads to the address. The address
+    /// may go by another.
+    case entered(String, ENSTrustLevel)
+    /// The address claims a name that doesn't lead back to it. Nil when the
+    /// name itself could mislead.
+    case claimed(String?)
 }

@@ -7,7 +7,7 @@ struct SendFlowView: View {
     @Environment(Vault.self) private var vault
     @Environment(ChainRegistry.self) private var chains
     @Environment(TransactionService.self) private var txService
-    @Environment(ENSResolver.self) private var ensResolver
+    @Environment(NameResolver.self) private var nameResolver
     @Environment(WalletBalanceStore.self) private var balances
 
     /// Chain + asset are local @State, defaulted from the caller. Switching
@@ -38,7 +38,7 @@ struct SendFlowView: View {
         case idle
         case invalid(message: String)
         case resolving(name: String)
-        case resolved(EthereumAddress, ensName: ENSReverseResolution, reverseInFlight: Bool, note: String? = nil)
+        case resolved(EthereumAddress, ensName: AddressName, reverseInFlight: Bool, note: String? = nil)
         case resolveFailed(message: String)
     }
 
@@ -69,14 +69,14 @@ struct SendFlowView: View {
         return nil
     }
 
-    private var resolvedENSName: ENSReverseResolution {
+    private var resolvedENSName: AddressName {
         if case .resolved(_, let name, _, _) = recipientState { return name }
         return .none
     }
 
     private struct ReviewInputs {
         let recipient: EthereumAddress
-        let recipientName: ENSReverseResolution
+        let recipientName: AddressName
         let amount: BigUInt
         let quote: TransactionService.Quote
     }
@@ -180,7 +180,7 @@ struct SendFlowView: View {
                         Text("Looking up name…").font(.caption).foregroundStyle(.secondary)
                     }
                 } else if ensName != .none {
-                    ENSNameLabel(resolution: ensName)
+                    AddressNameLabel(name: ensName)
                 }
             } else if ensName != .none {
                 Text("→ \(address.toChecksumAddress())")
@@ -314,7 +314,7 @@ struct SendFlowView: View {
     /// picker change re-runs the recipient parse against the new chain.
     private func reverseLookupRecipient(address: EthereumAddress, hexInput: String) async {
         let chainID = chain.id
-        let result = (try? await ensResolver.reverseResolve(address: address, chainID: chainID)) ?? .none
+        let result = (try? await nameResolver.reverseResolve(address: address, chainID: chainID)) ?? .none
         if Task.isCancelled { return }
         guard recipientInput.trimmingCharacters(in: .whitespaces) == hexInput,
               chain.id == chainID else { return }
@@ -328,20 +328,30 @@ struct SendFlowView: View {
         if Task.isCancelled { return }
         let chainID = chain.id
         do {
-            let resolver = ensResolver
-            let outcome = try await RecipientNameResolution.resolve(name: name, chain: chain) { name, chainID in
-                try await resolver.resolveAddress(name, chainID: chainID)
-            }
+            let resolved = try await nameResolver.resolveAddress(name, chainID: chainID)
             if Task.isCancelled || chain.id != chainID { return }
-            // The user typed the name themselves and we forward-resolved
-            // it — that's the strongest possible verification, treat as
-            // `.verified` regardless of method.
-            recipientState = .resolved(outcome.address, ensName: .verified(name: name), reverseInFlight: false, note: outcome.note)
+            recipientState = .resolved(
+                resolved.address,
+                ensName: .entered(name, resolved.trust.level),
+                reverseInFlight: false,
+                note: Self.note(on: resolved, chain: chain)
+            )
             await refreshQuoteIfReady()
         } catch {
             if Task.isCancelled || chain.id != chainID { return }
             recipientState = .resolveFailed(message: ENSErrorFormatting.describe(error))
         }
+    }
+
+    static func note(on resolved: ResolvedAddress, chain: Chain) -> String? {
+        let notes = [
+            // Most names only ever set their Ethereum address.
+            resolved.isEthereumFallback
+                ? "No \(chain.displayName) address on this name — using its Ethereum address." : nil,
+            ![.verified, .userConfigured].contains(resolved.trust.level)
+                ? "Only one server answered for this name. Check the address before you send." : nil,
+        ].compactMap(\.self)
+        return notes.isEmpty ? nil : notes.joined(separator: " ")
     }
 
     /// The picker changed the destination chain: the recipient's address
@@ -446,32 +456,6 @@ struct SendFlowView: View {
         if let result = await balances.refresh(holder: derived, chain: chain, tokens: TokenRegistry.tokens(for: chain)),
            self.asset == asset, self.chain == chain {
             balance = result[asset] ?? balance
-        }
-    }
-}
-
-
-/// Which address a typed name sends to on the chosen chain. ENS keeps a
-/// per-chain address record (ENSIP-11); most names only ever set their
-/// Ethereum address, so on another EVM chain an empty chain record falls
-/// back to that address, with a note the user sees. Contract-backed
-/// systems (WNS / GNS) have no per-chain record at all and stay refused
-/// off mainnet, as on desktop. Desktop itself never falls back; iOS does
-/// by product decision (2026-09-29).
-enum RecipientNameResolution {
-    struct Outcome: Equatable {
-        let address: EthereumAddress
-        let note: String?
-    }
-
-    typealias Lookup = (_ name: String, _ chainID: Int) async throws -> EthereumAddress
-
-    static func resolve(name: String, chain: Chain, lookup: Lookup) async throws -> Outcome {
-        do {
-            return Outcome(address: try await lookup(name, chain.id), note: nil)
-        } catch ENSResolutionError.notFound(.emptyAddress, _) where chain.id != Chain.mainnetID && NameSystem.forName(name) == .ens {
-            let address = try await lookup(name, Chain.mainnetID)
-            return Outcome(address: address, note: "No \(chain.displayName) address on this name — using its Ethereum address.")
         }
     }
 }

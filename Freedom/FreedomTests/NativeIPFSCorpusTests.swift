@@ -70,7 +70,7 @@ final class NativeIPFSCorpusTests: XCTestCase {
         try writeResults(results, outputPath: outputPath)
     }
 
-    /// `@MainActor` dependencies (`IPFSNode`, `ENSResolver`, etc.)
+    /// `@MainActor` dependencies (`IPFSNode`, `NameResolver`, etc.)
     /// are deliberately leaked across the corpus run. Even on iOS 18
     /// targets, Swift's `swift_task_deinitOnExecutor` machinery
     /// crashes in `~StopLookupScope` when these are released
@@ -90,10 +90,10 @@ final class NativeIPFSCorpusTests: XCTestCase {
             return RunResult.failure(url: urlString, message: "node failed to start within \(Self.nodeStartTimeoutSeconds)s")
         }
 
-        let pool = mainnetPool(settings: settings)
-        let resolver = ENSResolver(pool: pool, settings: settings)
+        let stack = try! ChainStackBundle(settings: settings)
+        let resolver = nameResolver(stack)
         let navContext = IpfsNavContext()
-        Self.leakedDependencies.append(contentsOf: [node, settings, pool, resolver, navContext] as [AnyObject])
+        Self.leakedDependencies.append(contentsOf: [node, settings, stack, resolver, navContext] as [AnyObject])
 
         let handlerIpfs = IpfsSchemeHandler(
             node: node, ensResolver: resolver, navContext: navContext

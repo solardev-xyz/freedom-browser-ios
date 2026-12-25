@@ -5,7 +5,7 @@ import web3
 
 /// The wallet's balance cache: last known balances show at once, the
 /// refresh is silent, a failed refresh keeps the cache, a new holder
-/// starts fresh. Plus the typed-name recipient fallback rule.
+/// starts fresh. Plus what is said about a recipient's name.
 @MainActor
 final class WalletBalanceStoreTests: XCTestCase {
     private var answers: [Int: [Token: BigUInt]] = [:]
@@ -68,36 +68,25 @@ final class WalletBalanceStoreTests: XCTestCase {
         XCTAssertEqual(calls, 2)
     }
 
-    func testRecipientFallsBackToTheEthereumAddressOffMainnet() async throws {
-        let mainnetAddress = EthereumAddress("0x3333333333333333333333333333333333333333")
-        var asked: [Int] = []
-        let lookup: RecipientNameResolution.Lookup = { _, chainID in
-            asked.append(chainID)
-            if chainID == Chain.mainnetID { return mainnetAddress }
-            throw ENSResolutionError.notFound(reason: .emptyAddress, trust: ENSTrust(
-                level: .verified, method: .quorum, block: ENSBlock(number: 1, hash: "0x"), agreed: [], dissented: [], queried: [], k: 3, m: 2
-            ))
+    /// What the send screen says about the address a name led to.
+    func testTheNoteOnARecipient() {
+        func note(_ level: ENSTrustLevel, isFallback: Bool) -> String? {
+            SendFlowView.note(
+                on: ResolvedAddress(
+                    address: EthereumAddress(holder), isEthereumFallback: isFallback,
+                    trust: ENSTrust(
+                        level: level, method: .direct, block: nil, agreed: [], dissented: [], queried: [], k: 1, m: 1
+                    )
+                ),
+                chain: .gnosis
+            )
         }
-        let gnosis = try await RecipientNameResolution.resolve(name: "vitalik.eth", chain: .gnosis, lookup: lookup)
-        XCTAssertEqual(gnosis.address, mainnetAddress)
-        XCTAssertEqual(gnosis.note, "No Gnosis Chain address on this name — using its Ethereum address.")
-        XCTAssertEqual(asked, [100, 1])
-
-        asked = []
-        let mainnet = try await RecipientNameResolution.resolve(name: "vitalik.eth", chain: .mainnet, lookup: lookup)
-        XCTAssertNil(mainnet.note)
-        XCTAssertEqual(asked, [1])
-
-        // Contract-backed names have no per-chain record to fall back from.
-        do {
-            _ = try await RecipientNameResolution.resolve(name: "wns.wei", chain: .gnosis, lookup: lookup)
-            XCTFail("expected the empty-address error to surface")
-        } catch ENSResolutionError.notFound(.emptyAddress, _) {}
-
-        // Other failures pass through untouched.
-        do {
-            _ = try await RecipientNameResolution.resolve(name: "vitalik.eth", chain: .gnosis) { _, _ in throw ENSResolutionError.allProvidersErrored }
-            XCTFail("expected the error to surface")
-        } catch ENSResolutionError.allProvidersErrored {}
+        let fallback = "No Gnosis Chain address on this name — using its Ethereum address."
+        let unsure = "Only one server answered for this name. Check the address before you send."
+        XCTAssertNil(note(.verified, isFallback: false))
+        XCTAssertNil(note(.userConfigured, isFallback: false))
+        XCTAssertEqual(note(.verified, isFallback: true), fallback)
+        XCTAssertEqual(note(.unverified, isFallback: false), unsure)
+        XCTAssertEqual(note(.unverified, isFallback: true), "\(fallback) \(unsure)")
     }
 }

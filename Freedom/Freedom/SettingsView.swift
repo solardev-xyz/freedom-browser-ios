@@ -5,7 +5,7 @@ import SwiftUI
 /// quarantine so any setting changes (RPC URLs, quorum config, CCIP
 /// toggle) take effect on the next navigation.
 struct SettingsView: View {
-    @Environment(ENSResolver.self) private var resolver
+    @Environment(NameResolver.self) private var resolver
     @Environment(ChainRegistry.self) private var chainRegistry
     @Environment(ChainStore.self) private var chainStore
     @Environment(\.dismiss) private var dismiss

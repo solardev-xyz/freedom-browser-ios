@@ -1,21 +1,29 @@
 import Foundation
 
-/// One-method protocol over `ENSResolver.resolveContent`. Exists so the
-/// scheme handlers can be unit-tested with a fake resolver — wiring up
-/// the real `ENSResolver` requires the full RPC pool + anchor cache +
-/// settings store, which makes per-handler-branch testing painful.
+/// What a name leads to: content the browser serves under the name, or a
+/// website it navigates to (a Tezos Domains `web:redirect_url`, or an HTTP
+/// `web:content_url`).
+enum NameResolution {
+    case content(ENSResolvedContent)
+    case web(URL, trust: ENSTrust)
+}
+
+/// `NameResolver`'s lookups for pages, so that tests can put a fake in its
+/// place.
 @MainActor
 protocol ENSResolving: AnyObject {
     func resolveContent(_ name: String) async throws -> ENSResolvedContent
-    /// Content or a web URL to navigate to (Tezos Domains HTTP records).
-    /// A protocol *requirement*, not just an extension method: the tab
-    /// holds its resolver as `any ENSResolving`, and an extension method
-    /// on an existential dispatches statically to the default, which
-    /// would silently bypass `ContentNameResolver`'s implementation.
+    /// A requirement, not just the extension's method: the tab holds an
+    /// `any ENSResolving`, for which that one would always win.
     func resolveName(_ name: String) async throws -> NameResolution
 }
 
-extension ENSResolver: ENSResolving {}
+extension ENSResolving {
+    /// For what resolves content only: test fakes.
+    func resolveName(_ name: String) async throws -> NameResolution {
+        .content(try await resolveContent(name))
+    }
+}
 
 /// Per-scheme-task cancellation marker for scheme handlers that
 /// await ENS resolution before issuing the upstream fetch. The

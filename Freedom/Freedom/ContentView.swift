@@ -75,7 +75,9 @@ struct ContentView: View {
     /// explicit `exitEditMode()` paths (cancel, navigate, tab switch).
     @State private var isEditing: Bool = false
 
-    private var activeURL: URL? { tabStore.activeTab?.displayURL }
+    private var activeURL: URL? { tabStore.activeTab?.addressURL }
+    /// Nil while the user is asked about a page they haven't seen.
+    private var pageURL: URL? { tabStore.activeTab?.pendingGate == nil ? activeURL : nil }
 
     /// Sheet binding for a parked approval: swipe-dismiss (set to nil)
     /// resolves it as denied — the single point that resumes the parked
@@ -178,7 +180,7 @@ struct ContentView: View {
             debugSettingsPath = [.about, .licenses, .license(String(raw.dropFirst("license:".count)))]
         case "ens":
             debugSettingsPath = [.ens]
-            if parts.count > 1, let method = ENSResolutionMethod(rawValue: parts[1]) {
+            if parts.count > 1, let method = NameMethod(rawValue: parts[1]) {
                 debugSettingsPath.append(.ensMethod(method))
             }
         case "chains":
@@ -342,7 +344,7 @@ struct ContentView: View {
                 EmptyView()  // other kinds route via their own bindings
             }
         }
-        .onChange(of: tabStore.activeTab?.displayURL) { _, new in
+        .onChange(of: tabStore.activeTab?.addressURL) { _, new in
             // `isEditing` (synchronous, flipped by exitEditMode at submit)
             // rather than `addressFocused` (asynchronous @FocusState — drops
             // on next render after Go), so the post-submit displayURL flip
@@ -505,7 +507,7 @@ struct ContentView: View {
                     Spacer(minLength: 0)
                     CompactURLPill(
                         trust: active?.currentTrust,
-                        displayURL: active?.displayURL,
+                        displayURL: active?.addressURL,
                         onchain: active?.currentOnchain,
                         isPrivate: active?.isPrivate == true,
                         onTap: expandFromCompact
@@ -523,8 +525,8 @@ struct ContentView: View {
                         isPrivate: active?.isPrivate == true,
                         isLoading: active?.isLoading == true,
                         progress: active?.progress ?? 0,
-                        displayURL: active?.displayURL,
-                        siteHost: active?.url?.host,
+                        displayURL: active?.addressURL,
+                        siteHost: active?.pendingGate == nil ? active?.url?.host : nil,
                         isEditing: isEditing,
                         onSubmit: navigate,
                         onReload: { tabStore.activeTab?.reload() },
@@ -541,8 +543,8 @@ struct ContentView: View {
                         statusSegments: nodeStatusSegments,
                         nodesSummaryLine: nodesSummaryLine,
                         isURLBookmarked: isActiveURLBookmarked,
-                        canBookmark: activeURL != nil,
-                        shareURL: activeURL,
+                        canBookmark: pageURL != nil,
+                        shareURL: pageURL,
                         onBookmarkToggle: toggleBookmark,
                         onTabs: onShowTabs,
                         onNewTab: { tabStore.newTab() },
@@ -940,12 +942,12 @@ struct ContentView: View {
     }
 
     private var isActiveURLBookmarked: Bool {
-        guard let url = activeURL else { return false }
+        guard let url = pageURL else { return false }
         return allBookmarks.contains { $0.url == url }
     }
 
     private func toggleBookmark() {
-        guard let tab = tabStore.activeTab, let url = activeURL else { return }
+        guard let tab = tabStore.activeTab, let url = pageURL else { return }
         bookmarkStore.toggle(url: url, title: tab.title)
     }
 

@@ -124,7 +124,7 @@ final class IpfsSchemeHandler: NSObject, WKURLSchemeHandler {
         // resolved CID. Non-`.eth` hosts continue straight to the
         // Rust gateway, which handles CID hosts and DNSLink/IPNS names.
         if let name = originalURL.ensName {
-            startWithENSResolution(originalURL: originalURL, name: name, task: task)
+            startWithENSResolution(originalURL: originalURL, name: name, task: task, in: webView)
             return
         }
 
@@ -177,7 +177,7 @@ final class IpfsSchemeHandler: NSObject, WKURLSchemeHandler {
 
     // MARK: - ENS resolution
 
-    private func startWithENSResolution(originalURL: URL, name: String, task: WKURLSchemeTask) {
+    private func startWithENSResolution(originalURL: URL, name: String, task: WKURLSchemeTask, in webView: WKWebView) {
         let key = ObjectIdentifier(task)
         let pending = PendingResolution()
         pendingResolutions[key] = pending
@@ -185,7 +185,9 @@ final class IpfsSchemeHandler: NSObject, WKURLSchemeHandler {
             guard let self else { return }
             defer { self.pendingResolutions.removeValue(forKey: key) }
             do {
-                let resolved = try await self.ensResolver.resolveContent(name)
+                let resolved = try await PageName.content(
+                    of: name, for: task.request, in: webView, else: self.ensResolver
+                )
                 guard !pending.cancelled else { return }
                 self.handleENSResolved(originalURL: originalURL, resolved: resolved, task: task)
             } catch {

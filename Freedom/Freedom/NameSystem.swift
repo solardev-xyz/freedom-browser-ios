@@ -1,20 +1,13 @@
 import Foundation
-import web3
 
-/// Contract-backed Ethereum name systems on mainnet. Mirrors desktop's
-/// `NAME_SYSTEMS` in `src/main/ens-resolver.js`: WNS ([z0r0z/wei-names])
-/// and GNS ([lucadonnoh/gwei-names]) store resolver records directly on
-/// NameNFT-style ERC-721 contracts, using ENS-style namehash token IDs
-/// and ENS-compatible resolver function signatures — so the namehash,
-/// calldata, and record decoding are shared with the ENS path; only the
-/// call target differs (the registry contract instead of the Universal
-/// Resolver).
+/// The systems a name can belong to. ENS and Tezos Domains have registries
+/// of their own; WNS (`.wei`, z0r0z/wei-names) and GNS (`.gwei`,
+/// lucadonnoh/gwei-names) keep their records in NameNFT contracts on
+/// Ethereum. freedom-core looks all of them up.
 enum NameSystem: String, Equatable, Sendable, CaseIterable {
     case ens
     case wns
     case gns
-    /// Tezos Domains (`.tez`) — resolved on Tezos, never through ENS;
-    /// listed here so a trust result can name its system.
     case tezos
 
     var label: String {
@@ -23,16 +16,6 @@ enum NameSystem: String, Equatable, Sendable, CaseIterable {
         case .wns: "WNS"
         case .gns: "GNS"
         case .tezos: "Tezos Domains"
-        }
-    }
-
-    /// NameNFT registry contract on mainnet. Nil means the system
-    /// resolves through the ENS Universal Resolver instead.
-    var contractAddress: EthereumAddress? {
-        switch self {
-        case .ens, .tezos: nil
-        case .wns: "0x0000000000696760E15f265e828DB644A0c242EB"
-        case .gns: "0x9D51D507BC7264d4fE8Ad1cf7Fe191933A0a81d6"
         }
     }
 
@@ -73,7 +56,7 @@ enum NameSystem: String, Equatable, Sendable, CaseIterable {
     /// ENS readiness guide): any dot-separated string may be an ENS
     /// name — `.eth`, a DNS-imported name (`gregskril.com`), a
     /// subdomain, an emoji or IDN label. Shape check only; ENSIP-15
-    /// normalization runs in the resolver. Used where the user *asked*
+    /// normalization runs in freedom-core. Used where the user *asked*
     /// for a name (wallet recipient, explicit `ens://` or content-scheme
     /// host), never to reroute a bare DNS name typed into the address
     /// bar away from HTTPS.
@@ -107,32 +90,4 @@ enum NameSystem: String, Equatable, Sendable, CaseIterable {
         "gateway.pinata.cloud", "nftstorage.link", "w3s.link",
         "4everland.io", "trustless-gateway.link",
     ]
-
-    /// Systems the reverse-resolution fallback probes, in order. Desktop's
-    /// `CONTRACT_BACKED_REVERSE_SYSTEMS`.
-    static let contractBacked: [NameSystem] = [.wns, .gns]
-}
-
-/// ABI helpers for the NameNFT registry contracts. Forward lookups reuse
-/// the ENS selectors (`contenthash(bytes32)` / `addr(bytes32)`) verbatim;
-/// only `reverseResolve(address)` is NameNFT-specific.
-enum NameNFTABI {
-    /// `reverseResolve(address) returns (string)` — the NameNFT reverse
-    /// record. Unlike the UR's `reverse()`, the contract does NOT
-    /// forward-verify; callers must forward-resolve the claimed name
-    /// before trusting it.
-    static func encodeReverseResolve(address: EthereumAddress) throws -> Data {
-        let encoder = ABIFunctionEncoder("reverseResolve")
-        try encoder.encode(address)
-        return try encoder.encoded()
-    }
-
-    /// Decode a single ABI `string` return.
-    static func decodeStringResponse(_ hex: String) -> String? {
-        guard let decoded = try? ABIDecoder.decodeData(hex, types: [String.self]),
-              let name = try? decoded[0].decoded() as String else {
-            return nil
-        }
-        return name
-    }
 }

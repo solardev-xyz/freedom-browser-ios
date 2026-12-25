@@ -1,23 +1,22 @@
+import CoreKit
+import MyotisKit
 import XCTest
-import Colibri
 import web3
 @testable import Freedom
 
 /// Live mainnet run of the ENSv2 readiness guide's fixtures
-/// (https://docs.ens.domains/web/ensv2-readiness/) through the real
-/// resolver: direct single-source, block-pinned quorum and, when the
-/// Colibri gate is also set, the Colibri tier with quorum fallback.
-/// Disabled by default; opt in via `TEST_RUNNER_ENSV2_LIVE=1`
-/// (plus `TEST_RUNNER_COLIBRI_E2E=1` for the Colibri rows).
+/// (https://docs.ens.domains/web/ensv2-readiness/) through the app and
+/// freedom-core's engine: one server, and a quorum. Disabled by default.
 ///
-///   TEST_RUNNER_ENSV2_LIVE=1 TEST_RUNNER_COLIBRI_E2E=1 xcodebuild test \
+///   TEST_RUNNER_ENSV2_LIVE=1 xcodebuild test \
 ///     -project Freedom/Freedom.xcodeproj -scheme Freedom \
 ///     -destination 'id=<sim-udid>' \
 ///     -only-testing FreedomTests/ENSv2ReadinessLiveTests
 @MainActor
 final class ENSv2ReadinessLiveTests: XCTestCase {
     private var stack: ChainStackBundle!
-    private var storageDir: URL?
+    private var profile: URL!
+    private var runtime: CoreRuntime!
 
     private struct Fixture {
         let name: String
@@ -44,34 +43,30 @@ final class ENSv2ReadinessLiveTests: XCTestCase {
         executionTimeAllowance = 180
         stack = try ChainStackBundle()
         stack.settings.enableCcipRead = true
+        profile = .temporaryDirectory.appending(path: "ensv2-\(UUID().uuidString)")
     }
 
     override func tearDown() async throws {
-        if storageDir != nil { StorageBridge.implementation = nil }
-        if let dir = storageDir { try? FileManager.default.removeItem(at: dir) }
+        await (try? runtime?.run())?.session.close()
+        if let profile { try? FileManager.default.removeItem(at: profile) }
         try await super.tearDown()
     }
 
-    private func resolver(method: ENSResolutionMethod, quorum: Bool) -> ENSResolver {
-        stack.settings.ensResolutionMethod = method
-        stack.settings.enableEnsQuorum = quorum
-        stack.settings.ensFallbackToQuorum = true
-        var colibri: ColibriENSClient?
-        if method == .colibri {
-            let dir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("ensv2-colibri-\(UUID().uuidString)")
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            ColibriDiskStorage.register(directory: dir)
-            storageDir = dir
-            colibri = ColibriENSClient(settings: stack.settings, chainStore: stack.chainStore)
-        }
-        return ENSResolver(pool: stack.mainnetPool, settings: stack.settings, colibri: colibri)
+    private func resolver(_ method: NameMethod) -> NameResolver {
+        stack.settings.setResolutionOrder([method])
+        stack.settings.ensResolutionEnabled = [method]
+        let light = MyotisNode()
+        let shell = CoreShell(settings: stack.settings, myotis: light)
+        runtime = CoreRuntime(shell: shell, root: profile)
+        return NameResolver(
+            runtime: runtime, settings: stack.settings, chains: stack.chainStore, myotis: light
+        )
     }
 
-    private func check(_ resolver: ENSResolver, label: String) async {
+    private func check(_ resolver: NameResolver, label: String) async {
         for fixture in Self.fixtures {
             do {
-                let address = try await resolver.resolveAddress(fixture.name, chainID: fixture.chainID)
+                let address = try await resolver.resolveAddress(fixture.name, chainID: fixture.chainID).address
                 XCTAssertEqual(
                     address.asString().lowercased(), fixture.address.lowercased(),
                     "\(label): \(fixture.name) on chain \(fixture.chainID)"
@@ -84,24 +79,17 @@ final class ENSv2ReadinessLiveTests: XCTestCase {
     }
 
     func testDirectSingleSource() async {
-        await check(resolver(method: .quorum, quorum: false), label: "direct")
+        await check(resolver(.direct), label: "direct")
     }
 
     func testBlockPinnedQuorum() async {
-        await check(resolver(method: .quorum, quorum: true), label: "quorum")
-    }
-
-    func testColibriWithQuorumFallback() async throws {
-        guard ProcessInfo.processInfo.environment["COLIBRI_E2E"] == "1" else {
-            throw XCTSkip("Set TEST_RUNNER_COLIBRI_E2E=1 for the Colibri rows")
-        }
-        await check(resolver(method: .colibri, quorum: true), label: "colibri")
+        await check(resolver(.quorum), label: "quorum")
     }
 
     /// The checker fixture's contenthash is the plain-text IPFS file the
     /// plain-text probe exists for.
     func testCheckerContenthashResolvesToTheIpfsFixture() async throws {
-        let content = try await resolver(method: .quorum, quorum: true).resolveContent("ur.integration-tests.eth")
+        let content = try await resolver(.quorum).resolveContent("ur.integration-tests.eth")
         XCTAssertEqual(content.codec, .ipfs)
         XCTAssertEqual(content.contentRef, "Qmaisz6NMhDB51cCvNWa1GMS7LU1pAxdF4Ld6Ft9kZEP2a")
         XCTAssertEqual(content.uri.absoluteString, "ipfs://ur.integration-tests.eth")
@@ -112,11 +100,11 @@ final class ENSv2ReadinessLiveTests: XCTestCase {
     /// name (ENSIP-19); it may legitimately be unset, but the call must
     /// not fail and must never return an Ethereum primary for it.
     func testReverseOnBaseUsesTheChainCoinType() async throws {
-        let resolver = resolver(method: .quorum, quorum: true)
+        let resolver = resolver(.quorum)
         let onBase = try await resolver.reverseResolve(
             address: EthereumAddress("0x7d3a48269416507E6d207a9449E7800971823Ffa"), chainID: 8453
         )
         print("[ensv2] reverse 0x7d3a…3Ffa@8453 → \(onBase)")
-        if case .unverified = onBase { XCTFail("Base reverse must not surface a mismatch: \(onBase)") }
+        if case .claimed = onBase { XCTFail("Base reverse must not surface a mismatch: \(onBase)") }
     }
 }

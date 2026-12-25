@@ -21,6 +21,7 @@ final class RadicleBridgeTests: XCTestCase {
     @MainActor
     final class StubRadicleHost: RadicleBridgeHost {
         var displayURL: URL?
+        var listener: OriginIdentity? { OriginIdentity.from(displayURL: displayURL) }
         var pendingRadicleApproval: ApprovalRequest? {
             didSet {
                 if let request = pendingRadicleApproval {

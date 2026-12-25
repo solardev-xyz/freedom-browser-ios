@@ -9,6 +9,8 @@ import WebKit
 @MainActor
 protocol SwarmBridgeHost: AnyObject {
     var displayURL: URL? { get }
+    /// Who hears of events.
+    var listener: OriginIdentity? { get }
     var pendingSwarmApproval: ApprovalRequest? { get set }
 }
 
@@ -115,7 +117,7 @@ final class SwarmBridge: NSObject, WKScriptMessageHandler {
     /// the origin whose connection was revoked — each tab's bridge checks
     /// its own page.
     func originRevoked(_ origin: String) {
-        guard OriginIdentity.from(displayURL: host?.displayURL)?.key == origin else { return }
+        guard host?.listener?.key == origin else { return }
         emit(event: "disconnect", data: ["origin": origin])
     }
 

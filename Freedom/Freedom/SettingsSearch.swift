@@ -61,12 +61,11 @@ enum SettingsSearchIndex {
         e("wallet.wipe", "Wipe wallet", "Deletes the vault from this device. Only the recovery phrase brings it back.", "Wallet", [.wallet], ["delete", "reset", "remove"]),
         // Name resolution
         e("ens", "Name Resolution", "How .eth, .wei, .gwei and .tez names are resolved and verified.", "Name Resolution", [.ens], ["ens", "wns", "gns", "tezos", "domains"]),
-        e("ens.order", "Resolution order", "Freedom tries enabled methods from top to bottom. Drag the handles to reorder; tap a method for its options.", "Name Resolution", [.ens], ["method", "myotis", "colibri", "quorum", "direct"]),
+        e("ens.order", "Resolution order", "Freedom tries enabled methods from top to bottom. Drag the handles to reorder; tap a method for its options.", "Name Resolution", [.ens], ["method", "myotis", "quorum", "direct"]),
         e("ens.preferVerified", "Prefer verified answers", "Keep an unverified Direct RPC answer as a fallback while later enabled methods try to produce a verified one.", "Name Resolution", [.ens]),
         e("ens.block", "Block unverified resolutions", "A resolution that came from only one endpoint shows an interstitial and requires tapping Continue once.", "Name Resolution", [.ens], ["interstitial", "unverified"]),
         e("ens.ccip", "Follow CCIP-Read (EIP-3668)", "Some ENS names (.box via 3DNS, primary names via Namestone) resolve via an offchain gateway.", "Name Resolution", [.ens], ["offchain", "gateway", "box", "namestone"]),
         e("ens.myotis", "P2P Light Client", "Names resolve locally once the light client is synced with a snap peer.", "Name Resolution", [.ens, .ensMethod(.myotis)], ["myotis", "light client"]),
-        e("ens.colibri", "Colibri", "Prover endpoint and ZK consensus proof: answers checked against the sync committee.", "Name Resolution", [.ens, .ensMethod(.colibri)], ["prover", "zk", "proof", "sync committee"]),
         e("ens.quorum", "Quorum", "Byte-identical answers from M of K endpoints at one corroborated block. Endpoints per wave, required agreement, timeout, anchor TTL, block anchor.", "Name Resolution", [.ens, .ensMethod(.quorum)], ["m of k", "endpoints per wave", "timeout", "anchor"]),
         e("ens.direct", "Direct RPC", "The first endpoint that answers is used; your own endpoints first and labelled user-configured.", "Name Resolution", [.ens, .ensMethod(.direct)], ["rpc", "endpoint", "unverified"]),
         e("ens.universalResolver", "Universal Resolver", "The ENS Universal Resolver contract used for lookups.", "Name Resolution", [.ens, .ensMethod(.quorum)], ["contract", "address"]),

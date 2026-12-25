@@ -121,8 +121,8 @@ final class NativeIPFSCleanupTests: XCTestCase {
     private struct Env {
         let node: IPFSNode
         let settings: SettingsStore
-        let pool: EthereumRPCPool
-        let resolver: ENSResolver
+        let stack: ChainStackBundle
+        let resolver: NameResolver
         let navContext: IpfsNavContext
         let handlerIpfs: IpfsSchemeHandler
         let handlerIpns: IpfsSchemeHandler
@@ -144,8 +144,8 @@ final class NativeIPFSCleanupTests: XCTestCase {
             throw XCTSkip("Node failed to start; cleanup tests can't proceed")
         }
 
-        let pool = mainnetPool(settings: settings)
-        let resolver = ENSResolver(pool: pool, settings: settings)
+        let stack = try ChainStackBundle(settings: settings)
+        let resolver = nameResolver(stack)
         let navContext = IpfsNavContext()
 
         let handlerIpfs = IpfsSchemeHandler(
@@ -167,7 +167,7 @@ final class NativeIPFSCleanupTests: XCTestCase {
         return Env(
             node: node,
             settings: settings,
-            pool: pool,
+            stack: stack,
             resolver: resolver,
             navContext: navContext,
             handlerIpfs: handlerIpfs,
@@ -179,7 +179,7 @@ final class NativeIPFSCleanupTests: XCTestCase {
 
     private static func leak(_ env: Env) {
         leakedDependencies.append(contentsOf: [
-            env.node, env.settings, env.pool, env.resolver, env.navContext,
+            env.node, env.settings, env.stack, env.resolver, env.navContext,
             env.handlerIpfs, env.handlerIpns, env.webView, env.delegate,
         ] as [AnyObject])
     }

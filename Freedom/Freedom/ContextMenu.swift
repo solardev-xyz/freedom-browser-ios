@@ -106,6 +106,18 @@ final class FreedomWebView: WKWebView {
     /// The view went on or off screen (only the shown tab's web view is
     /// in a window).
     var onWindowChange: (() -> Void)?
+    /// The user has put a finger on the page, or pressed a key there.
+    var onTouch: (() -> Void)?
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if event?.type == .touches { onTouch?() }
+        return super.hitTest(point, with: event)
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        onTouch?()
+        super.pressesBegan(presses, with: event)
+    }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()

@@ -13,8 +13,6 @@ struct ENSSettingsView: View {
     @Environment(MyotisNode.self) private var myotis
     @Environment(\.settingsPath) private var settingsPath
 
-    private var mainnetEndpoints: Int { chainStore.rpcURLs(forChainID: Chain.mainnetID).count }
-
     var body: some View {
         @Bindable var settings = settings
         Form {
@@ -22,7 +20,7 @@ struct ENSSettingsView: View {
                 ForEach(settings.ensResolutionOrder, id: \.self) { method in
                     ChainSourceRows.Row(
                         title: ENSMethodDetailView.title(method),
-                        badge: ENSMethodDetailView.badge(method, settings: settings, myotis: myotis, endpoints: mainnetEndpoints),
+                        badge: ENSMethodDetailView.badge(method, settings: settings, myotis: myotis, providers: chainStore.mainnetProviders),
                         isOn: Binding(
                             get: { settings.ensResolutionEnabled.contains(method) },
                             set: { on in
@@ -84,16 +82,22 @@ struct ENSSettingsView: View {
     }
 }
 
+private extension ChainStore {
+    /// How many can be asked for Ethereum: two servers of one provider count
+    /// as one.
+    var mainnetProviders: Int {
+        Set(CoreEndpoints.providers(of: rpcURLs(forChainID: Chain.mainnetID).compactMap(URL.init(string:)))).count
+    }
+}
+
 /// Settings → Name Resolution → method: the switch, what the method
 /// is, its status, and its own settings.
 struct ENSMethodDetailView: View {
-    let method: ENSResolutionMethod
+    let method: NameMethod
 
     @Environment(SettingsStore.self) private var settings
     @Environment(ChainStore.self) private var chainStore
     @Environment(MyotisNode.self) private var myotis
-
-    private var mainnetEndpoints: Int { chainStore.rpcURLs(forChainID: Chain.mainnetID).count }
 
     var body: some View {
         @Bindable var settings = settings
@@ -109,7 +113,7 @@ struct ENSMethodDetailView: View {
                 )) {
                     HStack(spacing: 10) {
                         Text("Enabled")
-                        Self.badge(method, settings: settings, myotis: myotis, endpoints: mainnetEndpoints)
+                        Self.badge(method, settings: settings, myotis: myotis, providers: chainStore.mainnetProviders)
                     }
                 }
                 .disabled(settings.ensResolutionEnabled == [method])
@@ -126,22 +130,6 @@ struct ENSMethodDetailView: View {
                 } footer: {
                     Text("Names resolve locally once the light client is synced with a snap peer; until then the next method answers.")
                 }
-            case .colibri:
-                Section {
-                    LabeledContent("Prover") {
-                        TextField(ColibriENSClient.defaultProverURL, text: $settings.ensColibriProverUrl)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                            .font(.caption).monospaced()
-                            .multilineTextAlignment(.trailing)
-                    }
-                    Toggle("ZK consensus proof", isOn: $settings.ensColibriZkProof)
-                } header: {
-                    Text("Prover")
-                } footer: {
-                    Text("Leave the prover empty for the corpus.core default. ZK proof bootstraps the sync committee from a succinct proof instead of trusted checkpoints. These are also Ethereum's Colibri settings under Chains.")
-                }
             case .quorum:
                 Section {
                     Stepper("Require \(settings.ensQuorumM) of \(settings.ensQuorumK)",
@@ -157,7 +145,7 @@ struct ENSMethodDetailView: View {
                 } header: {
                     Text("Agreement threshold")
                 } footer: {
-                    Text("Byte-identical answers at one corroborated block. \(mainnetEndpoints) endpoint\(mainnetEndpoints == 1 ? "" : "s") currently available; verified quorum needs at least \(AnchorCorroboration.minQuorumProviders). These are also Ethereum's quorum settings under Chains — the wallet's reads share them.")
+                    Text("Byte-identical answers at one corroborated block. \(chainStore.mainnetProviders) independent provider\(chainStore.mainnetProviders == 1 ? "" : "s") currently available; verified quorum needs at least \(ChainSourceRows.minQuorumProviders). These are also Ethereum's quorum settings under Chains — the wallet's reads share them.")
                 }
                 Section {
                     Picker("Block anchor", selection: $settings.ensBlockAnchor) {
@@ -178,7 +166,7 @@ struct ENSMethodDetailView: View {
                         Label("Manage endpoints", systemImage: "antenna.radiowaves.left.and.right")
                     }
                 }
-            case .userConfigured, .direct:
+            case .direct:
                 Section {
                     TextField("https://your-node.example", text: $settings.ensRpcUrl)
                         .textInputAutocapitalization(.never)
@@ -203,36 +191,32 @@ struct ENSMethodDetailView: View {
 
     // MARK: - Copy (shared with the order page)
 
-    static func title(_ method: ENSResolutionMethod) -> String {
+    static func title(_ method: NameMethod) -> String {
         switch method {
         case .myotis: "Myotis light client"
-        case .colibri: "Colibri"
         case .quorum: "RPC quorum"
-        case .userConfigured, .direct: "Direct RPC"
+        case .direct: "Direct RPC"
         }
     }
 
-    static func help(_ method: ENSResolutionMethod) -> String {
+    static func help(_ method: NameMethod) -> String {
         switch method {
-        case .myotis: "Local P2P resolution. ENS prefers finalized state; newer ENS records and WNS/GNS use a cryptographically verified optimistic beacon head."
-        case .colibri: "A remote prover produces the witness; Freedom verifies the cryptographic proof locally."
+        case .myotis: "Local P2P resolution, proven against Ethereum's newest attested block. No RPC server is asked."
         case .quorum: "Multiple independent RPC endpoints must return byte-identical answers at one anchored block."
-        case .userConfigured, .direct: "Uses one endpoint — your own if configured. This is not cryptographic verification and is off by default."
+        case .direct: "Uses one endpoint — your own if configured. This is not cryptographic verification and is off by default."
         }
     }
 
     @MainActor
     static func badge(
-        _ method: ENSResolutionMethod, settings: SettingsStore, myotis: MyotisNode, endpoints: Int
+        _ method: NameMethod, settings: SettingsStore, myotis: MyotisNode, providers: Int
     ) -> ChainSourceRows.Badge {
         switch method {
         case .myotis:
             return ChainSourceRows.myotisBadge(chainID: Chain.mainnetID, node: myotis, enabled: settings.isMyotisEnabled(chainID: Chain.mainnetID))
-        case .colibri:
-            return ChainSourceRows.Badge(text: "Verified", kind: .ready)
         case .quorum:
-            return ChainSourceRows.quorumBadge(m: settings.ensQuorumM, k: settings.ensQuorumK, available: endpoints)
-        case .userConfigured, .direct:
+            return ChainSourceRows.quorumBadge(m: settings.ensQuorumM, k: settings.ensQuorumK, available: providers)
+        case .direct:
             return settings.ensRpcUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? ChainSourceRows.Badge(text: "Public endpoint", kind: .neutral)
                 : ChainSourceRows.Badge(text: "Your endpoint", kind: .ready)

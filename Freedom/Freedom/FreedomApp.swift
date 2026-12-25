@@ -6,7 +6,6 @@ import SwarmKit
 import IPFSKit
 import MyotisKit
 import RadicleKit
-import ENSNormalize
 
 @main
 struct FreedomApp: App {
@@ -21,7 +20,7 @@ struct FreedomApp: App {
     @State private var bookmarkStore: BookmarkStore
     @State private var faviconStore: FaviconStore
     @State private var tabStore: TabStore
-    @State private var ensResolver: ENSResolver
+    @State private var nameResolver: NameResolver
     @State private var vault: Vault
     @State private var userWallets: UserWalletStore
     @State private var chainRegistry: ChainRegistry
@@ -71,17 +70,11 @@ struct FreedomApp: App {
             // launches. Register the disk-backed storage adapter once at
             // startup, before any code path can construct a Colibri client.
             ColibriDiskStorage.register()
-            // Mainnet pool sources URLs from the chain store; the same
-            // instance flows into `ENSResolver` and `ChainRegistry` so
-            // ENS and wallet share mainnet quarantine state.
+            // Mainnet pool sources URLs from the chain store.
             let pool = EthereumRPCPool(
                 chainID: Chain.mainnetID,
                 urlSource: { chainStore.rpcURLs(forChainID: Chain.mainnetID) }
             )
-            let colibri = ColibriENSClient(settings: settings, chainStore: chainStore)
-            // The embedded P2P light client is the resolver's first tier;
-            // availability is polled off the node, and the resolver skips
-            // it whenever it can't serve.
             let myotisInstance = MyotisNode()
             // Host seed pins for cold starts (see docs/myotis-seed-pins.md):
             // one bundled list per network, a random subset pushed per boot.
@@ -94,26 +87,21 @@ struct FreedomApp: App {
             // parity). Without it a stale anchor blocks as unsupported.
             myotisInstance.checkpointCorroborator = ColibriCheckpointCorroborator()
             self._myotis = State(wrappedValue: myotisInstance)
-            let myotisClient = MyotisENSClient(node: myotisInstance)
-            let resolver = ENSResolver(
-                pool: pool, settings: settings, colibri: colibri, myotis: myotisClient
+            // freedom-core's engine, opened by the first name.
+            let coreShell = CoreShell(settings: settings, myotis: myotisInstance)
+            let nameResolver = NameResolver(
+                runtime: CoreRuntime(shell: coreShell),
+                settings: settings, chains: chainStore, myotis: myotisInstance
             )
-            // Sweep result caches on every availability flip so takeover
-            // (quorum answers upgrade to P2P-verified) and failover don't
-            // wait out cached TTLs — desktop parity.
-            myotisInstance.onAvailabilityChange = { [weak resolver] _, _ in
-                resolver?.sweepResultCaches()
+            myotisInstance.onAvailabilityChange = { [weak nameResolver] chain, _ in
+                nameResolver?.lightClientChanged(chainId: chain)
             }
-            // Every name the browser navigates goes through one resolver:
-            // `.tez` to Tezos Domains, the rest to ENS (desktop's
-            // content-name-resolver).
-            let nameResolver = ContentNameResolver(ens: resolver, tezos: TezosDomainsResolver())
             let favicons = FaviconStore(context: container.mainContext, ensResolver: nameResolver)
             self._historyStore = State(wrappedValue: history)
             self._bookmarkStore = State(wrappedValue: bookmarks)
             self._faviconStore = State(wrappedValue: favicons)
             self._settings = State(wrappedValue: settings)
-            self._ensResolver = State(wrappedValue: resolver)
+            self._nameResolver = State(wrappedValue: nameResolver)
             let vault = Vault()
             let userWallets = UserWalletStore(vault: vault)
             self._userWallets = State(wrappedValue: userWallets)
@@ -142,7 +130,7 @@ struct FreedomApp: App {
                 permissionStore: permissions,
                 autoApproveStore: autoApprove,
                 transactionService: txService,
-                ensResolver: resolver
+                nameResolver: nameResolver
             )
             let openlv = OpenLVWalletSession(
                 services: wallet,
@@ -335,11 +323,6 @@ struct FreedomApp: App {
         } catch {
             fatalError("Failed to create SwiftData ModelContainer: \(error)")
         }
-
-        // ENSIP-15 tables (~MB of Unicode data) load lazily on first use.
-        // Warm them off-main so the first ENS address-bar navigation
-        // doesn't pay the deserialization cost on the main actor.
-        Task.detached { _ = try? "a.eth".ensNormalized() }
     }
 
     var body: some Scene {
@@ -356,7 +339,7 @@ struct FreedomApp: App {
                 .environment(historyStore)
                 .environment(bookmarkStore)
                 .environment(faviconStore)
-                .environment(ensResolver)
+                .environment(nameResolver)
                 .environment(vault)
                 .environment(userWallets)
                 .environment(radicleIdentity)
@@ -500,11 +483,11 @@ struct FreedomApp: App {
         // Six attempts, 30 s apart, caches swept between them: shows
         // whether a tier failure is a warm-up transient or persistent.
         for attempt in 1...6 {
-            ensResolver.sweepResultCaches()
+            nameResolver.invalidate()
             let chain = myotis.chainStatus[1]
             log.notice("[debug-resolve] attempt \(attempt) \(name, privacy: .public) myotisReady=\(myotis.isReady(chainId: 1), privacy: .public) snapPeers=\(chain?.snapPeers ?? -1) serving=\(chain?.snapServingPeers ?? -1) head=\(chain?.executionBlockNumber ?? 0) finalized=\(chain?.finalizedBlockNumber ?? 0)")
             do {
-                let content = try await ensResolver.resolveContent(name)
+                let content = try await nameResolver.resolveContent(name)
                 log.notice("[debug-resolve] attempt \(attempt) → \(content.uri.absoluteString, privacy: .public) method=\(content.trust.method.rawValue, privacy: .public) level=\(String(describing: content.trust.level), privacy: .public)")
             } catch {
                 log.notice("[debug-resolve] attempt \(attempt) failed: \(String(describing: error), privacy: .public)")

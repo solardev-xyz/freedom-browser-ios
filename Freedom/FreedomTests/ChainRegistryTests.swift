@@ -3,8 +3,7 @@ import XCTest
 @testable import Freedom
 
 /// Per-chain pool routing through `ChainRegistry`. The mainnet pool is
-/// injected and its instance identity is preserved (so `ENSResolver`
-/// and the registry share quarantine state); other chains' pools are
+/// injected and its instance identity is preserved; other chains' pools are
 /// lazily materialized from `ChainStore` and memoized.
 @MainActor
 final class ChainRegistryTests: XCTestCase {

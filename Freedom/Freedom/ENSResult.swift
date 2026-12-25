@@ -1,6 +1,7 @@
+import CoreKit
 import Foundation
 
-enum ENSContentCodec {
+enum ENSContentCodec: CaseIterable {
     case bzz
     case ipfs
     case ipns
@@ -14,6 +15,11 @@ enum ENSContentCodec {
         case .ipfs: return "ipfs"
         case .ipns: return "ipns"
         }
+    }
+
+    init?(scheme: String) {
+        guard let codec = Self.allCases.first(where: { $0.scheme == scheme }) else { return nil }
+        self = codec
     }
 }
 
@@ -34,7 +40,7 @@ struct ENSResolvedContent {
     var basePath: String = ""
 }
 
-enum ENSNotFoundReason {
+nonisolated enum ENSNotFoundReason {
     case noResolver
     case noContenthash
     case emptyContenthash
@@ -43,10 +49,7 @@ enum ENSNotFoundReason {
     /// silently pin a verified "no content" verdict when the name does
     /// have content that just requires an offchain hop the user opted out of.
     case ccipDisabled
-    /// `addr(bytes32)` returned the zero address — the name has a resolver
-    /// but no Ethereum address record set. Distinct from `.noResolver`
-    /// (no resolver at all) so the UI can show "name has no address" vs
-    /// "name doesn't exist".
+    /// The name has a resolver, but no address for the network.
     case emptyAddress
 }
 
@@ -60,25 +63,20 @@ struct ENSConflictGroup: Equatable {
 }
 
 enum ENSResolutionError: Error {
-    case invalidName
-    case notFound(reason: ENSNotFoundReason, trust: ENSTrust)
+    case notFound(ENSNotFoundReason)
     case unsupportedCodec(rawBytes: Data, trust: ENSTrust)
     case conflict(groups: [ENSConflictGroup], trust: ENSTrust)
-    /// The anchor-corroboration step saw disagreement between providers
-    /// on the block hash at the chosen number — a security signal the
-    /// UI should surface distinctly from plain network failures.
+    /// The servers contradict each other about the chain itself: too few
+    /// have the same block. A sign of an attack, not of a bad network.
     case anchorDisagreement(largestBucketSize: Int, total: Int, threshold: Int)
-    case allProvidersErrored
-    /// Resolution method is `.userConfigured` but the configured URL is
-    /// missing/malformed or unreachable. Fail-closed — we don't silently
-    /// fall back to the public pool, which would defeat the privacy
-    /// intent of choosing a custom RPC.
-    case customRpcFailed
-    /// A NameNFT system (WNS/GNS) was asked for an address on a chain
-    /// other than mainnet. Those registries only hold the legacy
-    /// `addr(bytes32)` record, which would be the wrong chain's address.
+    /// A WNS or GNS name was asked for an address on another chain than
+    /// Ethereum. Those registries have only that one record, which would be
+    /// the wrong chain's address.
     case notSupportedOnChain(system: NameSystem, chainID: Int)
     /// The chain has no ENSIP-11 coin type (ID ≥ 2^31 or non-positive).
     case unsupportedChain(chainID: Int)
-    case notImplemented
+    /// No answer, for this reason of freedom-core's.
+    case failed(String)
+    /// The engine that looks names up has ended.
+    case engineEnded(CoreEnd)
 }
