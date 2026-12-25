@@ -208,17 +208,26 @@ final class AntSentTransactionsTests: XCTestCase {
     private func outcome() async -> StoragePurchaseOutcome? { await bridge.purchaseOutcome(since: started) }
 
     private var connected: [String] = []
+    private var quotes = 0
+    private var onQuote: ((Int) -> Void)?
 
-    /// The real controller on this bridge, with a node that has the money.
-    private func controller() -> StorageFundingController {
-        let quote = StorageQuote(
+    /// The node has the money for one plan, until a plan is bought.
+    private func quote() -> StorageQuote {
+        quotes += 1
+        onQuote?(quotes)
+        let hasMoney = createdBatches() == 0
+        return StorageQuote(
             depth: 20, days: 30, amountPerChunk: "1", totalCostBzz: "1", settlementDepositPlur: "0", settlementDepositBzz: "0",
-            capacityBytes: 1, accountBzzDisplay: "9", accountXdai: "1", accountXdaiDisplay: "1", neededBzz: "0", neededBzzDisplay: "0",
-            swapInput: "0", xdaiRequiredDisplay: "0", xdaiToSendDisplay: "0", sufficientFunds: true
+            capacityBytes: 1, accountBzzDisplay: "9", accountXdai: "1", accountXdaiDisplay: "1", neededBzz: hasMoney ? "0" : "1", neededBzzDisplay: "0",
+            swapInput: "0", xdaiRequiredDisplay: "0", xdaiToSendDisplay: hasMoney ? "0" : "0.65", sufficientFunds: hasMoney
         )
+    }
+
+    /// The real controller on this bridge.
+    private func controller() -> StorageFundingController {
         let controller = StorageFundingController(ffi: StorageFFI(
-            quote: { _, _ in quote }, buy: { [unowned self] _, _, _, _ in try await buy() },
-            topupQuote: { _ in quote }, topup: { _, _ in }, status: { StorageStatus(enabled: true, batchID: nil) },
+            quote: { [unowned self] _, _ in quote() }, buy: { [unowned self] _, _, _, _ in try await buy() },
+            topupQuote: { [unowned self] _ in quote() }, topup: { _, _ in }, status: { StorageStatus(enabled: true, batchID: nil) },
             settlementDeposit: { throw NoReceipt() }, settlementTopup: { _ in throw NoReceipt() }, deployChequebook: { "" },
             outcome: { [unowned self] start in await bridge.purchaseOutcome(since: start.addingTimeInterval(-1)) },
             connect: { [unowned self] in connected.append($0) }
@@ -297,6 +306,7 @@ final class AntSentTransactionsTests: XCTestCase {
     /// was told that nothing was bought: before or after the next tap.
     func testAPurchaseTurnedDownAndMinedLaterIsNotBoughtTwice() async throws {
         for minedAfterTheTap in [false, true] {
+            quotes = 0
             chain = Chain()
             bridge = AntChainBridge(
                 router: ChainDataRouter(registry: bundle.registry, transport: chain.transport),
@@ -319,14 +329,33 @@ final class AntSentTransactionsTests: XCTestCase {
             } else {
                 chain.mine(purchase)
             }
-            // Another plan is no way around it either.
+            // Another plan is no way around it either, and once the money
+            // is spent, nobody is asked for more.
+            quotes = 0
             await controller.start(.buy(StoragePlan.all[1]))
             await settle { controller.step == .done || controller.step == .checking }
             XCTAssertEqual(controller.step, .done)
             XCTAssertEqual(connected, [Self.batch])
             XCTAssertEqual(createdBatches(), 1)
             XCTAssertEqual(client.numbers, minedAfterTheTap ? [5, 6, 6] : [5, 6])
+            XCTAssertEqual(quotes, minedAfterTheTap ? 1 : 0)
         }
+    }
+
+    /// The same while the page asks for more: the first plan took the money.
+    func testNobodyIsAskedToPayForAPlanThatWasBought() async throws {
+        let client = LightClient(chain)
+        client.peersHold = true
+        bundle.registry.verifiedSources = [client]
+        chain.sending = [.refuses("FeeTooLow, EffectivePriorityFeePerGas too low")]
+        let controller = controller()
+        onQuote = { [chain] count in if count == 2 { chain!.mine(client.held[0]) } }
+        await controller.start(.buy(StoragePlan.all[0]))
+        await settle { controller.step == .done }
+        XCTAssertEqual(controller.step, .done)
+        XCTAssertNil(controller.error)
+        XCTAssertEqual(connected, [Self.batch])
+        XCTAssertEqual(createdBatches(), 1)
     }
 
     // MARK: - The next number

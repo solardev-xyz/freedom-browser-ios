@@ -152,6 +152,7 @@ final class StorageFundingController {
         guard step != .activating, step != .checking else { return }
         back()
         self.purchase = purchase
+        if await settleEarlier(for: purchase) { return }
         let session = session
         do {
             let fresh = try await requote(purchase)
@@ -190,6 +191,9 @@ final class StorageFundingController {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
+                // The money may be gone because the plan was bought.
+                if let self, self.step == .payment, let purchase = self.purchase,
+                   await self.settleEarlier(for: purchase) { return }
                 try? await Task.sleep(for: Self.paymentPoll)
                 guard let self, !Task.isCancelled, self.step == .payment, let purchase = self.purchase else { return }
                 guard let fresh = try? await self.requote(purchase) else { continue }
@@ -240,19 +244,14 @@ final class StorageFundingController {
     /// price has moved past it ant refuses, and the payment step's next
     /// re-quote shows the new price.
     func activate() async {
-        guard !isActivating, step != .checking, let purchase, let quote else { return }
+        guard !isActivating, step == .payment, let purchase, let quote else { return }
         isActivating = true
         pollTask?.cancel()
         pollTask = nil
         error = nil
         step = .activating
         defer { isActivating = false }
-        if let unsettledSince {
-            switch await ffi.outcome(unsettledSince) {
-            case .notBought, nil: break
-            case let earlier: return await settle(earlier, of: purchase, failure: Self.notBoughtText)
-            }
-        }
+        if await settleEarlier(for: purchase) { return }
         let since = unsettledSince ?? .now
         unsettledSince = since
         do {
@@ -266,6 +265,25 @@ final class StorageFundingController {
         } catch {
             log.warning("storage activation failed: \(error.localizedDescription, privacy: .public)")
             await settle(await ffi.outcome(since), of: purchase, failure: error.localizedDescription)
+        }
+    }
+
+    /// An earlier attempt that went through after all, or still can, comes
+    /// before asking for money and before spending it. True if there is
+    /// one, or if the user went elsewhere meanwhile.
+    private func settleEarlier(for purchase: Purchase) async -> Bool {
+        guard let unsettledSince else { return false }
+        let session = session
+        let outcome = await ffi.outcome(unsettledSince)
+        guard session == self.session, !Task.isCancelled else { return true }
+        switch outcome {
+        case .notBought, nil:
+            return false
+        case .open, .bought:
+            error = nil
+            step = .activating
+            await settle(outcome, of: purchase, failure: Self.notBoughtText)
+            return true
         }
     }
 
