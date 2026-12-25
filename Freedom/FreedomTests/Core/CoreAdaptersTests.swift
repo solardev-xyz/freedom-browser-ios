@@ -519,7 +519,7 @@ final class CoreAdaptersTests: XCTestCase {
     /// would do nothing else.
     func testAnEngineThatKeepsFailingIsLeftAlone() async throws {
         var starts = 0
-        let runtime = CoreRuntime { _ in
+        let runtime = CoreRuntime { _, _ in
             starts += 1
             throw CoreEnd.storage
         }
@@ -536,7 +536,7 @@ final class CoreAdaptersTests: XCTestCase {
 
     func testAnEngineThatHangsIsNotStartedAgain() async throws {
         var starts = 0
-        let runtime = CoreRuntime { _ in
+        let runtime = CoreRuntime { _, _ in
             starts += 1
             throw CoreEnd.hung
         }
@@ -560,6 +560,7 @@ final class CoreAdaptersTests: XCTestCase {
         async let two = runtime.run()
         let (first, second) = try await (one, two)
         XCTAssertTrue(first === second, "whoever comes while it starts gets the same")
+        XCTAssertEqual(first.oldApp, .open)
         await first.session.close()
         async let three = runtime.run()
         async let four = runtime.run()

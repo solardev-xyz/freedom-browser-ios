@@ -10,21 +10,35 @@ public struct CoreProfile: Sendable, Equatable {
     public var freedomRoot: URL
     public var beeRoot: URL?
     public var radicleRoot: URL?
+    /// The Swarm node's own folder, outside the profile. The engine takes a
+    /// wallet's key off there that the app before it wrote.
+    public var swarmFolder: URL
+    /// Whether there is anything on the phone of the app before the engine.
+    /// Until all of that is taken over, the engine loads none of the stores
+    /// it goes to. A single `false` is for good.
+    public var hasOldApp: Bool
 
-    public init(identity: URL, locks: URL, freedomRoot: URL, beeRoot: URL? = nil, radicleRoot: URL? = nil) {
+    public init(
+        identity: URL, locks: URL, freedomRoot: URL, beeRoot: URL? = nil, radicleRoot: URL? = nil,
+        swarmFolder: URL, hasOldApp: Bool
+    ) {
         self.identity = identity
         self.locks = locks
         self.freedomRoot = freedomRoot
         self.beeRoot = beeRoot
         self.radicleRoot = radicleRoot
+        self.swarmFolder = swarmFolder
+        self.hasOldApp = hasOldApp
     }
 
     /// A profile below one folder of its own.
-    public init(root: URL) {
+    public init(root: URL, swarmFolder: URL, hasOldApp: Bool) {
         self.init(
             identity: root.appending(path: "identity", directoryHint: .isDirectory),
             locks: root.appending(path: "locks", directoryHint: .isDirectory),
-            freedomRoot: root.appending(path: "freedom", directoryHint: .isDirectory)
+            freedomRoot: root.appending(path: "freedom", directoryHint: .isDirectory),
+            swarmFolder: swarmFolder,
+            hasOldApp: hasOldApp
         )
     }
 }

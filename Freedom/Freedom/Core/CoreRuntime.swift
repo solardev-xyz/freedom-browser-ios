@@ -1,5 +1,16 @@
 import CoreKit
 import Foundation
+import SwarmKit
+
+/// Whoever shows what the engine has. A run knows nothing of the one before
+/// it, and the wallet is locked when it begins.
+@MainActor
+protocol CoreListener: AnyObject {
+    func began(_ run: CoreRuntime.Run)
+    func heard(_ event: CoreEvent)
+    /// The run that `began` is over: `closed` where the app wanted that.
+    func ended(_ end: CoreEnd)
+}
 
 /// The app's freedom-core engine. It is opened when something first needs
 /// it, and again after one that ended.
@@ -10,14 +21,17 @@ final class CoreRuntime {
     final class Run {
         let session: CoreSession
         let endpoints: CoreEndpoints
+        /// Whether the engine has what the app before it kept.
+        let oldApp: CoreOldApp
 
-        init(session: CoreSession, endpoints: CoreEndpoints) {
+        init(session: CoreSession, endpoints: CoreEndpoints, oldApp: CoreOldApp) {
             self.session = session
             self.endpoints = endpoints
+            self.oldApp = oldApp
         }
     }
 
-    typealias Open = @MainActor (CoreEndpoints) async throws -> CoreSession
+    typealias Open = @MainActor (CoreEndpoints, AsyncStream<CoreEvent>.Continuation) async throws -> CoreSession
 
     /// freedom-core's limit for an engine that keeps failing (design 0018).
     private static let maxStarts = 3
@@ -26,6 +40,9 @@ final class CoreRuntime {
     private let open: Open
     private var current: Task<Run, Error>?
     private var starts: [ContinuousClock.Instant] = []
+    private var listeners: [Listener] = []
+
+    private struct Listener { weak var it: (any CoreListener)? }
 
     init(open: @escaping Open) {
         self.open = open
@@ -33,11 +50,16 @@ final class CoreRuntime {
 
     /// The engine on the app's own files.
     convenience init(shell: CoreShell, root: URL = .applicationSupportDirectory.appending(path: "freedom-core")) {
-        let profile = CoreProfile(root: root)
+        // The app still keeps the wallet and all that goes with it itself. So
+        // there is always something to take over, and saying otherwise once
+        // would end that before it began.
+        let profile = CoreProfile(root: root, swarmFolder: SwarmNode.defaultDataDir(), hasOldApp: true)
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-        self.init { endpoints in
+        self.init { endpoints, events in
             do {
-                return try await CoreSession.open(profile, appVersion: version, handlers: shell.handlers(endpoints))
+                return try await CoreSession.open(
+                    profile, appVersion: version, handlers: shell.handlers(endpoints), events: events
+                )
             } catch let error as CoreStartError {
                 // One that is still there after its end can't end.
                 throw error == .running ? CoreEnd.hung : .failed
@@ -50,7 +72,7 @@ final class CoreRuntime {
     static func ofTheApp(_ shell: CoreShell) -> CoreRuntime {
         #if DEBUG
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
-            return CoreRuntime { _ in throw CoreEnd.failed }
+            return CoreRuntime { _, _ in throw CoreEnd.failed }
         }
         #endif
         return CoreRuntime(shell: shell)
@@ -72,14 +94,106 @@ final class CoreRuntime {
         starts.append(now)
         let task = Task {
             let endpoints = CoreEndpoints()
+            let (events, feed) = AsyncStream.makeStream(of: CoreEvent.self)
             do {
-                return Run(session: try await open(endpoints), endpoints: endpoints)
+                let session = try await open(endpoints, feed)
+                let run = Run(session: session, endpoints: endpoints, oldApp: await session.oldApp)
+                tell { $0.began(run) }
+                pass(on: events, of: session)
+                return run
             } catch {
                 if error as? CoreEnd != .hung { current = nil }
                 throw error
             }
         }
         current = task
+        tellWhere(task)
         return try await task.value
+    }
+
+    /// A request of the app itself. The user's "Cancel" is Swift's own.
+    func ask<Answer: Decodable & Sendable>(
+        _ method: String, _ params: some Encodable & Sendable = CoreSession.Nothing(),
+        as caller: CoreCaller = .chrome, deadline: CoreDeadline = .vault
+    ) async throws -> Answer {
+        do {
+            return try await run().session.request(method, params, as: caller, deadline: deadline)
+        } catch let error as CoreError where error.code == "key_store_cancelled" {
+            throw CancellationError()
+        }
+    }
+
+    /// Ends the engine and opens the next.
+    func restart() async throws {
+        await (try? current?.value)?.session.close()
+        _ = try await run()
+    }
+
+    // MARK: - Where the app is
+
+    /// When the app left the screen, while it is away. The wallet is locked
+    /// a while after that, also where iOS doesn't let the engine run by
+    /// then, and payments aren't followed meanwhile.
+    private var leftAt: Date?
+    /// The run that last heard where the app is, and what it heard. One that
+    /// has heard nothing takes the app to be in front.
+    private var knows: (run: Run, leftAt: Date?)?
+    private let telling = CoreTelling()
+
+    func left(at time: Date = .now) {
+        leftAt = time
+        if let current { tellWhere(current) }
+    }
+
+    func returned() {
+        leftAt = nil
+        if let current { tellWhere(current) }
+    }
+
+    private func tellWhere(_ current: Task<Run, Error>) {
+        Task {
+            guard let run = try? await current.value else { return }
+            try? await telling.settle { [self] in
+                let knew = knows?.run === run ? knows?.leftAt : nil
+                guard leftAt != knew else { return nil }
+                let now = leftAt
+                return {
+                    self.knows = (run, now)
+                    let _: CoreSession.Nothing = try await run.session.request(
+                        "host.lifecycle", Whereabouts(leftAt: now), as: .shell, deadline: .immediate
+                    )
+                }
+            }
+        }
+    }
+
+    nonisolated private struct Whereabouts: Encodable {
+        let state: String
+        let left_at_ms: Int?
+
+        init(leftAt: Date?) {
+            state = leftAt == nil ? "active" : "background"
+            left_at_ms = leftAt.map { Int($0.timeIntervalSince1970 * 1000) }
+        }
+    }
+
+    // MARK: - What it says by itself
+
+    /// Tells `listener` of every run from now on, for as long as it lives.
+    func add(_ listener: any CoreListener) {
+        listeners.removeAll { $0.it == nil }
+        listeners.append(Listener(it: listener))
+    }
+
+    private func tell(_ word: (any CoreListener) -> Void) {
+        listeners.compactMap(\.it).forEach(word)
+    }
+
+    private func pass(on events: AsyncStream<CoreEvent>, of session: CoreSession) {
+        Task { [weak self, weak session] in
+            for await event in events { self?.tell { $0.heard(event) } }
+            let end = await session?.ended() ?? .closed
+            self?.tell { $0.ended(end) }
+        }
     }
 }

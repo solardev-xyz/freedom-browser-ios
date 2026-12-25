@@ -112,7 +112,7 @@ func makeWalletServices(
 @MainActor
 func nameResolver(_ bundle: ChainStackBundle) -> NameResolver {
     NameResolver(
-        runtime: CoreRuntime { _ in throw CoreEnd.failed },
+        runtime: CoreRuntime { _, _ in throw CoreEnd.failed },
         settings: bundle.settings, chains: bundle.chainStore, myotis: MyotisNode()
     )
 }

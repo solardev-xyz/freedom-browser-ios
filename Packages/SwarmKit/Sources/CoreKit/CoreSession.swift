@@ -12,14 +12,26 @@ public struct CoreDeadline: Sendable {
     /// `core.hello`: the engine waits 5 s for a profile that something else
     /// holds, and finishes a write that was interrupted.
     static let start = CoreDeadline(seconds: 15)
-    public static let vault = CoreDeadline(seconds: 30)
+    /// What works on the vault, and so may wait for a face or a passcode.
+    public static let vault = CoreDeadline(seconds: 5 * 60)
+    /// A payment, from its first read to the network.
+    public static let send = CoreDeadline(seconds: 4 * 60)
+    /// A page's wallet request. While the app shows one of its prompts, it
+    /// is the user who takes their time.
+    public static let steps = CoreDeadline(seconds: 2 * 60, waitsForPrompts: true)
     /// A lookup or a chain read, by the `deadline_ms` it is given.
     public static func session(_ milliseconds: Int) -> CoreDeadline {
         CoreDeadline(seconds: (milliseconds + 999) / 1000)
     }
 
     private let seconds: Int
+    fileprivate let waitsForPrompts: Bool
     fileprivate var patience: Int { seconds + 15 }
+
+    private init(seconds: Int, waitsForPrompts: Bool = false) {
+        self.seconds = seconds
+        self.waitsForPrompts = waitsForPrompts
+    }
 }
 
 /// One run of freedom-core's engine, from its `core.hello` to its end. The
@@ -52,7 +64,14 @@ public actor CoreSession {
 
     private struct Pending {
         let reply: CheckedContinuation<CoreOutcome, Error>
-        let expires: Int
+        var expires: Int
+        let waitsForPrompts: Bool
+    }
+
+    /// One of the engine's requests that the app is at.
+    struct Served {
+        let task: Task<Void, Never>
+        let isPrompt: Bool
     }
 
     /// Requests waiting for an answer, as on desktop.
@@ -64,9 +83,14 @@ public actor CoreSession {
 
     private let link: any CoreLink
     private let handlers: [String: Handler]
+    /// Finished when the run has ended.
+    private let events: AsyncStream<CoreEvent>.Continuation?
     private let tick: Duration
     /// Takes in what the engine sends, until the end.
     private(set) var reader: Task<Void, Never>?
+
+    /// What the engine said to `hasOldApp`, once it runs.
+    public private(set) var oldApp = CoreOldApp.open
 
     private var state = State.running
     private var endWaiters: [CheckedContinuation<CoreEnd, Never>] = []
@@ -78,33 +102,36 @@ public actor CoreSession {
     private var engineHoldsCredit = true
 
     private var lastServedID: UInt64 = 0
-    private(set) var serving: [UInt64: Task<Void, Never>] = [:]
+    private(set) var serving: [UInt64: Served] = [:]
 
     private(set) var outbox = CoreOutbox()
     private var isWriting = false
     /// Sending may wait for the engine, so it has a thread of its own.
     private let writer = DispatchQueue(label: "com.browser.Freedom.core.writer", qos: .userInitiated)
 
-    private var ticks = 0
+    private(set) var ticks = 0
     private var ticker: Task<Void, Never>?
 
     /// Starts an engine on `profile` and says hello. Throws a
     /// `CoreStartError` when none could be started, or the `CoreEnd` of one
-    /// that ended before it was ready.
+    /// that ended before it was ready. `events` gets what the engine says by
+    /// itself, and is finished when the run has ended.
     public static func open(
         _ profile: CoreProfile,
         appVersion: String,
-        handlers: [String: Handler]
+        handlers: [String: Handler],
+        events: AsyncStream<CoreEvent>.Continuation? = nil
     ) async throws -> CoreSession {
-        try await open(freedomRoot: profile.freedomRoot, appVersion: appVersion, handlers: handlers) { events in
+        try await open(profile, appVersion: appVersion, handlers: handlers, events: events) { events in
             try CoreEngine.open(profile, log: { log.info("\($0, privacy: .public)") }, events: events)
         }
     }
 
     static func open(
-        freedomRoot: URL,
+        _ profile: CoreProfile,
         appVersion: String,
         handlers: [String: Handler],
+        events told: AsyncStream<CoreEvent>.Continuation? = nil,
         tick: Duration = .seconds(1),
         link: (@escaping @Sendable (CoreLinkEvent) -> Void) throws -> any CoreLink
     ) async throws -> CoreSession {
@@ -112,13 +139,14 @@ public actor CoreSession {
         // request, one of them in fragments, and the engine's own requests,
         // 256 at most.
         let (events, feed) = AsyncStream.makeStream(of: CoreLinkEvent.self)
-        let session = CoreSession(link: try link { feed.yield($0) }, handlers: handlers, tick: tick)
+        let session = CoreSession(link: try link { feed.yield($0) }, handlers: handlers, events: told, tick: tick)
         await session.read(events)
         do {
             let hello: Hello = try await session.request(
-                "core.hello", HelloParams(appVersion: appVersion, freedomRoot: freedomRoot), as: .shell, deadline: .start
+                "core.hello", HelloParams(appVersion: appVersion, profile: profile), as: .shell, deadline: .start
             )
             guard hello.isUsable else { throw CoreEnd.protocolError }
+            await session.begin(hello)
             log.info("freedom-core \(hello.core_version, privacy: .public)")
             return session
         } catch {
@@ -130,15 +158,21 @@ public actor CoreSession {
         }
     }
 
-    private init(link: any CoreLink, handlers: [String: Handler], tick: Duration) {
+    private init(
+        link: any CoreLink, handlers: [String: Handler], events: AsyncStream<CoreEvent>.Continuation?, tick: Duration
+    ) {
         self.link = link
         self.handlers = handlers
+        self.events = events
         self.tick = tick
     }
 
+    private func begin(_ hello: Hello) { oldApp = hello.old_app }
+
     deinit {
         reader?.cancel()
-        serving.values.forEach { $0.cancel() }
+        serving.values.forEach { $0.task.cancel() }
+        events?.finish()
         link.close()
     }
 
@@ -208,7 +242,9 @@ public actor CoreSession {
         let id = lastID
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { reply in
-                pending[id] = Pending(reply: reply, expires: ticks + deadline.patience)
+                pending[id] = Pending(
+                    reply: reply, expires: ticks + deadline.patience, waitsForPrompts: deadline.waitsForPrompts
+                )
                 outbox.append(CoreFrame.message, message, request: id)
                 write()
                 watch()
@@ -320,13 +356,13 @@ public actor CoreSession {
             lastServedID = id
             serve(id, request)
         case .cancel(let id):
-            if let task = serving[id] {
-                task.cancel()
+            if let served = serving[id] {
+                served.task.cancel()
             } else if outbox.withdraw(reply: id) {
                 post(CoreFrame.message, CoreMessage.refusal(id, .cancelled))
             }
-        case .event:
-            break
+        case .event(let event):
+            events?.yield(event)
         }
     }
 
@@ -340,10 +376,11 @@ public actor CoreSession {
     private func serve(_ id: UInt64, _ request: CoreRequest) {
         guard case .running = state else { return }
         let handler = handlers[request.method]
-        serving[id] = Task { [weak self] in
+        let task = Task { [weak self] in
             let reply = await Self.reply(to: request, id, handler)
             await self?.served(id, reply)
         }
+        serving[id] = Served(task: task, isPrompt: request.method == "approval.request")
     }
 
     private nonisolated static func reply(to request: CoreRequest, _ id: UInt64, _ handler: Handler?) async -> Data {
@@ -364,8 +401,8 @@ public actor CoreSession {
     }
 
     private func served(_ id: UInt64, _ reply: Data) {
-        guard let task = serving.removeValue(forKey: id) else { return }
-        if reply.count > CoreFrame.maxPayload, task.isCancelled {
+        guard let served = serving.removeValue(forKey: id) else { return }
+        if reply.count > CoreFrame.maxPayload, served.task.isCancelled {
             // Nobody waits for it, and others may wait behind it.
             post(CoreFrame.message, CoreMessage.refusal(id, .cancelled))
         } else if reply.count > CoreFrame.maxMessage {
@@ -421,6 +458,7 @@ public actor CoreSession {
         state = .ended(end)
         reader?.cancel()
         stopServing()
+        events?.finish()
         failPending(end)
         endWaiters.forEach { $0.resume(returning: end) }
         endWaiters = []
@@ -428,7 +466,7 @@ public actor CoreSession {
     }
 
     private func stopServing() {
-        serving.values.forEach { $0.cancel() }
+        serving.values.forEach { $0.task.cancel() }
         serving = [:]
         outbox = CoreOutbox()
     }
@@ -453,7 +491,7 @@ public actor CoreSession {
             while isWaiting {
                 let start = ContinuousClock.now
                 try? await Task.sleep(for: tick)
-                if ContinuousClock.now - start < tick * 5 { ticks += 1 }
+                if ContinuousClock.now - start < tick * 5 { count() }
                 if isOverdue {
                     log.fault("freedom-core hangs")
                     link.close()
@@ -462,6 +500,12 @@ public actor CoreSession {
             }
             ticker = nil
         }
+    }
+
+    private func count() {
+        ticks += 1
+        guard serving.values.contains(where: \.isPrompt) else { return }
+        for id in pending.keys where pending[id]?.waitsForPrompts == true { pending[id]?.expires += 1 }
     }
 
     private var isWaiting: Bool {
@@ -481,6 +525,16 @@ public actor CoreSession {
     }
 }
 
+/// Whether the engine has what the app before it kept (freedom-core design
+/// 0021, What has been taken).
+public enum CoreOldApp: String, Decodable, Sendable {
+    /// It hasn't, and does nothing that needs it.
+    case open
+    /// It has, and works with it from its next run on.
+    case taken
+    case done
+}
+
 // MARK: - core.hello
 
 private struct HelloParams: Encodable {
@@ -489,13 +543,19 @@ private struct HelloParams: Encodable {
     let auto_lock_ms = 15 * 60 * 1000
     let frames = ["fragment", "stream"]
     let grant_root: String
-    /// The stores the app has handed to the engine: none yet.
-    let grant_moved: [String] = []
-    let store_moved: [String] = []
+    /// The stores that are the engine's alone to write: what sites may do,
+    /// the wallet's accounts, its payments, and what Swarm keeps for sites.
+    /// None is loaded before the engine has all of the app before it.
+    let grant_moved = ["dapp", "swarm", "radicle"]
+    let store_moved = ["vault_meta", "intents", "payments", "swarm_stores"]
+    let swarm_dir: String
+    let old_app: Bool
 
-    init(appVersion: String, freedomRoot: URL) {
+    init(appVersion: String, profile: CoreProfile) {
         shell_version = appVersion
-        grant_root = freedomRoot.corePath
+        grant_root = profile.freedomRoot.corePath
+        swarm_dir = profile.swarmFolder.corePath
+        old_app = profile.hasOldApp
     }
 }
 
@@ -503,6 +563,7 @@ private struct Hello: Decodable {
     let `protocol`: Int
     let core_version: String
     let capabilities: [String]
+    let old_app: CoreOldApp
 
     var isUsable: Bool { `protocol` == 2 && ["fragments", "streams"].allSatisfy(capabilities.contains) }
 }
