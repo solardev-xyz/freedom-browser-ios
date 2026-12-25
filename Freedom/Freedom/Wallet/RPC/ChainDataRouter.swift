@@ -391,6 +391,22 @@ final class ChainDataRouter {
         throw WalletRPC.Error.allProvidersFailed(sourceFailures)
     }
 
+    /// Send a transaction again, byte for byte the same. Through a public
+    /// server, since those say when they turn it down; where the policy
+    /// lets none broadcast, the way it went the first time.
+    func rebroadcast(chainID: Int, rawTransaction: String) async throws -> BroadcastReceipt {
+        let policy = registry.policy(forChainID: chainID)
+        guard policy.broadcastOrder.contains(.direct) else {
+            return try await broadcast(chainID: chainID, rawTransaction: rawTransaction)
+        }
+        let answer = try await requestDirect(
+            chainID: chainID, method: "eth_sendRawTransaction", params: [rawTransaction], policy: policy,
+            options: .init(rejectNull: true)
+        )
+        guard let hash = answer.result as? String else { throw WalletRPC.Error.invalidResponse }
+        return BroadcastReceipt(hash: hash, source: .direct)
+    }
+
     // MARK: - Fee quote
 
     /// A gas price and the block it should be sanity-checked against,

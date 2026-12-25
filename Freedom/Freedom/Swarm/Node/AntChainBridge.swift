@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import web3
 
 private let log = Logger(subsystem: "com.browser.Freedom", category: "AntChain")
 
@@ -39,10 +40,19 @@ final class AntChainBridge {
     /// Desktop `timeoutMs`: the whole routed request.
     static let requestTimeout: TimeInterval = 120
 
-    private let router: ChainDataRouter
+    /// Three blocks without a receipt: the same transaction goes out
+    /// again, through a public server.
+    static let resendAfter: TimeInterval = 15
+    /// A transaction's number is used, and the servers have said for this
+    /// long that they have no receipt for it: something else used it.
+    static let receiptLag: TimeInterval = 60
 
-    init(router: ChainDataRouter) {
+    private let router: ChainDataRouter
+    let sent: AntSentTransactions
+
+    init(router: ChainDataRouter, sent: AntSentTransactions? = nil) {
         self.router = router
+        self.sent = sent ?? AntSentTransactions()
     }
 
     /// The closure `SwarmNode.chainTransport` takes. Blocks the calling
@@ -91,9 +101,11 @@ final class AntChainBridge {
             let source: ChainSource
             if method == Self.broadcastMethod {
                 guard params.count == 1, let rawTransaction = params[0] as? String,
-                      SignedTransactionInspector.chainID(rawTransaction: rawTransaction) == Self.chainID else {
+                      let transaction = SignedTransactionInspector.fields(rawTransaction: rawTransaction),
+                      transaction.chainID == Self.chainID else {
                     return Self.encode(Self.errorBody(id: id, code: -32602, message: "Expected a signed Gnosis transaction"))
                 }
+                sent.noteSending(transaction, raw: rawTransaction)
                 let receipt = try await withTimeout(Self.requestTimeout) {
                     try await self.router.broadcast(chainID: Self.chainID, rawTransaction: rawTransaction)
                 }
@@ -109,7 +121,7 @@ final class AntChainBridge {
                 let answer = try await withTimeout(Self.requestTimeout) {
                     try await self.router.request(chainID: Self.chainID, method: method, params: params, context: .wallet, options: options)
                 }
-                result = answer.result
+                result = note(answer.result, of: method, params: params)
                 source = answer.source
             }
             let body: [String: Any] = ["jsonrpc": "2.0", "id": id, "result": result]
@@ -126,6 +138,117 @@ final class AntChainBridge {
             log.warning("[Ant chain] \(method, privacy: .public) failed (\(reply.code))")
             return Self.encode(Self.errorBody(id: id, code: reply.code, message: reply.message, data: reply.data))
         }
+    }
+
+    // MARK: - What the node sent
+
+    /// Keep what an answer says about the node's own transactions, and
+    /// correct a count that is behind them.
+    private func note(_ result: Any, of method: String, params: [Any]) -> Any {
+        guard let first = params.first as? String else { return result }
+        switch method {
+        case "eth_getTransactionReceipt":
+            sent.noteReceipt(result, for: first)
+            if result is NSNull { Task { await resend(first) } }
+            return result
+        case "eth_getTransactionCount":
+            sent.noteAsked(for: first)
+            guard let answered = Self.quantity(result) else { return result }
+            let count = sent.count(answered, for: first)
+            if count > answered { log.info("[Ant chain] transaction count \(answered) is behind, using \(count)") }
+            return "0x" + String(count, radix: 16)
+        default:
+            return result
+        }
+    }
+
+    /// Send a transaction that isn't mined once more, exactly as signed:
+    /// it can't be mined twice. The light client is content when a single
+    /// peer took it, and says nothing when its number was used already.
+    private func resend(_ hash: String) async {
+        guard let transaction = sent.takeForResending(hash: hash, after: Self.resendAfter) else { return }
+        do {
+            let receipt = try await router.rebroadcast(chainID: Self.chainID, rawTransaction: transaction.raw)
+            sent.noteResent(hash: transaction.hash, refused: false)
+            log.info("[Ant chain] sent \(receipt.hash, privacy: .public) again via \(receipt.source.rawValue, privacy: .public)")
+        } catch {
+            sent.noteResent(hash: transaction.hash, refused: Self.isRefusal(error))
+            log.info("[Ant chain] sending \(transaction.hash, privacy: .public) again: \(Self.sanitize(ChainDataRouter.safeErrorMessage(Self.leaf(error))), privacy: .public)")
+        }
+    }
+
+    /// Whether every server asked judged the transaction and turned it
+    /// down. One that knows it already, or its number, may say so because
+    /// it was sent before; one that failed may have taken it.
+    static func isRefusal(_ error: Swift.Error) -> Bool {
+        switch error as? WalletRPC.Error {
+        case .allProvidersFailed(let errors)?: !errors.isEmpty && errors.allSatisfy(isRefusal)
+        case .rpc(_, let message, _)?:
+            message.range(
+                of: "insufficient ?funds|underpriced|fee ?too ?low|block base fee|intrinsic gas|gas ?limit|invalid (sender|chain|signature|transaction)",
+                options: [.regularExpression, .caseInsensitive]
+            ) != nil
+        case .insufficientFunds?: true
+        default: false
+        }
+    }
+
+    /// What became of what the node tried to buy since `start` and
+    /// reported as failed. The node waits a minute for each receipt and
+    /// then gives up, whatever happens later. `nil` when it saw everything
+    /// it sent being mined, and its own error says what went wrong.
+    func purchaseOutcome(since start: Date) async -> StoragePurchaseOutcome? {
+        var isOpen = false, gaveUp = false
+        for transaction in sent.sent where transaction.sentAt >= start {
+            switch await fate(of: transaction.hash) {
+            case .mined(let batchID, let succeeded):
+                if transaction.isPurchase, succeeded { return .bought(batchID: batchID) }
+                if transaction.succeeded == nil { gaveUp = true }
+            case .open: isOpen = true
+            case .dead: gaveUp = true
+            }
+        }
+        return isOpen ? .open : gaveUp ? .notBought : nil
+    }
+
+    private enum Fate {
+        case mined(batchID: String?, succeeded: Bool)
+        case open
+        case dead
+    }
+
+    private func fate(of hash: String) async -> Fate {
+        var hasNoReceipt = false
+        if sent[hash]?.succeeded == nil, let answer = await read("eth_getTransactionReceipt", [hash]) {
+            sent.noteReceipt(answer, for: hash)
+            hasNoReceipt = answer is NSNull
+        }
+        guard let transaction = sent[hash] else { return .open }
+        if let succeeded = transaction.succeeded { return .mined(batchID: transaction.batchID, succeeded: succeeded) }
+        if sent.isSuperseded(transaction) { return .dead }
+
+        guard let sender = transaction.sender,
+              let mined = Self.quantity(await read("eth_getTransactionCount", [sender, "latest"])) else { return .open }
+        if mined > transaction.nonce {
+            // The number is used. By this one, if only its receipt is late.
+            guard hasNoReceipt, let since = sent.noteNumberUsed(hash: hash) else { return .open }
+            return sent.elapsed(since: since) >= Self.receiptLag ? .dead : .open
+        }
+        // Not mined: help it along. It is dead only when no server takes
+        // it and none has it waiting.
+        await resend(hash)
+        guard sent[hash]?.refused == true,
+              let waiting = Self.quantity(await read("eth_getTransactionCount", [sender, "pending"])) else { return .open }
+        return waiting > transaction.nonce ? .open : .dead
+    }
+
+    private func read(_ method: String, _ params: [Any]) async -> Any? {
+        try? await router.request(chainID: Self.chainID, method: method, params: params, context: .wallet).result
+    }
+
+    private static func quantity(_ value: Any?) -> UInt64? {
+        guard let text = value as? String, text.hasPrefix("0x") else { return nil }
+        return UInt64(text.dropFirst(2), radix: 16)
     }
 
     /// Router options for ant's `eth_getLogs` (window-halving) scans.
@@ -372,23 +495,56 @@ enum AntLogScanErrors {
 /// raw transaction, so the bridge broadcasts only signed Gnosis
 /// transactions (desktop checks the same with ethers' `Transaction.from`).
 enum SignedTransactionInspector {
+    struct Fields: Equatable {
+        let hash: String
+        let chainID: Int
+        let nonce: UInt64
+        let to: String
+        /// The called function: the data's first four bytes, as hex.
+        let selector: String
+
+        /// Whether it buys storage or adds to it on the postage contract.
+        var isStoragePurchase: Bool {
+            to == SwarmStorage.postageStamp.lowercased() && Self.purchases.contains(selector)
+        }
+
+        private static let purchases: Set<String> = [
+            SwarmStorage.selector("createBatch(address,uint256,uint8,uint8,bytes32,bool)"),
+            SwarmStorage.selector("topUp(bytes32,uint256)"),
+        ]
+    }
+
     /// The chain id of a *signed* transaction, or nil when the bytes are
     /// not a signed legacy (EIP-155) / 0x01 / 0x02 / 0x03 transaction.
-    static func chainID(rawTransaction: String) -> Int? {
+    static func chainID(rawTransaction: String) -> Int? { fields(rawTransaction: rawTransaction)?.chainID }
+
+    static func fields(rawTransaction: String) -> Fields? {
         guard let bytes = Data(hexString: rawTransaction), !bytes.isEmpty else { return nil }
         let first = bytes[bytes.startIndex]
+        let items: [Data], chainID: Int?, nonce: Data, to: Data, data: Data
         if first <= 0x7f {
-            // Typed envelope: chainId is the first list item, signature the last three.
-            guard (0x01...0x03).contains(first),
-                  let items = RLP.decodeList(bytes.dropFirst()),
-                  items.count >= 4, isSigned(Array(items.suffix(2))) else { return nil }
-            return integer(items[0])
+            // Typed envelope: [chainId, nonce, fees (one in 0x01, else two),
+            // gas, to, value, data, …], signature the last three.
+            let fees = first == 0x01 ? 1 : 2
+            guard (0x01...0x03).contains(first), let list = RLP.decodeList(bytes.dropFirst()), list.count >= fees + 10 else { return nil }
+            items = list
+            chainID = integer(list[0])
+            (nonce, to, data) = (list[1], list[fees + 3], list[fees + 5])
+        } else {
+            // Legacy: [nonce, gasPrice, gas, to, value, data, v, r, s]; EIP-155 v = chainId*2 + 35/36.
+            guard let list = RLP.decodeList(bytes), list.count == 9, let v = integer(list[6]), v >= 35 else { return nil }
+            items = list
+            chainID = (v - 35) / 2
+            (nonce, to, data) = (list[0], list[3], list[5])
         }
-        // Legacy: [nonce, gasPrice, gas, to, value, data, v, r, s]; EIP-155 v = chainId*2 + 35/36.
-        guard let items = RLP.decodeList(bytes), items.count == 9, isSigned(Array(items.suffix(2))),
-              let v = integer(items[6]), v >= 35 else { return nil }
-        return (v - 35) / 2
+        guard isSigned(Array(items.suffix(2))), let chainID, let number = integer(nonce), number >= 0 else { return nil }
+        return Fields(
+            hash: "0x" + hex(bytes.web3.keccak256), chainID: chainID, nonce: UInt64(number),
+            to: "0x" + hex(to), selector: hex(data.prefix(4))
+        )
     }
+
+    private static func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
 
     private static func isSigned(_ rs: [Data]) -> Bool {
         rs.count == 2 && rs.allSatisfy { !$0.isEmpty && $0.contains { $0 != 0 } }
