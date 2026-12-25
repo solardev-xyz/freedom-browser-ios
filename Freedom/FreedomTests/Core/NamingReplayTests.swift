@@ -31,7 +31,8 @@ final class NamingReplayTests: XCTestCase {
 
     private func start() {
         let shell = CoreShell(
-            settings: stack.settings, myotis: light, http: StubHTTP.client { [world] in await world!.http($0, $1) },
+            settings: stack.settings, myotis: light, prover: ScriptedProver(),
+            http: StubHTTP.client { [world] in await world!.http($0, $1) },
             gateway: { [world] url, body, _ in try await world!.gateway(url, body) }
         )
         runtime = CoreRuntime { [world, profile] endpoints in

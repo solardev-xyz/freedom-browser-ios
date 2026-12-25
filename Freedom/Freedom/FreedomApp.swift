@@ -23,7 +23,7 @@ struct FreedomApp: App {
     @State private var nameResolver: NameResolver
     @State private var vault: Vault
     @State private var userWallets: UserWalletStore
-    @State private var chainRegistry: ChainRegistry
+    @State private var walletRPC: WalletRPC
     @State private var chainStore: ChainStore
     @State private var transactionService: TransactionService
     @State private var permissionStore: PermissionStore
@@ -61,20 +61,12 @@ struct FreedomApp: App {
             let history = HistoryStore(context: container.mainContext)
             let bookmarks = BookmarkStore(context: container.mainContext)
             let settings = SettingsStore()
-            // Seed the chain backing (mainnet + Gnosis) before any RPC
-            // pool / resolver constructs against it. WP3 swaps the pool's
-            // URL source to the store; for now the store just runs the
-            // one-time migration of `ensPublicRpcProviders`.
+            // The chains the app starts with, before anything reads them.
             let chainStore = ChainStore(context: container.mainContext, settings: settings)
             // Colibri's verifier persists sync-committee state across
             // launches. Register the disk-backed storage adapter once at
             // startup, before any code path can construct a Colibri client.
             ColibriDiskStorage.register()
-            // Mainnet pool sources URLs from the chain store.
-            let pool = EthereumRPCPool(
-                chainID: Chain.mainnetID,
-                urlSource: { chainStore.rpcURLs(forChainID: Chain.mainnetID) }
-            )
             let myotisInstance = MyotisNode()
             // Host seed pins for cold starts (see docs/myotis-seed-pins.md):
             // one bundled list per network, a random subset pushed per boot.
@@ -87,12 +79,17 @@ struct FreedomApp: App {
             // parity). Without it a stale anchor blocks as unsupported.
             myotisInstance.checkpointCorroborator = ColibriCheckpointCorroborator()
             self._myotis = State(wrappedValue: myotisInstance)
-            // freedom-core's engine, opened by the first name.
-            let coreShell = CoreShell(settings: settings, myotis: myotisInstance)
+            // freedom-core's engine, opened by whoever needs it first.
+            let core = CoreRuntime.ofTheApp(CoreShell(
+                settings: settings, myotis: myotisInstance, prover: ColibriProver(chains: chainStore)
+            ))
             let nameResolver = NameResolver(
-                runtime: CoreRuntime(shell: coreShell),
-                settings: settings, chains: chainStore, myotis: myotisInstance
+                runtime: core, settings: settings, chains: chainStore, myotis: myotisInstance
             )
+            let chains = CoreChain(
+                runtime: core, setups: Derived { ChainSetup.all(in: chainStore, settings) }, myotis: myotisInstance
+            )
+            let walletRPC = WalletRPC(chains: chains)
             myotisInstance.onAvailabilityChange = { [weak nameResolver] chain, _ in
                 nameResolver?.lightClientChanged(chainId: chain)
             }
@@ -105,27 +102,16 @@ struct FreedomApp: App {
             let vault = Vault()
             let userWallets = UserWalletStore(vault: vault)
             self._userWallets = State(wrappedValue: userWallets)
-            let registry = ChainRegistry(chainStore: chainStore, mainnetPool: pool)
-            // Verified chain-data sources for wallet + dApp reads
-            // (desktop chain-data-router parity): Myotis answers first
-            // where it can, Colibri second, the RPC pool last (walked
-            // inside WalletRPC). Unsupported shapes fall through
-            // per-source, so custom chains and pending-tag reads behave
-            // exactly as before.
-            registry.verifiedSources = [
-                MyotisChainSource(node: myotisInstance),
-                ColibriChainSource(settings: settings, chainStore: chainStore),
-            ]
             let permissions = PermissionStore(context: container.mainContext)
             let autoApprove = AutoApproveStore(context: container.mainContext)
-            let txService = TransactionService(vault: vault, registry: registry)
+            let txService = TransactionService(vault: vault, rpc: walletRPC)
             let txHistory = WalletTransactionHistoryStore(context: container.mainContext)
-            self._walletBalances = State(wrappedValue: WalletBalanceStore(registry: registry))
+            self._walletBalances = State(wrappedValue: WalletBalanceStore(rpc: walletRPC))
             txService.history = txHistory
             self._walletTransactionHistory = State(wrappedValue: txHistory)
             let wallet = WalletServices(
                 vault: vault,
-                chainRegistry: registry,
+                rpc: walletRPC,
                 chainStore: chainStore,
                 permissionStore: permissions,
                 autoApproveStore: autoApprove,
@@ -138,7 +124,7 @@ struct FreedomApp: App {
             )
             self._openlvSession = State(wrappedValue: openlv)
             self._vault = State(wrappedValue: vault)
-            self._chainRegistry = State(wrappedValue: registry)
+            self._walletRPC = State(wrappedValue: walletRPC)
             self._chainStore = State(wrappedValue: chainStore)
             self._permissionStore = State(wrappedValue: permissions)
             self._autoApproveStore = State(wrappedValue: autoApprove)
@@ -146,14 +132,14 @@ struct FreedomApp: App {
             let beeIdentity = BeeIdentityCoordinator()
             self._beeIdentity = State(wrappedValue: beeIdentity)
             let swarmInstance = SwarmNode()
-            // Ant's Gnosis reads and broadcasts go through the same
-            // chain-data router as the wallet (desktop PR #419 parity)
-            // instead of the pinned RPC in `BeeBootConfig`.
-            let antChain = AntChainBridge(router: registry.walletRPC.router)
+            // Ant's Gnosis reads and broadcasts go where the wallet's do
+            // (desktop PR #419 parity) instead of to the pinned RPC in
+            // `BeeBootConfig`.
+            let antChain = AntChainBridge(chains: chains)
             swarmInstance.chainTransport = antChain.transport
             // The postage contract's log history (tens of megabytes, once)
             // is read straight from this explicitly unverified source, past
-            // the router. The wallet scan falls back to it when the router
+            // freedom-core. The wallet scan falls back to it when the bridge
             // can't serve one, and is then re-confirmed (ant #143).
             swarmInstance.unverifiedLogsRPC = SwarmDefaults.pinnedGnosisRPC
             swarmInstance.setSwapEnabled(settings.swarmSwapEnabled)
@@ -268,7 +254,7 @@ struct FreedomApp: App {
                 currentStamps: { stamps.stamps },
                 getTag: { try await swarmBee.getTag(uid: $0) },
                 nodePhase: nodePhase,
-                storage: .live(bee: swarmBee, chain: registry.walletRPC.router, vault: vault),
+                storage: .live(bee: swarmBee, chain: chains, vault: vault),
                 storageClaims: storageClaims
             )
             self._swarmUserPublisher = State(wrappedValue: SwarmUserPublisher(
@@ -343,7 +329,6 @@ struct FreedomApp: App {
                 .environment(vault)
                 .environment(userWallets)
                 .environment(radicleIdentity)
-                .environment(chainRegistry)
                 .environment(chainStore)
                 .environment(transactionService)
                 .environment(walletTransactionHistory)
@@ -500,7 +485,7 @@ struct FreedomApp: App {
     /// Desktop `repollPending`: a transaction left pending by an earlier
     /// run gets one receipt lookup at launch.
     private func repollPendingTransactions() async {
-        let rpc = chainRegistry.walletRPC
+        let rpc = walletRPC
         let store = chainStore
         await walletTransactionHistory.repollPending { hash, chainID in
             guard let chain = store.chain(id: chainID) else { return nil }
@@ -591,14 +576,9 @@ struct FreedomApp: App {
             let chain = myotis.chainStatus[chainId]
             log.notice("[debug-account] attempt \(attempt) chain=\(chainId) ready=\(myotis.isReady(chainId: chainId), privacy: .public) snapPeers=\(chain?.snapPeers ?? -1) serving=\(chain?.snapServingPeers ?? -1) head=\(chain?.executionBlockNumber ?? 0)")
             let started = Date()
-            let outcome = await myotis.requestAccount(chainId: chainId, address: address)
+            let answer = await myotis.read(chainId: chainId, .account(address: address))
             let ms = Int(Date().timeIntervalSince(started) * 1000)
-            switch outcome {
-            case .ok(let balanceWei, let nonce):
-                log.notice("[debug-account] attempt \(attempt) served in \(ms)ms balance=\(balanceWei, privacy: .public) nonce=\(nonce)")
-            case .unavailable(let reason):
-                log.notice("[debug-account] attempt \(attempt) failed after \(ms)ms: \(reason, privacy: .public)")
-            }
+            log.notice("[debug-account] attempt \(attempt) after \(ms)ms: \(answer ?? "not running", privacy: .public)")
             try? await Task.sleep(nanoseconds: 30_000_000_000)
         }
         #endif

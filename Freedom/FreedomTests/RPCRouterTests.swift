@@ -14,36 +14,10 @@ final class RPCRouterTests: XCTestCase {
         chainStack = try ChainStackBundle()
     }
 
-    // MARK: - Stub infra (mirror of TransactionServiceTests' StubRPC)
+    private var chains: FakeChains { chainStack.chains }
 
-    private final class StubRPC: @unchecked Sendable {
-        var responses: [String: [Data]] = [:]
-        private(set) var capturedBodies: [Data] = []
-
-        var transport: WalletRPC.Transport {
-            { [weak self] _, body in
-                guard let self else { throw URLError(.cancelled) }
-                self.capturedBodies.append(body)
-                let parsed = try JSONSerialization.jsonObject(with: body) as? [String: Any]
-                let method = parsed?["method"] as? String ?? ""
-                guard var queue = self.responses[method], !queue.isEmpty else {
-                    throw URLError(.unknown)
-                }
-                let next = queue.removeFirst()
-                self.responses[method] = queue
-                return next
-            }
-        }
-    }
-
-    private func makeRouter(stub: StubRPC, chain: Chain = .gnosis) -> RPCRouter {
-        let registry = chainStack.registry
-        registry.walletRPC = WalletRPC(registry: registry, transport: stub.transport)
-        return RPCRouter(
-            registry: registry,
-            permissionStore: permissionStore,
-            activeChain: { chain }
-        )
+    private func makeRouter(chain: Chain = .gnosis) -> RPCRouter {
+        RPCRouter(chains: chains, permissionStore: permissionStore, activeChain: { chain })
     }
 
     private func eligibleOrigin() -> OriginIdentity {
@@ -53,7 +27,7 @@ final class RPCRouterTests: XCTestCase {
     // MARK: - Ineligible origins
 
     func testIneligibleOriginReturnsUnauthorized() async {
-        let router = makeRouter(stub: StubRPC())
+        let router = makeRouter()
         let http = OriginIdentity.from(string: "http://evil.example.com")!
         do {
             _ = try await router.handle(method: "eth_chainId", params: [], origin: http)
@@ -66,42 +40,44 @@ final class RPCRouterTests: XCTestCase {
     // MARK: - Local-only methods (no RPC)
 
     func testChainIdReturnsHex() async throws {
-        let router = makeRouter(stub: StubRPC(), chain: .gnosis)
+        let router = makeRouter()
         let result = try await router.handle(method: "eth_chainId", params: [], origin: eligibleOrigin())
         XCTAssertEqual(result as? String, "0x64")  // 100
     }
 
     func testNetVersionReturnsDecimal() async throws {
-        let router = makeRouter(stub: StubRPC(), chain: .gnosis)
+        let router = makeRouter()
         let result = try await router.handle(method: "net_version", params: [], origin: eligibleOrigin())
         XCTAssertEqual(result as? String, "100")
     }
 
     func testEthAccountsEmptyPreConnect() async throws {
-        let router = makeRouter(stub: StubRPC())
+        let router = makeRouter()
         let result = try await router.handle(method: "eth_accounts", params: [], origin: eligibleOrigin())
         XCTAssertEqual(result as? [String], [])
     }
 
     func testEthAccountsReturnsGrantedAccount() async throws {
         permissionStore.grant(origin: "https://app.uniswap.org", account: "0xabc")
-        let router = makeRouter(stub: StubRPC())
+        let router = makeRouter()
         let result = try await router.handle(method: "eth_accounts", params: [], origin: eligibleOrigin())
         XCTAssertEqual(result as? [String], ["0xabc"])
     }
 
     // MARK: - RPC-backed reads
 
-    func testBlockNumberGoesThroughWalletRPC() async throws {
-        let stub = StubRPC()
-        stub.responses = ["eth_blockNumber": [try rpcResult("0xabc")]]
-        let router = makeRouter(stub: stub)
+    func testAReadSaysWhoAsks() async throws {
+        chains.answers["eth_blockNumber"] = ["0xabc"]
+        let router = makeRouter()
         let result = try await router.handle(method: "eth_blockNumber", params: [], origin: eligibleOrigin())
         XCTAssertEqual(result as? String, "0xabc")
+        XCTAssertEqual(chains.asked, [
+            ChainAsk(chainID: 100, method: "eth_blockNumber", page: "https://app.uniswap.org"),
+        ])
     }
 
     func testGetBalanceRequiresAddress() async {
-        let router = makeRouter(stub: StubRPC())
+        let router = makeRouter()
         do {
             _ = try await router.handle(method: "eth_getBalance", params: [], origin: eligibleOrigin())
             XCTFail("expected invalidParams")
@@ -111,37 +87,28 @@ final class RPCRouterTests: XCTestCase {
     }
 
     func testGetBalancePassesAddress() async throws {
-        let stub = StubRPC()
-        stub.responses = ["eth_getBalance": [try rpcResult("0x0de0b6b3a7640000")]]
-        let router = makeRouter(stub: stub)
+        chains.answers["eth_getBalance"] = ["0x0de0b6b3a7640000"]
+        let router = makeRouter()
         let result = try await router.handle(
             method: "eth_getBalance",
             params: ["0xabc", "latest"],
             origin: eligibleOrigin()
         )
         XCTAssertEqual(result as? String, "0x0de0b6b3a7640000")
+        // Without a block it is the latest.
+        _ = try await router.handle(method: "eth_getBalance", params: ["0xabc"], origin: eligibleOrigin())
+        XCTAssertEqual(chains.asked.map(\.params), [["0xabc", "latest"], ["0xabc", "latest"]])
     }
 
-    func testEthCallPassesThroughArbitraryParams() async throws {
-        let stub = StubRPC()
-        stub.responses = ["eth_call": [try rpcResult("0xdeadbeef")]]
-        let router = makeRouter(stub: stub)
-        let callObj: [String: Any] = ["to": "0xcontract", "data": "0x70a08231"]
-        let result = try await router.handle(
-            method: "eth_call",
-            params: [callObj, "latest"],
-            origin: eligibleOrigin()
+    /// A page's own objects arrive as it sent them, and so do the answers.
+    func testParamsAndAnswersKeepTheirShape() async throws {
+        let call: JSONValue = ["to": "0xcontract", "data": "0x70a08231", "accessList": [], "nonce": .null]
+        chains.answers["eth_call"] = [["ok": true, "count": .number(3), "none": .null, "list": ["0x1", false]]]
+        let result = try await makeRouter().handle(
+            method: "eth_call", params: [call.foundation, "latest", true, 25], origin: eligibleOrigin()
         )
-        XCTAssertEqual(result as? String, "0xdeadbeef")
-
-        // The untyped passthrough must preserve the caller's params dict.
-        let body = try XCTUnwrap(stub.capturedBodies.last)
-        let parsed = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: Any])
-        let params = try XCTUnwrap(parsed["params"] as? [Any])
-        let sentCallObj = try XCTUnwrap(params.first as? [String: Any])
-        XCTAssertEqual(sentCallObj["to"] as? String, "0xcontract")
-        XCTAssertEqual(sentCallObj["data"] as? String, "0x70a08231")
-        XCTAssertEqual(params.last as? String, "latest")
+        XCTAssertEqual(chains.asked.first?.params, [call, "latest", true, .number(25)])
+        XCTAssertEqual(JSONValue(result), chains.answers["eth_call"]?.first)
     }
 
     // MARK: - Read-only methods (desktop parity)
@@ -195,38 +162,16 @@ final class RPCRouterTests: XCTestCase {
         XCTAssertEqual(Set(cases.map(\.method)), RPCRouter.readMethods, "every read method has a case")
 
         for (method, params) in cases {
-            let stub = StubRPC()
-            // Every source the router may ask answers the same.
-            stub.responses = [method: Array(repeating: try rpcResult("0x2a"), count: 8)]
-            let router = makeRouter(stub: stub)
-            let result = try await router.handle(method: method, params: params, origin: eligibleOrigin())
+            chains.answers[method] = ["0x2a"]
+            let result = try await makeRouter().handle(method: method, params: params, origin: eligibleOrigin())
             XCTAssertEqual(result as? String, "0x2a", method)
-
-            let body = try XCTUnwrap(stub.capturedBodies.last, method)
-            let parsed = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: Any])
-            XCTAssertEqual(parsed["method"] as? String, method)
-            XCTAssertEqual((parsed["params"] as? [Any])?.count, params.count, method)
+            XCTAssertEqual(chains.asked.last?.method, method)
+            XCTAssertEqual(chains.asked.last?.params, params.map(JSONValue.init(_:)), method)
         }
     }
 
-    func testTransactionByHashReturnsTheTransaction() async throws {
-        let hash = "0x" + String(repeating: "cd", count: 32)
-        let tx: [String: Any] = ["hash": hash, "blockNumber": NSNull(), "nonce": "0x7"]
-        let envelope = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1, "result": tx])
-        let stub = StubRPC()
-        stub.responses = ["eth_getTransactionByHash": Array(repeating: envelope, count: 8)]
-        let router = makeRouter(stub: stub)
-        let result = try await router.handle(method: "eth_getTransactionByHash", params: [hash], origin: eligibleOrigin())
-        let object = try XCTUnwrap(result as? [String: Any])
-        XCTAssertEqual(object["hash"] as? String, hash)
-
-        let body = try XCTUnwrap(stub.capturedBodies.last)
-        let parsed = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: Any])
-        XCTAssertEqual(parsed["params"] as? [String], [hash])
-    }
-
     func testReadsStillNeedAnEligibleOrigin() async {
-        let router = makeRouter(stub: StubRPC())
+        let router = makeRouter()
         let http = OriginIdentity.from(string: "http://evil.example.com")!
         do {
             _ = try await router.handle(method: "eth_getTransactionByHash", params: ["0x1"], origin: http)
@@ -239,7 +184,7 @@ final class RPCRouterTests: XCTestCase {
     // MARK: - Gated methods (M5.5+)
 
     func testConnectSigningAndSendReturnUnauthorized() async {
-        let router = makeRouter(stub: StubRPC())
+        let router = makeRouter()
         let gated = [
             "eth_requestAccounts",
             "enable",
@@ -261,7 +206,7 @@ final class RPCRouterTests: XCTestCase {
     // MARK: - Refused methods
 
     func testRefusedMethodsReturnUnsupported() async {
-        let router = makeRouter(stub: StubRPC())
+        let router = makeRouter()
         let refused = ["eth_sign", "eth_signTransaction", "wallet_addEthereumChain", "eth_totallyMadeUp"]
         for method in refused {
             do {
@@ -275,33 +220,24 @@ final class RPCRouterTests: XCTestCase {
 
     // MARK: - RPC error passthrough
 
-    /// EIP-474 execution reverts short-circuit and pass through to the
-    /// dapp so it can surface the revert reason.
-    func testProviderRevertSurfacesCodeAndMessage() async throws {
-        let stub = StubRPC()
-        let errorEnvelope = try JSONSerialization.data(withJSONObject: [
-            "jsonrpc": "2.0",
-            "id": 1,
-            "error": [
-                "code": -32000,
-                "message": "execution reverted",
-                "data": "0x08c379a000000000000000000000000000000000000000000000000000000000",
-            ],
-        ])
-        stub.responses = ["eth_call": [errorEnvelope]]
-        let router = makeRouter(stub: stub)
-        do {
-            _ = try await router.handle(
-                method: "eth_call",
-                params: [["to": "0xcontract", "data": "0x"], "latest"],
-                origin: eligibleOrigin()
-            )
-            XCTFail("expected rpc error")
-        } catch {
-            let payload = router.errorPayload(for: error)
-            XCTAssertEqual(payload.code, -32000)
-            XCTAssertEqual(payload.message, "execution reverted")
+    /// A page decodes the reason itself, so it needs the data too.
+    func testARevertReachesThePage() async throws {
+        chains.failures["eth_call"] = ChainFailure(message: "execution reverted", code: 3, data: "0x08c379a0")
+        chains.failures["eth_blockNumber"] = ChainFailure(message: "all chain sources failed")
+        let router = makeRouter()
+        func failure(_ method: String) async throws -> RPCRouter.ErrorPayload {
+            do {
+                _ = try await router.handle(method: method, params: [], origin: eligibleOrigin())
+                throw ChainFailure.unreadable
+            } catch { return router.errorPayload(for: error) }
         }
+        let revert = try await failure("eth_call")
+        XCTAssertEqual(revert.code, 3)
+        XCTAssertEqual(revert.message, "execution reverted")
+        XCTAssertEqual(revert.data, "0x08c379a0")
+        let other = try await failure("eth_blockNumber")
+        XCTAssertEqual(other.code, -32603)
+        XCTAssertNil(other.data)
     }
 
     // MARK: - Onchain app chain pinning
@@ -309,12 +245,9 @@ final class RPCRouterTests: XCTestCase {
     /// A contract-hosted app's pinned chain wins over the wallet's
     /// global active chain for every read the router serves.
     func testPinnedChainOverridesActiveChain() async throws {
-        let stub = StubRPC()
-        let registry = chainStack.registry
-        registry.walletRPC = WalletRPC(registry: registry, transport: stub.transport)
         let pin = OnchainChainPin()
         let router = RPCRouter(
-            registry: registry,
+            chains: chains,
             permissionStore: permissionStore,
             activeChain: { .gnosis },
             pinnedChain: { pin.chainID.flatMap { Chain.find(id: $0) } }

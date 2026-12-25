@@ -2,7 +2,7 @@ import Foundation
 import web3
 
 /// The engine's answers about names, as it writes them (freedom-core design
-/// 0004, Replies).
+/// 0004, Replies), and how sure it is of any answer.
 nonisolated enum Wire {
     /// A server in an answer: one the app configured, by its reference, or a
     /// plain label (`myotis-p2p`).
@@ -43,7 +43,8 @@ nonisolated enum Wire {
         struct Quorum: Decodable, Sendable { let k, m: Int }
 
         let level: String
-        let system: String
+        /// Names only.
+        let system: String?
         let method: String?
         let block: Block?
         let agreed, dissented, queried: [Server]?
@@ -114,12 +115,18 @@ nonisolated extension ENSTrust {
     init(_ trust: Wire.Trust, host: (Wire.Server) -> String) {
         let level = ENSTrustLevel(trust)
         let k = trust.quorum?.k ?? trust.k ?? 1
+        let method: ENSResolutionMethod = switch trust.method {
+        case "myotis": .myotis
+        case "colibri": .colibri
+        case _ where level == .userConfigured: .userConfigured
+        // Chain data from one server, after too few agreed.
+        case "direct": .direct
+        default: k > 1 ? .quorum : .direct
+        }
         self.init(
             level: level,
-            system: NameSystem(rawValue: trust.system) ?? .ens,
-            method: trust.method == "myotis" ? .myotis
-                : level == .userConfigured ? .userConfigured
-                : k > 1 ? .quorum : .direct,
+            system: trust.system.flatMap(NameSystem.init(rawValue:)) ?? .ens,
+            method: method,
             block: trust.block?.block,
             agreed: (trust.agreed ?? []).map(host),
             dissented: (trust.dissented ?? []).map(host),

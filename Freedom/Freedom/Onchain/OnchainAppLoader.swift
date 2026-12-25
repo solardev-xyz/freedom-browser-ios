@@ -3,21 +3,18 @@ import OSLog
 
 private let log = Logger(subsystem: "com.browser.Freedom", category: "OnchainApp")
 
-/// Fetches an ERC-8244 document: one `eth_call` of `html()` at `latest`
-/// through the chain-data router with the app's permission key as the
-/// routing context — the same ladder every read uses (Myotis, Colibri,
-/// quorum, direct), with the interactive budget a page-driven read
-/// gets, and *who answered* on the result. The gate below needs that
-/// provenance: a document only a public RPC vouched for must not run
-/// until the user says so, and one that endpoints disagreed about must
-/// not run at all.
+/// Fetches an ERC-8244 document: one `html()` read at `latest`, through the
+/// chain's configured sources like every other, and with *who answered* on
+/// the result. The gate needs that: a document only a public RPC vouched for
+/// must not run until the user says so, and one that servers disagreed about
+/// must not run at all.
 @MainActor
 final class OnchainAppLoader {
-    private let registry: ChainRegistry
+    private let chains: any ChainAccess
     private let chainStore: ChainStore
 
-    init(registry: ChainRegistry, chainStore: ChainStore) {
-        self.registry = registry
+    init(chains: any ChainAccess, chainStore: ChainStore) {
+        self.chains = chains
         self.chainStore = chainStore
     }
 
@@ -25,67 +22,37 @@ final class OnchainAppLoader {
         guard let chain = chainStore.chain(id: app.chainID) else {
             throw OnchainAppError.unknownChain(chainID: app.chainID)
         }
+        let document: ChainDocument
         do {
-            return try await RPCSession.withTimeout(seconds: OnchainAppRef.requestTimeout) {
-                try await self.fetch(app, chain: chain)
-            }
-        } catch let error as OnchainAppError {
-            throw error
-        } catch let error as URLError where error.code == .timedOut {
-            throw OnchainAppError.timedOut
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw OnchainAppError.unreachable
+            document = try await chains.document(of: app)
+        } catch let failure as ChainFailure {
+            throw OnchainAppError(failure)
         }
-    }
-
-    private func fetch(_ app: OnchainAppRef, chain: Chain) async throws -> OnchainAppDocument {
-        let call: [String: Any] = ["to": app.address, "data": OnchainAppRef.htmlSelector]
-        let params: [Any] = [call, "latest"]
-        let result: ChainDataResult
-        do {
-            result = try await registry.chainData.request(
-                chainID: chain.id,
-                method: "eth_call",
-                params: params,
-                context: RoutingContext(origin: app.permissionKey),
-                options: .init(rejectNull: true, directOnly: Self.debugForceDirect)
-            )
-        } catch WalletRPC.Error.rpc(_, let message, _) {
-            // A revert (verified or from an endpoint) is the contract's
-            // answer: not an app.
-            throw OnchainAppError.notAnApp(detail: message)
-        } catch let error as WalletRPC.Error {
-            log.info("[onchain] html() chain=\(chain.id) failed: \(error.errorDescription ?? "", privacy: .public)")
-            throw OnchainAppError.unreachable
-        }
-        guard let hex = result.result as? String else { throw OnchainAppError.unreachable }
-        let html = try OnchainAppRef.decodeHTML(hex)
         log.info(
-            "[onchain] html() chain=\(chain.id) via \(result.source.rawValue, privacy: .public) \(result.trust.level.displayName, privacy: .public) dissent=\(result.trust.dissented.count)"
+            "[onchain] html() chain=\(chain.id) via \(document.trust.method.rawValue, privacy: .public): \(document.standing.rawValue, privacy: .public)"
         )
         return OnchainAppDocument(
-            html: html,
+            html: document.html,
             provenance: OnchainAppProvenance(
-                app: app,
-                networkName: chain.displayName,
-                htmlHash: OnchainAppRef.htmlHash(html),
-                trust: result.trust
+                app: app, networkName: chain.displayName, htmlHash: document.hash, standing: document.standing,
+                trust: document.trust
             )
         )
     }
+}
 
-    /// Smoke-test hook (DEBUG builds only): `FREEDOM_DEBUG_ONCHAIN_DIRECT=1`
-    /// skips the verified tiers so the unverified path and its
-    /// interstitial can be exercised on a simulator whose Colibri or
-    /// Myotis would otherwise verify every mainnet read.
-    private static var debugForceDirect: Bool {
-        #if DEBUG
-        return ProcessInfo.processInfo.environment["FREEDOM_DEBUG_ONCHAIN_DIRECT"] == "1"
-        #else
-        return false
-        #endif
+private extension OnchainAppError {
+    init(_ failure: ChainFailure) {
+        self = if failure.isTooLarge {
+            .tooLarge
+        } else if failure.isNoPage || failure.code == 3 {
+            // The contract refuses, if whoever said so last is right.
+            .notAnApp(detail: failure.message)
+        } else if failure.isTimeout {
+            .timedOut
+        } else {
+            .unreachable
+        }
     }
 }
 

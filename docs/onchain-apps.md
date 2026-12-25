@@ -20,7 +20,7 @@ The wallet permission key is desktop's `getPermissionKey` byte for byte: `web3:/
 ```
 BrowserURL.parse("web3://…")            → .onchain(app, path)
 BrowserTab.navigate(.onchain)
- → OnchainAppLoader.load(app)           html() through the chain-data router (docs/chain-data-router.md) with the app's origin, keeping provenance
+ → OnchainAppLoader.load(app)           html() through freedom-core (docs/chain-data.md) with the app's origin, keeping provenance
  → verified / user's endpoint → stage + load canonical URL
  → unverified          → Gate.unverifiedOnchain(document)  (ENSInterstitial)
         Continue once  → OnchainApprovals.approve(hash) → stage + load the same bytes
@@ -28,19 +28,17 @@ BrowserTab.navigate(.onchain)
  → Web3SchemeHandler serves the staged document to WebKit
 ```
 
-`OnchainAppLoader` (`Onchain/OnchainAppLoader.swift`) asks `ChainDataRouter` for one `eth_call` with the app's permission key as routing context, so the fetch gets the interactive budget a page read gets and the answer's provenance comes back with it: Myotis, Colibri and an agreeing RPC quorum label the document verified; the user's own endpoint labels it `userConfigured`; a public endpoint labels it unverified and names the endpoint; endpoints that disagreed travel with the answer as dissent. A revert on any tier is the contract's answer ("not an ERC-8244 app"). The decoded document is capped at 8 MiB, checked on the encoded size before decoding; the whole load has a 30 s budget. An unregistered chain fails with a pointer to the wallet's network list.
+`OnchainAppLoader` (`Onchain/OnchainAppLoader.swift`) asks freedom-core for the document (`chain.html`) in the app's name, so the fetch is treated as a page's read. The core makes the call, decodes the answer, hashes the page and says how far it can be trusted: Myotis or an agreeing RPC quorum make it verified, the user's own endpoint `userConfigured`, and a single public endpoint unverified, with the endpoint's name. Endpoints that disagreed are named too. Colibri isn't asked, as it runs no contract calls. A revert that is proven, or that the quorum agrees on, is the contract's answer ("not an ERC-8244 app"). One server's revert is that server's word, and the next is asked. The decoded document may have 8 MiB, and the whole load 30 s. An unregistered chain fails with a pointer to the wallet's network list.
 
 ## Gate
 
 Desktop PR #232's boundary, without its token machinery:
 
-- **verified** (Myotis, Colibri, RPC quorum) and **user-configured** (the user's own endpoint): loads directly.
+- **verified** (Myotis, RPC quorum) and **user-configured** (the user's own endpoint): loads directly.
 - **conflict** (endpoints disagreed, nothing verified settled it): hard-blocked, "Try again" re-fetches through the ladder, no Continue.
 - **unverified** (one public endpoint): held at the interstitial showing network, chain, contract, endpoint and the document's keccak hash. "Continue once" runs exactly the bytes already fetched and remembers chain + contract + hash for the process lifetime (`OnchainApprovals`, bounded, never persisted). Changed bytes warn again.
 
 There is no token, header or interstitial page in the web content because the scheme handler never fetches: the only way bytes reach WebKit under a `web3:` origin is `BrowserTab` staging them after fetching and gating. A hostile page that fetches or frames `web3://…` gets a 403 (the request's main document is not the app), so there is nothing to replay and nothing to pre-approve. Documents that fall out of the per-tab staging window (8 apps) come back through the tab on the next navigation, which fetches and gates again.
-
-Known differences from desktop: iOS has no generic `eth_call` quorum, so desktop's "RPC servers disagreed" hard-block state cannot arise, and every direct-RPC answer is unverified (iOS does not track which endpoints the user added, so desktop's "user-configured RPC passes" carve-out is not applied).
 
 ## Response policy
 
@@ -56,18 +54,18 @@ The app gets the normal EIP-1193 / EIP-6963 provider. `OnchainChainPin`, shared 
 
 ## Chrome
 
-The trust shield reuses the ENS trust vocabulary (`ENSTrust`): verified via Myotis or Colibri, unverified via a named endpoint. Its sheet adds an "Onchain app" section with network, contract, loaded-from and HTML hash. While fetching, the loading pill reads "Fetching app 0x0000…56c6 from chain…". Pull-to-refresh re-fetches `html()` so a redeployed contract is picked up and, if unverified, re-gated.
+The trust shield reuses the ENS trust vocabulary (`ENSTrust`): verified via Myotis or an RPC quorum, unverified via a named endpoint. Its sheet adds an "Onchain app" section with network, contract, loaded-from and HTML hash. While fetching, the loading pill reads "Fetching app 0x0000…56c6 from chain…". Pull-to-refresh re-fetches `html()` so a redeployed contract is picked up and, if unverified, re-gated.
 
 ## Scope
 
-Direct contracts exposing `html()` only. Upgrade registries and resolver discovery, optional in the ERC, are not inferred (desktop parity). Runtime provenance (an app whose code was verified but whose later reads came from an unverified RPC) is not tracked yet on either platform. The app's own reads go through the same router with the app's origin; a source that cannot keep up with the app's call shape is cooled down per route without reordering the chain's policy (`docs/chain-data-router.md`).
+Direct contracts exposing `html()` only. Upgrade registries and resolver discovery, optional in the ERC, are not inferred (desktop parity). Runtime provenance (an app whose code was verified but whose later reads came from an unverified RPC) is not tracked yet on either platform. The app's own reads go the same way with the app's origin. A source that can't keep up with them is passed over for a while (`docs/chain-data.md`).
 
 ## File map
 
 ```
 Freedom/Freedom/Onchain/
-├── OnchainApp.swift            — OnchainAppRef (URL forms, permission key, html() decode), provenance, document, errors
-├── OnchainAppLoader.swift      — html() through the chain-data router, OnchainApprovals, OnchainChainPin
+├── OnchainApp.swift            — OnchainAppRef (URL forms, permission key), provenance, document, errors
+├── OnchainAppLoader.swift      — html() through freedom-core, OnchainApprovals, OnchainChainPin
 └── Web3SchemeHandler.swift     — staged-document handler + response policy
 
 Freedom/Freedom/

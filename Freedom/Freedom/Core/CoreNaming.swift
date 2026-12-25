@@ -24,12 +24,6 @@ nonisolated struct NamingConfiguration: Encodable, Equatable, Sendable {
     /// itself, but an answer that came through one mustn't outlast the
     /// user's choice.
     let asksGateways: Bool
-
-    /// The engine takes no more.
-    static let maxEndpoints = 64
-
-    /// The servers behind its references, by what they are for.
-    typealias Servers = [CoreEndpoints.Purpose: [URL]]
 }
 
 /// Name lookups through the engine. It is told what has changed before it is
@@ -63,7 +57,7 @@ final class CoreNaming {
     /// Whether the light client can prove a call now, and may.
     nonisolated struct Availability: Encodable, Equatable, Sendable { let ready, enabled: Bool }
 
-    typealias Configure = @MainActor (CoreEndpoints) -> (NamingConfiguration, NamingConfiguration.Servers)
+    typealias Configure = @MainActor (CoreEndpoints) -> (NamingConfiguration, [CoreEndpoints.Server])
 
     private let runtime: CoreRuntime
     let configure: Configure
@@ -138,7 +132,7 @@ final class CoreNaming {
                 told.asksGateways = configuration.asksGateways
                 // From here on it isn't sure what the engine knows.
                 told.configuration = nil
-                for (purpose, urls) in servers { endpoints.allow(urls, for: purpose) }
+                endpoints.allowForNames(servers)
                 do {
                     endpoints.adopt(try await session.request(
                         "naming.configure", ConfigureParams(configuration, reset: reset), as: .shell, deadline: .immediate
@@ -218,13 +212,7 @@ final class CoreNaming {
             try Task.checkCancellation()
             guard ContinuousClock.now < end else { throw CoreTimeout() }
             guard run.endpoints.generations.isNewer(than: basis?.generations(for: system)) else {
-                let endpoints = run.endpoints
-                return Answer(result: try result.get()) { server in
-                    switch server {
-                    case .reference(let reference): endpoints.host(reference)
-                    case .label(let label): label
-                    }
-                }
+                return Answer(result: try result.get(), host: run.endpoints.host)
             }
             attempts = max(attempts + 1, basis?.attempts ?? 0)
             guard attempts < Self.maxAttempts else { throw Failure.keptChanging }

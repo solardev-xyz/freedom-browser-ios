@@ -1,6 +1,6 @@
 import Foundation
 
-/// A tier the chain-data router can ask for chain state, in the order
+/// A tier that can be asked for chain state, in the order
 /// the chain's policy lists them. Raw values are the persisted form and
 /// match desktop's `access.readOrder` entries (`chains.json`).
 enum ChainSource: String, CaseIterable, Codable, Sendable, Identifiable {
@@ -141,41 +141,4 @@ struct ChainAccessPolicy: Codable, Equatable, Sendable {
         }
         return out.isEmpty ? [.direct] : out
     }
-}
-
-/// Who is asking. A page-driven read (the dapp bridge, the onchain-app
-/// loader) supplies the page's permission key; wallet-internal reads
-/// leave it nil. Only page-driven reads trade verification for
-/// interactive latency in the router's adaptive layer.
-struct RoutingContext: Equatable, Sendable {
-    /// Canonical permission key of the page, or nil for the wallet.
-    let origin: String?
-
-    static let wallet = RoutingContext(origin: nil)
-
-    /// Desktop's `normalizeRoutingOrigin`: trimmed, non-empty, at most
-    /// 2048 characters, no control characters — otherwise the read is
-    /// treated as wallet-internal. Case is preserved (CIDv0 keys are
-    /// case-sensitive).
-    init(origin: String?) {
-        guard let raw = origin?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty, raw.count <= 2_048,
-              !raw.unicodeScalars.contains(where: { $0.value <= 31 || $0.value == 127 }) else {
-            self.origin = nil
-            return
-        }
-        self.origin = raw
-    }
-
-    var isInteractive: Bool { origin != nil }
-}
-
-/// A chain read with its provenance: the JSON value the caller asked
-/// for, the tier that produced it and the evidence behind it.
-struct ChainDataResult: @unchecked Sendable {
-    /// JSON-RPC `result` as a Foundation JSON value (`NSNull` for a
-    /// well-defined null).
-    let result: Any
-    let trust: ENSTrust
-    let source: ChainSource
 }

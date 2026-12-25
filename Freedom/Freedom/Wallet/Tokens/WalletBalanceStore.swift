@@ -34,8 +34,8 @@ final class WalletBalanceStore {
         self.now = now
     }
 
-    convenience init(registry: ChainRegistry) {
-        let fetcher = TokenBalanceFetcher(walletRPC: registry.walletRPC)
+    convenience init(rpc: WalletRPC) {
+        let fetcher = TokenBalanceFetcher(rpc: rpc)
         self.init(fetch: { holder, chain, tokens in await fetcher.fetch(holder: holder, chain: chain, tokens: tokens) })
     }
 

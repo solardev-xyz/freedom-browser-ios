@@ -45,6 +45,17 @@ final class CoreRuntime {
         }
     }
 
+    /// The app's own. A process has room for one engine, and in the one that
+    /// runs the tests it is theirs.
+    static func ofTheApp(_ shell: CoreShell) -> CoreRuntime {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return CoreRuntime { _ in throw CoreEnd.failed }
+        }
+        #endif
+        return CoreRuntime(shell: shell)
+    }
+
     /// The engine that runs, or a new one.
     func run() async throws -> Run {
         while let current {

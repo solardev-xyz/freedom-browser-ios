@@ -3,6 +3,7 @@ import Foundation
 import MyotisKit
 import SwiftData
 import UIKit
+import web3
 import WebKit
 @testable import Freedom
 
@@ -15,71 +16,64 @@ func inMemoryContainer(for models: any PersistentModel.Type...) throws -> ModelC
     return try ModelContainer(for: Schema(models), configurations: config)
 }
 
-/// Builds a mainnet `EthereumRPCPool` whose URL source reads from
-/// `settings.ensPublicRpcProviders` — the pre-WP3 test convenience,
-/// preserved for tests that don't need a full `ChainStore` and just
-/// want a settings-driven mainnet pool.
-@MainActor
-func mainnetPool(
-    settings: SettingsStore,
-    clock: @escaping () -> Date = Date.init
-) -> EthereumRPCPool {
-    EthereumRPCPool(
-        chainID: Chain.mainnetID,
-        urlSource: { settings.ensPublicRpcProviders },
-        clock: clock
-    )
-}
-
-/// One-stop bundle that mirrors prod's chain stack — in-memory
-/// `ChainStore` seeded with mainnet + Gnosis, mainnet pool sourcing
-/// URLs from the store, and a registry holding both. Hold a single
-/// reference on the test class so the `ModelContainer` outlives every
-/// fetch the test triggers.
+/// The app's chains, and a wallet on them that reaches no network: a test
+/// scripts what `chains` answers. Hold it on the test class, so the container
+/// outlives every fetch.
 @MainActor
 final class ChainStackBundle {
     let container: ModelContainer
     let settings: SettingsStore
     let chainStore: ChainStore
-    let mainnetPool: EthereumRPCPool
-    let registry: ChainRegistry
+    let chains = FakeChains()
+    let light = ScriptedLightClient()
+    private(set) lazy var rpc = WalletRPC(chains: chains)
 
-    /// `quorum: false` (the default) pins the seeded chains to the
-    /// single-shot ladder (Myotis → Colibri → direct): the wallet, bridge
-    /// and transaction suites script one endpoint at a time and are not
-    /// about the M-of-K tier. The chain-data router suites set their own
-    /// policies per test.
-    init(
-        settings: SettingsStore? = nil,
-        clock: @escaping () -> Date = Date.init,
-        orderer: @escaping ([URL]) -> [URL] = { $0.shuffled() },
-        quorum: Bool = false
-    ) throws {
-        // Per-bundle UserDefaults suite by default — keeps the chain
-        // store's migration markers and provider lists isolated from
-        // `UserDefaults.standard`, which is shared across the test process.
-        let s = settings ?? SettingsStore(
-            defaults: UserDefaults(suiteName: "ChainStack-\(UUID().uuidString)")!
-        )
-        self.settings = s
+    init(settings: SettingsStore? = nil) throws {
+        // A suite of its own: `UserDefaults.standard` is shared across the
+        // test process.
+        let settings = settings ?? SettingsStore(defaults: UserDefaults(suiteName: "ChainStack-\(UUID().uuidString)")!)
+        self.settings = settings
         container = try inMemoryContainer(for: ChainRecord.self)
-        chainStore = ChainStore(context: container.mainContext, settings: s)
-        let store = chainStore
-        mainnetPool = EthereumRPCPool(
-            chainID: Chain.mainnetID,
-            urlSource: { store.rpcURLs(forChainID: Chain.mainnetID) },
-            clock: clock,
-            orderer: orderer
-        )
-        registry = ChainRegistry(chainStore: store, mainnetPool: mainnetPool, poolOrderer: orderer)
-        if !quorum {
-            for chain in store.allChains() {
-                var policy = ChainAccessPolicy.default(forChainID: chain.id)
-                policy.readOrder.removeAll { $0 == .quorum }
-                registry.policyOverrides[chain.id] = policy
-            }
-        }
+        chainStore = ChainStore(context: container.mainContext, settings: settings)
     }
+}
+
+/// Chain data as a test makes it up.
+@MainActor
+final class FakeChains: ChainAccess {
+    /// By method, one after the other. The last one stays.
+    var answers: [String: [JSONValue]] = [:]
+    var failures: [String: ChainFailure] = [:]
+    var fee: Result<ChainFees, ChainFailure> = .failure(ChainFailure(message: "no fees"))
+    var page: Result<ChainDocument, ChainFailure> = .failure(ChainFailure(message: "no page"))
+    /// What becomes of a transaction.
+    var sending: Result<Bool, ChainFailure> = .success(true)
+    var whenSending: (() async -> Void)?
+    private(set) var asked: [ChainAsk] = []
+    private(set) var sent: [String] = []
+
+    func send(_ transaction: String, chainID _: Int) async throws -> SentTransaction {
+        sent.append(transaction)
+        await whenSending?()
+        return SentTransaction(
+            hash: transaction.web3.hexData!.web3.keccak256.web3.hexString, isCertain: try sending.get()
+        )
+    }
+
+    func sendAgain(_ transaction: String, chainID: Int) async throws -> SentTransaction {
+        try await send(transaction, chainID: chainID)
+    }
+
+    func read(_ ask: ChainAsk) async throws -> ChainAnswer {
+        asked.append(ask)
+        if let failure = failures[ask.method] { throw failure }
+        guard let answer = answers[ask.method]?.first else { throw ChainFailure(message: "nobody answers \(ask.method)") }
+        if answers[ask.method]!.count > 1 { answers[ask.method]!.removeFirst() }
+        return ChainAnswer(json: try JSONEncoder().encode(answer), source: .quorum, isVerified: true)
+    }
+
+    func fees(chainID _: Int) async throws -> ChainFees { try fee.get() }
+    func document(of _: OnchainAppRef) async throws -> ChainDocument { try page.get() }
 }
 
 /// Standard hardhat / anvil test mnemonic. Account 0 derives to
@@ -104,11 +98,11 @@ func makeWalletServices(
     let autoApproveContainer = try inMemoryContainer(for: AutoApproveRule.self)
     let services = WalletServices(
         vault: vault,
-        chainRegistry: bundle.registry,
+        rpc: bundle.rpc,
         chainStore: bundle.chainStore,
         permissionStore: PermissionStore(context: permissionContainer.mainContext),
         autoApproveStore: AutoApproveStore(context: autoApproveContainer.mainContext),
-        transactionService: TransactionService(vault: vault, registry: bundle.registry),
+        transactionService: TransactionService(vault: vault, rpc: bundle.rpc),
         nameResolver: nameResolver(bundle)
     )
     return (services, [permissionContainer, autoApproveContainer])
@@ -123,34 +117,9 @@ func nameResolver(_ bundle: ChainStackBundle) -> NameResolver {
     )
 }
 
-final class MutableClock {
-    var now: Date
-    init(now: Date) { self.now = now }
-    func advance(by interval: TimeInterval) { now.addTimeInterval(interval) }
-}
-
 actor ActorCallTracker {
     private(set) var value: Int = 0
     func increment() { value += 1 }
-}
-
-/// JSON-RPC `result` envelope wrapper used across the wallet/router/tx
-/// test suites. Force-tries — encoding failures should fail the test, not
-/// be silently swallowed.
-func rpcResult(_ value: Any) throws -> Data {
-    try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1, "result": value])
-}
-
-/// JSON-RPC `error` envelope wrapper. `dataHex` non-nil → EIP-474
-/// execution-revert shape (the `error.data` field is what the wallet
-/// uses to discriminate deterministic protocol answers from provider
-/// quirks).
-func rpcError(code: Int, message: String, dataHex: String? = nil) throws -> Data {
-    var error: [String: Any] = ["code": code, "message": message]
-    if let dataHex { error["data"] = dataHex }
-    return try JSONSerialization.data(withJSONObject: [
-        "jsonrpc": "2.0", "id": 1, "error": error,
-    ])
 }
 
 /// Stubs for `VaultCrypto`'s biometric gate. Real `LAContext` would hang
@@ -189,8 +158,7 @@ func attachToKeyWindow(_ webView: WKWebView) {
         .addSubview(webView)
 }
 
-/// Trust objects the way the chain-data router mints them, for tests
-/// that need a provenance without running the router.
+/// Trust as freedom-core gives it to chain data, for tests that need some.
 enum TestTrust {
     static func verified(_ method: ENSResolutionMethod = .myotis, label: String = "myotis") -> ENSTrust {
         ENSTrust(
@@ -200,6 +168,9 @@ enum TestTrust {
     }
 
     static func direct(host: String = "a.example") -> ENSTrust {
-        ChainDataRouter.directTrust(endpoint: URL(string: "https://\(host)")!, userConfigured: false)
+        ENSTrust(
+            level: .unverified, method: .direct, block: nil,
+            agreed: [host], dissented: [], queried: [host], k: 1, m: 1
+        )
     }
 }

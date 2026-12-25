@@ -5,11 +5,17 @@ import Foundation
 /// is in use.
 nonisolated final class StubHTTP: URLProtocol, @unchecked Sendable {
     struct Answer: Sendable {
-        var status = 200
+        /// Nil: it breaks off before it says anything.
+        var status: Int? = 200
+        var breaksOff: URLError.Code?
         var headers: [String: String] = [:]
         var chunks: [Data] = []
 
-        init(_ status: Int = 200, _ body: String = "", headers: [String: String] = [:]) {
+        /// Without a type the system holds an answer back until it has seen
+        /// enough of it to guess one.
+        init(
+            _ status: Int = 200, _ body: String = "", headers: [String: String] = ["Content-Type": "application/json"]
+        ) {
             (self.status, self.headers, chunks) = (status, headers, [Data(body.utf8)])
         }
     }
@@ -39,12 +45,18 @@ nonisolated final class StubHTTP: URLProtocol, @unchecked Sendable {
                 client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
                 return
             }
-            let response = HTTPURLResponse(
-                url: request.url!, statusCode: answer.status, httpVersion: nil, headerFields: answer.headers
-            )!
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            for chunk in answer.chunks { client?.urlProtocol(self, didLoad: chunk) }
-            client?.urlProtocolDidFinishLoading(self)
+            if let status = answer.status {
+                let response = HTTPURLResponse(
+                    url: request.url!, statusCode: status, httpVersion: nil, headerFields: answer.headers
+                )!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                for chunk in answer.chunks { client?.urlProtocol(self, didLoad: chunk) }
+            }
+            if let code = answer.breaksOff {
+                client?.urlProtocol(self, didFailWithError: URLError(code))
+            } else {
+                client?.urlProtocolDidFinishLoading(self)
+            }
         }
     }
 

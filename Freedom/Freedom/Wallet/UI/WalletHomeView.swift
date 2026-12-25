@@ -6,7 +6,6 @@ import web3
 @MainActor
 struct WalletHomeView: View {
     @Environment(Vault.self) private var vault
-    @Environment(ChainRegistry.self) private var chains
     @Environment(ChainStore.self) private var chainStore
     @Environment(PermissionStore.self) private var permissions
     @Environment(TabStore.self) private var tabStore

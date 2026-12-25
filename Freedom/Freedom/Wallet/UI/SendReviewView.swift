@@ -28,7 +28,10 @@ struct SendReviewView: View {
 
         enum Outcome {
             case pending
+            /// Nobody can say whether it was sent.
+            case uncertain
             case confirmed(block: Int)
+            case reverted
             case timedOut
         }
     }
@@ -38,12 +41,18 @@ struct SendReviewView: View {
             VStack(alignment: .leading, spacing: 20) {
                 switch stage {
                 case .form(let isBroadcasting):
+                    if !isBroadcasting, txService.hasUnresolved(from: quote.from, on: chain) { UncertainTransactionNote() }
                     details
                     PrimaryActionButton(
                         title: "Confirm send",
                         busyTitle: "Broadcasting…",
                         isWorking: isBroadcasting,
-                        action: { Task { await broadcast() } }
+                        action: {
+                            // A second tap can come before the button is off.
+                            guard case .form(isBroadcasting: false) = stage else { return }
+                            stage = .form(isBroadcasting: true)
+                            Task { await broadcast() }
+                        }
                     )
                 case .inFlight(let hash, let outcome):
                     statusBanner(outcome: outcome)
@@ -148,6 +157,15 @@ struct SendReviewView: View {
             case .pending:
                 ProgressView().controlSize(.large)
                 Text("Pending").font(.title2.weight(.semibold))
+            case .uncertain:
+                Image(systemName: "questionmark.circle.fill")
+                    .font(.largeTitle)
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Maybe sent").font(.title2.weight(.semibold))
+                    Text("It isn't certain whether the transaction was sent. It may still go through: check the explorer before you send again.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             case .confirmed(let block):
                 Image(systemName: "checkmark.seal.fill")
                     .font(.largeTitle)
@@ -155,6 +173,15 @@ struct SendReviewView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Confirmed").font(.title2.weight(.semibold))
                     Text("At block \(block)").font(.caption).foregroundStyle(.secondary)
+                }
+            case .reverted:
+                Image(systemName: "xmark.octagon.fill")
+                    .font(.largeTitle)
+                    .foregroundStyle(.red)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Failed").font(.title2.weight(.semibold))
+                    Text("It is in a block, but nothing was transferred.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             case .timedOut:
                 Image(systemName: "clock.fill")
@@ -199,12 +226,11 @@ struct SendReviewView: View {
     // MARK: - Actions
 
     private func broadcast() async {
-        stage = .form(isBroadcasting: true)
         do {
             let txParams = try TransactionService.buildSend(
                 token: token, recipient: recipient, amount: amount
             )
-            let hash = try await txService.send(
+            let sent = try await txService.send(
                 to: txParams.to,
                 valueWei: txParams.value,
                 data: txParams.data,
@@ -216,21 +242,23 @@ struct SendReviewView: View {
                     assetDecimals: token.decimals, amount: amount
                 )
             )
-            stage = .inFlight(hash: hash, outcome: .pending)
-            confirmationTask = Task { await awaitConfirmation(hash: hash) }
+            stage = .inFlight(hash: sent.hash, outcome: sent.isCertain ? .pending : .uncertain)
+            confirmationTask = Task { await awaitConfirmation(of: sent) }
         } catch {
             stage = .failed(message: error.localizedDescription)
         }
     }
 
-    private func awaitConfirmation(hash: String) async {
+    private func awaitConfirmation(of sent: SentTransaction) async {
+        let outcome: Stage.Outcome
         do {
-            let block = try await txService.awaitConfirmation(hash: hash, on: chain)
-            if Task.isCancelled { return }
-            stage = .inFlight(hash: hash, outcome: .confirmed(block: block))
+            outcome = .confirmed(block: try await txService.awaitConfirmation(hash: sent.hash, on: chain))
+        } catch TransactionService.Error.transactionReverted {
+            outcome = .reverted
         } catch {
-            if Task.isCancelled { return }
-            stage = .inFlight(hash: hash, outcome: .timedOut)
+            outcome = sent.isCertain ? .timedOut : .uncertain
         }
+        if Task.isCancelled { return }
+        stage = .inFlight(hash: sent.hash, outcome: outcome)
     }
 }

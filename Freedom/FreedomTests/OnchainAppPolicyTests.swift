@@ -26,7 +26,7 @@ final class OnchainAppPolicyTests: XCTestCase {
         let document = OnchainAppDocument(
             html: html,
             provenance: OnchainAppProvenance(
-                app: app, networkName: "Ethereum", htmlHash: OnchainAppRef.htmlHash(html),
+                app: app, networkName: "Ethereum", htmlHash: "0xc5d2", standing: .trusted,
                 trust: TestTrust.verified()
             )
         )

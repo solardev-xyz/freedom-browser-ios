@@ -42,8 +42,6 @@ final class AntSentTransactions {
     static let countFloorLifetime: TimeInterval = 120
     static let remembered = 32
 
-    private static let batchCreated = Data("BatchCreated(bytes32,uint256,uint256,address,uint8,uint8,bool)".utf8).web3.keccak256.web3.hexString
-
     private(set) var sent: [Sent] = []
     private var address: String?
     /// By sender: the number after its last mined transaction.
@@ -80,10 +78,9 @@ final class AntSentTransactions {
         sent[index].refused = refused
     }
 
-    func noteReceipt(_ receipt: Any, for hash: String) {
-        guard let receipt = receipt as? [String: Any],
-              (receipt["transactionHash"] as? String)?.lowercased() == hash.lowercased(),
-              let status = receipt["status"] as? String, ["0x0", "0x1"].contains(status),
+    func noteReceipt(_ receipt: JSONValue?, for hash: String) {
+        guard let receipt, receipt["transactionHash"]?.string?.lowercased() == hash.lowercased(),
+              let status = receipt["status"]?.string, ["0x0", "0x1"].contains(status),
               let index = sent.firstIndex(where: { $0.hash == hash.lowercased() }), sent[index].succeeded == nil else { return }
         sent[index].succeeded = status == "0x1"
         sent[index].batchID = Self.createdBatch(receipt)
@@ -94,12 +91,12 @@ final class AntSentTransactions {
 
     /// The batch id in a `createBatch` receipt: the first indexed value of
     /// the postage contract's `BatchCreated`.
-    private static func createdBatch(_ receipt: [String: Any]) -> String? {
-        for case let entry as [String: Any] in receipt["logs"] as? [Any] ?? [] {
-            guard (entry["address"] as? String)?.lowercased() == SwarmStorage.postageStamp.lowercased(),
-                  let topics = entry["topics"] as? [String], topics.count > 1,
-                  topics[0].lowercased() == batchCreated else { continue }
-            return topics[1].lowercased()
+    private static func createdBatch(_ receipt: JSONValue) -> String? {
+        guard case .array(let logs)? = receipt["logs"] else { return nil }
+        for log in logs where log["address"]?.string?.lowercased() == PostageContract.address {
+            guard case .array(let topics)? = log["topics"], topics.count > 1,
+                  topics[0].string?.lowercased() == PostageContract.batchCreated else { continue }
+            return topics[1].string?.lowercased()
         }
         return nil
     }
@@ -130,6 +127,18 @@ final class AntSentTransactions {
     }
 
     func elapsed(since date: Date) -> TimeInterval { now().timeIntervalSince(date) }
+}
+
+/// Swarm's postage contract on Gnosis, where the node buys storage.
+enum PostageContract {
+    static let address = "0x45a1502382541cd610cc9068e88727426b696293"
+    static let createBatch = selector("createBatch(address,uint256,uint8,uint8,bytes32,bool)")
+    static let topUp = selector("topUp(bytes32,uint256)")
+    static let batchCreated = hash("BatchCreated(bytes32,uint256,uint256,address,uint8,uint8,bool)")
+
+    private static func hash(_ signature: String) -> String { Data(signature.utf8).web3.keccak256.web3.hexString }
+    /// A function's first four bytes, as hex.
+    private static func selector(_ signature: String) -> String { String(hash(signature).dropFirst(2).prefix(8)) }
 }
 
 /// What became of a storage purchase the node reported as failed.

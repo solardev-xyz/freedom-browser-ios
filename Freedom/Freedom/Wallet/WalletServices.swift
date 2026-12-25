@@ -8,7 +8,7 @@ import Foundation
 @MainActor
 struct WalletServices {
     let vault: Vault
-    let chainRegistry: ChainRegistry
+    let rpc: WalletRPC
     let chainStore: ChainStore
     let permissionStore: PermissionStore
     let autoApproveStore: AutoApproveStore

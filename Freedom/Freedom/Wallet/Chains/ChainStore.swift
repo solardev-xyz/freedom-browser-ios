@@ -47,19 +47,10 @@ final class ChainStore {
         return record(id: id).flatMap(chain(from:))
     }
 
-    /// Raw RPC URL strings for a chain. The `EthereumRPCPool` closes over
-    /// this so its URL source moves with user edits to the record.
+    /// The chain's servers, in the user's order.
     func rpcURLs(forChainID id: Int) -> [String] {
         _ = version
         return record(id: id)?.rpcURLs ?? []
-    }
-
-    /// True for an RPC URL the user added themselves, as opposed to one
-    /// the chain shipped with (its `defaultRPCURLs` snapshot).
-    func isUserAddedRPCURL(_ url: String, chainID id: Int) -> Bool {
-        let key = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !key.isEmpty, rpcURLs(forChainID: id).contains(where: { $0.lowercased() == key }) else { return false }
-        return !defaultRPCURLs(forChainID: id).contains { $0.lowercased() == key }
     }
 
     /// The RPC URLs a chain shipped with. Built-ins: the current seed;
@@ -69,9 +60,10 @@ final class ChainStore {
         return record(id: id)?.defaultRPCURLs ?? []
     }
 
-    /// The user's own endpoints for a chain, in list order.
+    /// The servers the user added to a chain, in list order.
     func userAddedRPCURLs(forChainID id: Int) -> [String] {
-        rpcURLs(forChainID: id).filter { isUserAddedRPCURL($0, chainID: id) }
+        let shipped = Set(defaultRPCURLs(forChainID: id).map { $0.lowercased() })
+        return rpcURLs(forChainID: id).filter { !shipped.contains($0.lowercased()) }
     }
 
     // MARK: - Routing policy
@@ -79,7 +71,7 @@ final class ChainStore {
     /// The chain-data routing policy for a chain. Orders come from the
     /// record (empty = desktop default). Mainnet's quorum, prover and ZK
     /// settings are the ENS keys in `SettingsStore` — one source of
-    /// truth shared by name resolution and the chain-data router — and
+    /// truth shared by name resolution and chain data — and
     /// the record fields hold them for every other chain.
     func policy(forChainID id: Int) -> ChainAccessPolicy {
         _ = version
@@ -216,7 +208,7 @@ final class ChainStore {
 
         context.insert(seedRecord(
             template: .gnosis,
-            rpcURLs: ChainRegistry.gnosisURLs.map(\.absoluteString),
+            rpcURLs: Self.gnosisURLs,
             sortOrder: 0
         ))
         context.insert(seedRecord(
@@ -254,11 +246,33 @@ final class ChainStore {
         return record
     }
 
+    /// Gnosis's servers. Refreshed 2026-09-18 against live probes (Ankr now
+    /// needs a key, Blast API shut down). One endpoint per backend, since two
+    /// fronts of the same one would agree with themselves:
+    /// `rpc.gnosis.gateway.fm` was dropped on 2026-10-04 because it is the same
+    /// Tenderly account as `rpc.gnosischain.com` (same `x-tdly-*` rate-limit
+    /// bucket); desktop dropped it too (freedom-browser #491).
+    static let gnosisURLs = [
+        "https://rpc.gnosischain.com",
+        "https://gnosis-rpc.publicnode.com",
+        "https://gnosis.drpc.org",
+    ]
+
+    /// Every Gnosis seed that ever shipped (see `legacyPublicRpcProviders`).
+    private static let legacyGnosisURLs: Set<String> = [
+        "https://rpc.gnosischain.com",
+        "https://rpc.ankr.com/gnosis",
+        "https://gnosis-mainnet.public.blastapi.io",
+        "https://gnosis-rpc.publicnode.com",
+        "https://gnosis.drpc.org",
+        "https://rpc.gnosis.gateway.fm",
+    ]
+
     /// The current shipped list for a built-in chain.
     static func seedURLs(forChainID id: Int) -> [String]? {
         switch id {
         case Chain.mainnetID: return SettingsStore.defaultPublicRpcProviders
-        case Chain.gnosisID: return ChainRegistry.gnosisURLs.map(\.absoluteString)
+        case Chain.gnosisID: return gnosisURLs
         default: return nil
         }
     }
@@ -269,7 +283,7 @@ final class ChainStore {
         let everShipped: Set<String>
         switch id {
         case Chain.mainnetID: everShipped = SettingsStore.legacyPublicRpcProviders
-        case Chain.gnosisID: everShipped = ChainRegistry.legacyGnosisURLs
+        case Chain.gnosisID: everShipped = legacyGnosisURLs
         default: everShipped = []
         }
         return Set(everShipped.map { $0.lowercased() }).subtracting(current)

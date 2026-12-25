@@ -162,9 +162,27 @@ public actor CoreSession {
         as caller: CoreCaller = .chrome,
         deadline: CoreDeadline
     ) async throws -> Result {
+        try await ask(method, params, caller, deadline) { try $0.value() }
+    }
+
+    /// The same, for an answer with JSON in it that is handed on as the
+    /// engine wrote it.
+    public nonisolated func members(
+        _ method: String,
+        _ params: some Encodable & Sendable = Nothing(),
+        as caller: CoreCaller = .chrome,
+        deadline: CoreDeadline
+    ) async throws -> CoreMembers {
+        try await ask(method, params, caller, deadline) { try $0.members() }
+    }
+
+    private nonisolated func ask<Result>(
+        _ method: String, _ params: some Encodable & Sendable, _ caller: CoreCaller, _ deadline: CoreDeadline,
+        _ read: (CoreOutcome) throws -> Result
+    ) async throws -> Result {
         let outcome = try await exchange(method, params, caller, deadline)
         do {
-            return try outcome.value()
+            return try read(outcome)
         } catch let error as CoreError where error.code == "cancelled" && Task.isCancelled {
             throw CancellationError()
         }

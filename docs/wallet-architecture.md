@@ -31,7 +31,7 @@ We guard against:
 - **Permission rotation attacks**: permissions bind to the address-bar identity (e.g. `ens://foo.eth`), not to the currently-loaded resolved URL (`bzz://<hash>`), so a content-hash rotation doesn't silently transfer grants to new content — the user's ENS authorization still describes *which name* they trusted, not which hash happened to resolve at grant time.
 - **Key exfiltration via memory dump**: raw private keys never sit in memory longer than a single signing operation. Seed is encrypted at rest behind a biometric-gated Keychain ACL (iCloud-synced) or, on opt-in, a Secure-Enclave-wrapped DEK; the decrypted seed is zeroed after lock or idle timeout.
 - **Phishing via visual confusion**: approval sheets display the origin prominently, render typed-data human-readably (domain/primaryType/fields), and decode common tx intents (transfer/approve/etc.) when selector is known.
-- **Dapp-crafted RPC spoofing**: every wallet RPC (`eth_call`, `eth_getBalance`, `eth_estimateGas`, `eth_feeHistory`, `eth_getTransactionCount`, `eth_sendRawTransaction`) goes through our `EthereumRPCPool` — the same provider list ENS uses, with the same quarantine state — **not** a dapp-supplied URL. The dapp never gets to pick which RPC we talk to.
+- **Dapp-crafted RPC spoofing**: every wallet RPC (`eth_call`, `eth_getBalance`, `eth_estimateGas`, `eth_feeHistory`, `eth_getTransactionCount`, `eth_sendRawTransaction`) goes to the servers in the chain's settings, through freedom-core ([chain-data.md](chain-data.md)) — **not** to a dapp-supplied URL. The dapp never gets to pick which RPC we talk to.
 - **iOS state-restoration leaks**: the approval sheet and any pending-tx scratch state are excluded from NSUserActivity restoration payloads.
 
 Out of scope:
@@ -74,12 +74,12 @@ Wallet/
 │   └── Data+SecureRandom.swift      ✅ SecRandomCopyBytes helper
 ├── Chains/
 │   ├── Chain.swift                  ✅ id, name, explorer, native symbol, poll interval
-│   └── ChainRegistry.swift          ✅ Gnosis/Mainnet, fixed set (§6.4)
+│   └── ChainStore.swift             ✅ the chains and their settings (§6.4)
 ├── RPC/
-│   └── WalletRPC.swift              ✅ single-shot-with-fallback + callOptional
+│   └── WalletRPC.swift              ✅ typed reads, over freedom-core
 ├── Transactions/                    ✅ WP6
 │   ├── TransactionService.swift     ✅ @Observable orchestrator
-│   ├── NonceTracker.swift           ✅ per-(account,chain) optimistic cache
+│   ├── NonceTracker.swift           ✅ the nonces in use, per account and chain
 │   ├── GasOracle.swift              ✅ eth_gasPrice + base-fee floor (EIP-1559 ⇒ M5.7)
 │   └── HDKeyStorage.swift           ✅ web3.swift signing adapter
 ├── Hex.swift                        ✅ shared 0x-hex parser
@@ -119,7 +119,7 @@ Wallet/
 
 Shipping note: the standalone `Signing/Signer.swift` originally sketched here didn't pan out as a separate file — signing lives in `TransactionService.swift` which feeds `web3.swift`'s `EthereumAccount` via `HDKeyStorage`. When M5.5 lands `personal_sign` and `signTypedData_v4`, the expectation is we extend that same pattern rather than introduce a new `Signer` shell.
 
-Nothing here imports anything outside `Wallet/` except `EthereumRPCPool` (for `eth_call` reads and gas/nonce queries) and `SettingsStore`.
+Nothing here imports anything outside `Wallet/` except `Core/` (freedom-core, for chain reads) and `SettingsStore`.
 
 ## 5. The vault
 
@@ -268,11 +268,11 @@ Injected via `WKUserScript(source:, injectionTime: .atDocumentStart, forMainFram
 | `eth_accounts` | no | returns `[]` if origin not connected, else `[account]` |
 | `net_version` | no | legacy alias for `eth_chainId` decimal — some older dapps still ask |
 | `eth_requestAccounts` / `enable` | **user** | ApproveConnectSheet → grants `DappPermission` |
-| `wallet_switchEthereumChain` | **user** | switches only to chains in our `ChainRegistry`; unknown chainID → error `4902` "Unrecognized chain" |
+| `wallet_switchEthereumChain` | **user** | switches only to chains in our `ChainStore`; unknown chainID → error `4902` "Unrecognized chain" |
 | `personal_sign` | **user** | ApproveSignSheet |
 | `eth_signTypedData_v4` | **user** | ApproveSignSheet (typed-data render) |
 | `eth_sendTransaction` | **user** | ApproveTxSheet (or matching `AutoApproveRule`, §7) |
-| `eth_call`, `eth_getBalance`, `eth_blockNumber`, `eth_getTransactionCount`, `eth_estimateGas`, `eth_feeHistory`, `eth_sendRawTransaction`, `eth_getTransactionReceipt`, `eth_getTransactionByHash`, `eth_getLogs`, `eth_getBlockByNumber`, `eth_gasPrice` | no | `WalletRPC` — single-shot with fallback over `EthereumRPCPool` (§9), **not** a dapp-supplied URL |
+| `eth_call`, `eth_getBalance`, `eth_blockNumber`, `eth_getTransactionCount`, `eth_estimateGas`, `eth_feeHistory`, `eth_getTransactionReceipt`, `eth_getTransactionByHash`, `eth_getLogs`, `eth_getBlockByNumber`, `eth_gasPrice` | no | `ChainAccess` (§9), **not** a dapp-supplied URL |
 | `wallet_addEthereumChain` | **refused** | v1 ships a fixed `ChainRegistry`. Respond with error `4200 "Method not supported"`. Per-origin chain installs have a large trust/RPC-validation surface for little early value; matches desktop. |
 | `eth_sign`, `eth_signTransaction` | **refused** | footgun methods; never implement |
 | unknown | **refused** | respond with `{code: 4200, message: "Method not supported"}` |
@@ -314,16 +314,16 @@ Three sheets, shared visual language:
 ## 9. Integration with existing pieces
 
 - **`BrowserTab`** (pending, M5.4): will gain `walletBridge: EthereumBridge`. Wired up at tab construction, listens on the tab's `WKUserContentController`. The bridge derives `OriginIdentity` from `BrowserTab.displayURL` at message-receive time (§6.1).
-- **`FreedomApp`** ✅ constructs + injects `Vault`, `ChainRegistry`, `TransactionService` (which owns `NonceTracker` + `GasOracle` internally). `WalletRPC` is exposed lazily via `ChainRegistry.walletRPC`. `PermissionStore` lands in M5.4 alongside the bridge. Auto-lock on app background fires `vault.lock()` from `ContentView`'s scenePhase observer. The hardcoded `"freedom-default"` Bee-keystore password (a TODO carried since M4) was replaced with a random per-install Keychain-backed value at M6/WP1 — see [`swarm-publishing.md`](./swarm-publishing.md) §5.3.
+- **`FreedomApp`** ✅ constructs + injects `Vault`, `ChainStore`, `TransactionService` (which owns `NonceTracker` + `GasOracle` internally). `PermissionStore` lands in M5.4 alongside the bridge. Auto-lock on app background fires `vault.lock()` from `ContentView`'s scenePhase observer. The hardcoded `"freedom-default"` Bee-keystore password (a TODO carried since M4) was replaced with a random per-install Keychain-backed value at M6/WP1 — see [`swarm-publishing.md`](./swarm-publishing.md) §5.3.
 - **`SettingsStore`**: not extended yet. `WalletDefaults.activeChainID` ( `@AppStorage`) covers the one persisted wallet preference in v1; `walletIdleLockMinutes` + `walletRequireBiometric` are M5.7.
 - **`ContentView`** ✅ adds a `creditcard.fill` toolbar button that presents `WalletSheet`. `Info.plist` declares `NSFaceIDUsageDescription` so iOS permits Face ID instead of silently falling back to passcode.
 - **`ethereum:` links (EIP-681)** ✅ (2026-10-01, desktop `ethereum-uri.js` parity): a tapped `ethereum:<address|name>[@chainId][?value=<wei>]` link — in-page, `target="_blank"`, or typed into the address bar — never loads; `BrowserTab` hands it to `TabStore.pendingEthereumURI`, `ContentView` turns it into a `SendRequest` (`EthereumURI.parse` + `ChainStore.chain(id:)`, exact wei → decimal) and presents `WalletSheet(initialSend:)`, which pushes `SendFlowView` prefilled once the vault is unlocked (setup or unlock first, the request waits). Chain defaults to mainnet when the suffix is absent. Refusals go to the address-bar banner: contract-call forms (`/transfer`), a chain the wallet doesn't have, garbage. `ethereum` is a browser scheme in `ExternalLinks`, so it never reaches the open-other-apps prompt.
 
 ### 9.1 How the wallet reads chain state
 
-**Every read goes through `ChainDataRouter`** (`docs/chain-data-router.md`), the port of desktop's chain-data router: the chain's policy order — Myotis, Colibri, RPC quorum, direct on Ethereum and Gnosis; quorum, direct elsewhere — with provenance on every answer. This replaced the single-shot `WalletRPC.fanOut` walk of 2025: wallet reads on chains without a light client are now M-of-K verified when the pool has three endpoints, endpoints disagreeing is a visible state, and page-driven reads (the dapp bridge, onchain apps) get a two-second per-source budget with route cooldowns so a slow prover or engine cannot stall a page. `WalletRPC` remains the typed façade; its error semantics are unchanged (deterministic answers short-circuit, `allProvidersFailed` carries the endpoints' errors, JSON-RPC error envelopes never feed quarantine).
+**freedom-core does the reading** ([chain-data.md](chain-data.md)): the chain's order of sources (Myotis, Colibri, RPC quorum, direct on Ethereum and Gnosis; quorum, direct elsewhere) with provenance on every answer. `WalletRPC` is the typed façade. A page's reads (the dapp bridge, onchain apps) give a slow source two seconds, then the next is asked.
 
-`eth_sendRawTransaction` goes through `router.broadcast`: Myotis over devp2p first where it can, then one direct endpoint at a time; an uncertain P2P outcome is terminal and never re-broadcast (`WalletRPC.Error.broadcastUncertain`). The fee quote takes gas price and the latest header from one source, on direct from one URL, so the base-fee floor is never computed against another endpoint's head.
+**freedom-core sends too** (`ChainAccess.send`): Myotis over devp2p first where it can, then one direct endpoint at a time. An outcome nobody knows is no failure: the transaction keeps its nonce and its place in the history, and the wallet says "Maybe sent". While one like that, or one being sent, stands in the history, the account's next payment comes with a note and no "Always allow" rule approves it. That ends with its receipt, or when the user deletes the entry in Activity; its nonce stays taken until the app starts again. The same transaction asked for twice at once is sent once. The fee quote takes gas price and header from one source, and the floor under it comes from the latest block's own base fee.
 
 - **Names** ([ens-resolution.md](ens-resolution.md)): freedom-core resolves a recipient's name and looks up the name of an address, both with CCIP-Read. An address's name counts only if that name leads back to it (ENSIP-1). `AddressNameLabel` shows how far each can be trusted.
 

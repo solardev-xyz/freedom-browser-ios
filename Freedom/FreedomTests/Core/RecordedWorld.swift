@@ -177,8 +177,9 @@ nonisolated final class RecordedWorld: Sendable {
 
     private func asked(_ id: UInt64, _ method: String, _ params: JSONValue, _ endpoints: CoreEndpoints) {
         let body = params["body"]?.string
-        func server(_ purpose: CoreEndpoints.Purpose) -> String {
-            params["endpoint"]?.string.flatMap { endpoints.url($0, for: purpose)?.host() } ?? "?"
+        func server(_ purpose: CoreEndpoints.Server.Purpose) -> String {
+            guard let server = params["endpoint"]?.string.flatMap(endpoints.server), server.purpose == purpose else { return "?" }
+            return server.url.host() ?? "?"
         }
         state.withLock { state in
             let ask: Ask
@@ -352,6 +353,8 @@ final class RecordedLightClient: LightClient {
 
     func isReady(chainId _: UInt64) -> Bool { isReady }
     func prove(chainId _: UInt64, to: String, data: String) async -> MyotisCallOutcome { await world.prove(to, data) }
+    func read(chainId _: UInt64, _: MyotisRead) async -> String? { nil }
+    func sendRawTransaction(chainId _: UInt64, rawHex _: String) async -> MyotisBroadcastOutcome { .notRunning }
 }
 
 /// The real engine's link, with the world listening.

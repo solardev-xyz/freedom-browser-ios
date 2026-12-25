@@ -22,8 +22,8 @@ enum WalletTransactionStatus: String, Codable, CaseIterable {
 
 /// One outgoing transaction the wallet signed and broadcast — desktop's
 /// payment-history row (`src/main/payment-history.js`). Recorded right
-/// after the broadcast returns a hash, finalized when the receipt lands;
-/// a row still pending at launch is re-polled once.
+/// before the broadcast, finalized when the receipt lands; a row still
+/// pending at launch is re-polled once.
 ///
 /// `toAddress` / `amount` / `asset*` describe what the user sees (the
 /// ERC-20 recipient and amount for a token transfer, not the contract
@@ -48,6 +48,8 @@ final class WalletTransactionRecord {
     /// Permission key of the dapp that asked, nil for the wallet's own sends.
     var origin: String?
     var status: WalletTransactionStatus
+    /// Whether nobody has said yet that it was sent.
+    var isUncertain: Bool = false
     var createdAt: Date
     var confirmedAt: Date?
     /// Hex quantities from the receipt.

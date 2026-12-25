@@ -9,11 +9,11 @@ private let log = Logger(subsystem: "com.browser.Freedom", category: "WalletTran
 /// Persistent ledger of every transaction the wallet broadcast — the
 /// iOS half of desktop's payment history (`payment-history.js` +
 /// `tx-recorder.js`), minus x402 receipts. `TransactionService.send`
-/// appends a pending row the moment the broadcast returns a hash and
-/// hands it to `track`, which follows the receipt in the background; a
-/// row still pending at the next launch is re-polled once by
-/// `repollPending`. Writes are best-effort: a store failure never fails
-/// the send.
+/// appends a pending row before a transaction is sent, takes it out again if
+/// it surely wasn't, and else hands it to `track`, which follows the receipt
+/// in the background; a row still pending at the next launch is re-polled
+/// once by `repollPending`. Writes are best-effort: a store failure never
+/// fails the send.
 @MainActor
 @Observable
 final class WalletTransactionHistoryStore {
@@ -39,9 +39,48 @@ final class WalletTransactionHistoryStore {
         entries.first { $0.id == id }
     }
 
+    /// A transaction that is about to be sent.
+    struct Entry {
+        fileprivate let id: UUID
+        /// The very same transaction can be sent again.
+        fileprivate let isNew: Bool
+    }
+
+    enum WasSent { case yes, maybe, no }
+
+    /// Until `end` says more, nobody knows whether it was sent, not even
+    /// after a new start of the app.
+    func begin(txHash: String, chainID: Int, from: String, context: WalletTransactionContext) -> Entry {
+        let known = entries.first { $0.txHash == txHash && $0.chainID == chainID }
+        let row = known ?? record(txHash: txHash, chainID: chainID, from: from, context: context, isUncertain: true)
+        return Entry(id: row.id, isNew: known == nil)
+    }
+
+    /// The row, if there still is one: the user may have cleared the history.
+    @discardableResult
+    func end(_ entry: Entry, wasSent: WasSent) -> WalletTransactionRecord? {
+        guard let row = self.entry(id: entry.id) else { return nil }
+        if wasSent == .no {
+            if entry.isNew { delete(id: entry.id) }
+            return nil
+        }
+        if wasSent == .yes { row.isUncertain = false }
+        save()
+        refresh()
+        return row
+    }
+
+    /// One that is being sent counts as well.
+    func hasUnresolved(from sender: String, chainID: Int) -> Bool {
+        entries.contains {
+            $0.isUncertain && $0.status == .pending && $0.chainID == chainID
+                && $0.fromAddress.lowercased() == sender.lowercased()
+        }
+    }
+
     @discardableResult
     func record(
-        txHash: String, chainID: Int, from: String, context ctx: WalletTransactionContext
+        txHash: String, chainID: Int, from: String, context ctx: WalletTransactionContext, isUncertain: Bool = false
     ) -> WalletTransactionRecord {
         let row = WalletTransactionRecord(
             kind: ctx.kind, chainID: chainID, txHash: txHash, fromAddress: from,
@@ -49,6 +88,7 @@ final class WalletTransactionHistoryStore {
             assetSymbol: ctx.assetSymbol, assetDecimals: ctx.assetDecimals,
             amount: ctx.amount, origin: ctx.origin
         )
+        row.isUncertain = isUncertain
         context.insert(row)
         save()
         refresh()
@@ -74,11 +114,11 @@ final class WalletTransactionHistoryStore {
     }
 
     /// Apply a receipt (or its absence) to a pending row. Returns true
-    /// when the row reached a final status.
+    /// when the row reached a final status: the receipt has to say so.
     @discardableResult
     func apply(_ receipt: WalletRPC.TransactionReceipt?, to row: WalletTransactionRecord) -> Bool {
-        guard row.status == .pending, let receipt else { return false }
-        if receipt.succeeded {
+        guard row.status == .pending, let receipt, let hasSucceeded = receipt.hasSucceeded else { return false }
+        if hasSucceeded {
             markConfirmed(row, receipt: receipt)
         } else {
             markFailed(row, receipt: receipt, reason: "Reverted on chain")

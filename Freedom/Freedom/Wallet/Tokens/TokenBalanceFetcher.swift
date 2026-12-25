@@ -2,15 +2,14 @@ import BigInt
 import Foundation
 import web3
 
-/// Fetches per-asset balances for a `(holder, chain)` over the wallet's
-/// existing single-shot-with-fallback RPC. Native goes through
+/// Fetches per-asset balances for a `(holder, chain)`. Native goes through
 /// `eth_getBalance`; each ERC-20 fires its own `eth_call(balanceOf)` in
 /// parallel via `withTaskGroup`. Tokens whose call fails are absent
 /// from the result map (not present ≠ zero) — caller treats absence as
 /// "skip in UI".
 @MainActor
 struct TokenBalanceFetcher {
-    let walletRPC: WalletRPC
+    let rpc: WalletRPC
 
     func fetch(
         holder: EthereumAddress,
@@ -36,17 +35,11 @@ struct TokenBalanceFetcher {
         do {
             if let address = token.address {
                 let callData = try ERC20Coder.encodeBalanceOf(holder: holder)
-                let tx: [String: String] = [
-                    "to": address.asString(),
-                    "data": callData.web3.hexString,
-                ]
-                let raw = try await walletRPC.callJSON(
-                    method: "eth_call", params: [tx, "latest"], on: chain
+                return ERC20Coder.decodeBalance(
+                    hex: try await rpc.call(address.asString(), callData.web3.hexString, on: chain)
                 )
-                guard let hex = raw as? String else { return nil }
-                return ERC20Coder.decodeBalance(hex: hex)
             } else {
-                let hex = try await walletRPC.balance(of: holder.asString(), on: chain)
+                let hex = try await rpc.balance(of: holder.asString(), on: chain)
                 return Hex.bigUInt(hex)
             }
         } catch {

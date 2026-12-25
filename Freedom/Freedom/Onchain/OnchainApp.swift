@@ -25,12 +25,8 @@ struct OnchainAppRef: Hashable, Sendable {
     static let defaultChainID = Chain.mainnetID
     static let scheme = "web3"
 
-    /// `bytes4(keccak256("html()"))`.
-    static let htmlSelector = "0x33c34ac3"
-    /// Decoded-document cap (desktop: 8 MiB).
-    static let maxHTMLBytes = 8 * 1024 * 1024
-    /// Wall-clock budget for the `html()` read across every tier.
-    static let requestTimeout: TimeInterval = 30
+    /// How long the app waits for the `html()` read, in seconds.
+    static let requestTimeout = 30
 
     init?(address: String, chainID: Int) {
         guard Hex.isAddressShape(address), chainID >= 1 else { return nil }
@@ -109,64 +105,27 @@ enum OnchainAppError: Error, Equatable {
     case timedOut
 }
 
-extension OnchainAppRef {
-    /// ABI-decode the `html() returns (string)` result. The encoded size
-    /// is checked before decoding so an oversized answer never gets
-    /// materialized: ABI adds an offset word, a length word and up to 31
-    /// bytes of padding.
-    static func decodeHTML(_ resultHex: String) throws -> String {
-        let stripped = resultHex.lowercased().hasPrefix("0x") ? String(resultHex.dropFirst(2)) : resultHex
-        guard !stripped.isEmpty, stripped.count % 2 == 0,
-              stripped.allSatisfy(\.isHexDigit) else {
-            throw OnchainAppError.notAnApp(detail: "html() returned malformed ABI data")
-        }
-        if stripped.count / 2 > maxHTMLBytes + 95 { throw OnchainAppError.tooLarge }
-        let html: String
-        do {
-            let decoded = try ABIDecoder.decodeData("0x" + stripped, types: [String.self])
-            html = try decoded[0].decoded()
-        } catch {
-            throw OnchainAppError.notAnApp(detail: "html() returned malformed ABI data")
-        }
-        if html.utf8.count > maxHTMLBytes { throw OnchainAppError.tooLarge }
-        return html
-    }
-
-    /// `keccak256(utf8(html))`, `0x`-prefixed — the identity the user
-    /// approves on the interstitial and the shield shows.
-    static func htmlHash(_ html: String) -> String {
-        Data(html.utf8).web3.keccak256.web3.hexString
-    }
-}
-
 /// What the shield and the interstitial say about a loaded app. `trust`
 /// reuses the ENS trust vocabulary (level + method + hosts) so the
 /// address-bar shield renders it unchanged.
 struct OnchainAppProvenance: Equatable, Sendable {
     let app: OnchainAppRef
     let networkName: String
+    /// `keccak256(utf8(html))`, `0x`-prefixed — the identity the user
+    /// approves on the interstitial and the shield shows.
     let htmlHash: String
+    let standing: ChainDocument.Standing
     let trust: ENSTrust
 
     /// Which source served the document, for the interstitial.
     var source: String { trust.agreed.first ?? trust.queried.first ?? "unknown" }
 
-    /// Endpoints answered but disagreed and no verified tier settled it:
-    /// the bytes cannot be trusted, and "continue once" is not offered
-    /// (desktop PR #232's hard block).
-    var hasConflict: Bool {
-        !trust.dissented.isEmpty && trust.level != .verified
-    }
+    /// The servers contradict each other, so "continue once" isn't
+    /// offered (desktop PR #232's hard block).
+    var hasConflict: Bool { standing == .conflict }
 
-    /// Verified (Myotis / Colibri / quorum) documents and the user's own
-    /// endpoint load directly.
-    var isTrusted: Bool {
-        guard !hasConflict else { return false }
-        switch trust.level {
-        case .verified, .userConfigured: return true
-        case .unverified, .conflict: return false
-        }
-    }
+    /// Loads without asking.
+    var isTrusted: Bool { standing == .trusted }
 }
 
 /// A fetched document plus its provenance — what the tab stages for the

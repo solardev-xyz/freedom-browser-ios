@@ -10,12 +10,21 @@ import web3
 struct ApproveTxSheet: View {
     @Environment(Vault.self) private var vault
     @Environment(AutoApproveStore.self) private var autoApproveStore
+    @Environment(TransactionService.self) private var txService
     @Environment(\.dismiss) private var dismiss
 
     let approval: ApprovalRequest
     let details: SendTransactionDetails
 
     @State private var grantAutoApproveRule = false
+    /// Its own payment isn't one it warns about.
+    @State private var isDecided = false
+
+    /// Whether an earlier one may still go through: this may be the same
+    /// payment once more, so no rule approves it.
+    private var followsUnresolved: Bool {
+        !isDecided && txService.hasUnresolved(from: details.quote.from, on: details.chain)
+    }
 
     var body: some View {
         NavigationStack {
@@ -51,10 +60,11 @@ struct ApproveTxSheet: View {
             // instead of re-asking — re-asking defeats the "always
             // approve …" promise the user already opted into.
             .task(id: vault.state) {
-                guard vault.state == .unlocked,
+                guard vault.state == .unlocked, !followsUnresolved,
                       let offer = details.autoApproveOffer,
                       autoApproveStore.matches(offer)
                 else { return }
+                isDecided = true
                 approval.decide(.approved)
                 dismiss()
             }
@@ -63,6 +73,7 @@ struct ApproveTxSheet: View {
 
     @ViewBuilder private var unlockedBody: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if followsUnresolved { UncertainTransactionNote() }
             recipientCard
             valueCard
             if !details.data.isEmpty {
@@ -197,6 +208,7 @@ struct ApproveTxSheet: View {
         if grantAutoApproveRule, let offer = details.autoApproveOffer {
             autoApproveStore.grant(offer)
         }
+        isDecided = true
         approval.decide(.approved)
         dismiss()
     }

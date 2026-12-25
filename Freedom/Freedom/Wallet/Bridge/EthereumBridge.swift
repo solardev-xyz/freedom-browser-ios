@@ -327,25 +327,30 @@ final class EthereumBridge: NSObject, WKScriptMessageHandler {
         // unlocked — the sheet bakes in `ApprovalUnlockStrip` and silently
         // firing `transactionService.send(...)` on a locked vault would
         // throw `notUnlocked` and surface as a generic broadcast error
-        // instead of giving the user a chance to unlock.
-        if let offer, autoApproveStore.matches(offer), vault.state == .unlocked {
-            return await broadcastAutoApproved(
-                id: id, origin: origin, decoded: decoded, chain: chain
-            )
+        // instead of giving the user a chance to unlock. And not while
+        // another payment is unresolved, which this may be once more.
+        func isApprovedByRule() -> Bool {
+            guard let offer, autoApproveStore.matches(offer), vault.state == .unlocked else { return false }
+            return !transactionService.hasUnresolved(from: decoded.from, on: chain)
         }
 
         // Run gas estimation + reverse lookup in parallel — they don't
         // depend on each other, and the sheet only shows once both land.
         // Swallows reverse errors: recipientName is decorative, the hex
         // is canonical regardless.
+        let wantsName = !isApprovedByRule()
         async let quoteTask = transactionService.quote(for: decoded, on: chain)
-        async let nameTask: AddressName = (try? services.nameResolver.reverseResolve(address: decoded.to, chainID: chain.id)) ?? .none
+        async let nameTask: AddressName = wantsName
+            ? (try? services.nameResolver.reverseResolve(address: decoded.to, chainID: chain.id)) ?? .none : .none
 
         let quote: TransactionService.Quote
         do {
             quote = try await quoteTask
         } catch {
             return reply(id: id, error: .init(code: RPCRouter.ErrorPayload.Code.internalError, message: "Couldn't estimate gas: \(error.localizedDescription)"))
+        }
+        if isApprovedByRule() {
+            return await broadcast(id: id, origin: origin, decoded: decoded, quote: quote, chain: chain)
         }
         let recipientName = await nameTask
 
@@ -367,23 +372,6 @@ final class EthereumBridge: NSObject, WKScriptMessageHandler {
         }
     }
 
-    /// Skips the sheet and reverse-lookup but still needs gas estimation
-    /// for the quote.
-    private func broadcastAutoApproved(
-        id: Int,
-        origin: OriginIdentity,
-        decoded: TransactionParamsCoder.Decoded,
-        chain: Chain
-    ) async {
-        let quote: TransactionService.Quote
-        do {
-            quote = try await transactionService.quote(for: decoded, on: chain)
-        } catch {
-            return reply(id: id, error: .init(code: RPCRouter.ErrorPayload.Code.internalError, message: "Couldn't estimate gas: \(error.localizedDescription)"))
-        }
-        await broadcast(id: id, origin: origin, decoded: decoded, quote: quote, chain: chain)
-    }
-
     private func broadcast(
         id: Int,
         origin: OriginIdentity,
@@ -392,7 +380,7 @@ final class EthereumBridge: NSObject, WKScriptMessageHandler {
         chain: Chain
     ) async {
         do {
-            let hash = try await transactionService.send(
+            let sent = try await transactionService.send(
                 to: decoded.to,
                 valueWei: decoded.valueWei,
                 data: decoded.data,
@@ -404,7 +392,9 @@ final class EthereumBridge: NSObject, WKScriptMessageHandler {
                 )
             )
             permissionStore.touchLastUsed(origin: origin.key)
-            reply(id: id, result: hash)
+            // Also when it only may have been sent: with an error, the page
+            // would offer to send it again.
+            reply(id: id, result: sent.hash)
         } catch {
             reply(id: id, error: .init(code: RPCRouter.ErrorPayload.Code.internalError, message: "Broadcast failed: \(error.localizedDescription)"))
         }
@@ -517,6 +507,8 @@ final class EthereumBridge: NSObject, WKScriptMessageHandler {
     }
 
     private func reply(id: Int, error: RPCRouter.ErrorPayload) {
-        replies.reply(id: id, errorObject: ["code": error.code, "message": error.message])
+        var object: [String: Any] = ["code": error.code, "message": error.message]
+        object["data"] = error.data?.foundation
+        replies.reply(id: id, errorObject: object)
     }
 }

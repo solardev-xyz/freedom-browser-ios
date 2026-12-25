@@ -29,8 +29,8 @@ final class ChainRecord {
     var isBuiltIn: Bool
     /// Ordered RPC provider URLs. Mirrors the `[String]` shape today's
     /// `ensPublicRpcProviders` carried so the seed/migration path is a
-    /// straight copy. Normalization (trim + dedup + URL parse) stays in
-    /// `EthereumRPCPool` — the record is just storage.
+    /// straight copy. `ChainSetup` parses them and drops duplicates — the
+    /// record is just storage.
     var rpcURLs: [String]
     /// Stable display order in the chain list. Built-ins seed at 0/1;
     /// user-added chains take the next free slot.

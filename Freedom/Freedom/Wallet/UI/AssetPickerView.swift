@@ -10,7 +10,6 @@ import web3
 @MainActor
 struct AssetPickerView: View {
     @Environment(Vault.self) private var vault
-    @Environment(ChainRegistry.self) private var chains
     @Environment(ChainStore.self) private var chainStore
     @Environment(WalletBalanceStore.self) private var balances
     @Environment(\.dismiss) private var dismiss

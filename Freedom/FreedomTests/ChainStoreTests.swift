@@ -37,10 +37,10 @@ final class ChainStoreTests: XCTestCase {
         )
     }
 
-    func testGnosisSeedsWithChainRegistryURLs() {
+    func testGnosisSeedsWithItsServers() {
         XCTAssertEqual(
             store.rpcURLs(forChainID: Chain.gnosisID),
-            ChainRegistry.gnosisURLs.map(\.absoluteString)
+            ChainStore.gnosisURLs
         )
     }
 

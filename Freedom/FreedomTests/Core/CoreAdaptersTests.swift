@@ -1,3 +1,4 @@
+import Colibri
 @testable import CoreKit
 @testable import Freedom
 import MyotisKit
@@ -31,20 +32,28 @@ final class CoreAdaptersTests: XCTestCase {
     func testAReferenceNamesNoServer() {
         let endpoints = CoreEndpoints()
         let url = URL(string: "https://rpc.example:8545/secret-key")!
-        let reference = endpoints.reference(to: url)
-        XCTAssertEqual(reference, endpoints.reference(to: url))
-        XCTAssertNotEqual(reference, endpoints.reference(to: URL(string: "https://rpc.example:8545/")!))
-        XCTAssertNotEqual(reference, CoreEndpoints().reference(to: url), "another run of the engine")
-        XCTAssertNil(endpoints.url(reference, for: .names))
-        XCTAssertEqual(endpoints.host(reference), "a server")
+        let server = CoreEndpoints.Server(url: url, purpose: .names)
+        let reference = endpoints.reference(to: server)
+        XCTAssertEqual(reference, endpoints.reference(to: server))
+        for other in [
+            CoreEndpoints.Server(url: URL(string: "https://rpc.example:8545/")!, purpose: .names),
+            .init(url: url, purpose: .tezos), .init(url: url, purpose: .chain(1)), .init(url: url, purpose: .chain(100)),
+        ] {
+            XCTAssertNotEqual(reference, endpoints.reference(to: other))
+        }
+        XCTAssertNotEqual(reference, CoreEndpoints().reference(to: server), "another run of the engine")
+        XCTAssertNil(endpoints.server(reference))
+        XCTAssertEqual(endpoints.host(.reference(reference)), "a server")
 
-        endpoints.allow([url], for: .names)
-        XCTAssertEqual(endpoints.url(reference, for: .names), url)
-        XCTAssertNil(endpoints.url(reference, for: .tezos))
-        XCTAssertEqual(endpoints.host(reference), "rpc.example:8545")
+        endpoints.allowForNames([server])
+        XCTAssertEqual(endpoints.server(reference), server)
+        XCTAssertEqual(endpoints.host(.reference(reference)), "rpc.example:8545")
+        endpoints.allowForChains([.init(url: url, purpose: .chain(1))])
+        XCTAssertEqual(endpoints.server(reference), server, "each has its own")
 
-        endpoints.allow([], for: .names)
-        XCTAssertNil(endpoints.url(reference, for: .names), "taken out of the settings")
+        endpoints.allowForNames([])
+        XCTAssertNil(endpoints.server(reference), "taken out of the settings")
+        XCTAssertEqual(endpoints.server(endpoints.reference(to: .init(url: url, purpose: .chain(1))))?.url, url)
     }
 
     // MARK: - Asking a server
@@ -148,7 +157,10 @@ final class CoreAdaptersTests: XCTestCase {
             _ = try await request.value
             XCTFail("answered")
         } catch is CancellationError {}
-        await assertRefuses(.network) { _ = try await StubHTTP.client { _, _ in nil }.rpc(self.server, "") }
+        do {
+            _ = try await StubHTTP.client { _, _ in nil }.rpc(server, "")
+            XCTFail("answered")
+        } catch { XCTAssertTrue(error is CoreHTTP.NotReached, "\(error)") }
     }
 
     /// One can be over before anyone waits for it. It ends all the same.
@@ -220,8 +232,13 @@ final class CoreAdaptersTests: XCTestCase {
 
     // MARK: - The shell
 
+    private let prover = ScriptedProver()
+
     private func shell(_ light: any LightClient, _ stack: ChainStackBundle, gateway: @escaping CoreShell.Gateway) -> CoreShell {
-        CoreShell(settings: stack.settings, myotis: light, http: StubHTTP.client { _, _ in .init() }, gateway: gateway)
+        CoreShell(
+            settings: stack.settings, myotis: light, prover: prover, http: StubHTTP.client { _, _ in .init() },
+            gateway: gateway
+        )
     }
 
     private func ask(
@@ -229,6 +246,7 @@ final class CoreAdaptersTests: XCTestCase {
     ) async throws -> String {
         let handler = try XCTUnwrap(shell.handlers(endpoints)[method])
         let result = try await handler(CoreRequest(method: method, params: Data(params.utf8)))
+        if let json = result as? CoreJSON { return String(decoding: json.data, as: UTF8.self) }
         return String(decoding: try JSONEncoder().encode(AnyEncodable(result)), as: UTF8.self)
     }
 
@@ -236,11 +254,12 @@ final class CoreAdaptersTests: XCTestCase {
         let stack = try ChainStackBundle()
         let shell = shell(ScriptedLightClient(), stack) { _, _, _ in throw CoreRefusal.network }
         let endpoints = CoreEndpoints()
-        let reference = endpoints.reference(to: server)
+        let known = CoreEndpoints.Server(url: server, purpose: .names)
+        let reference = endpoints.reference(to: known)
         await assertRefuses(.staleGeneration) {
             _ = try await self.ask(shell, "shell.rpc", #"{"endpoint":"\#(reference)","body":"","generations":{"ens":1}}"#, endpoints)
         }
-        endpoints.allow([server], for: .names)
+        endpoints.allowForNames([known])
         let answer = try await ask(
             shell, "shell.rpc", #"{"endpoint":"\#(reference)","body":"","generations":{"ens":1}}"#, endpoints
         )
@@ -259,20 +278,20 @@ final class CoreAdaptersTests: XCTestCase {
         let light = ScriptedLightClient()
         let shell = shell(light, stack) { _, _, _ in (200, Data()) }
         let endpoints = CoreEndpoints()
-        endpoints.allow([server], for: .names)
-        endpoints.allow([server], for: .tezos)
+        let (names, tezos) = (CoreEndpoints.Server(url: server, purpose: .names), CoreEndpoints.Server(url: server, purpose: .tezos))
+        endpoints.allowForNames([names, tezos])
         endpoints.adopt(.init(ens: 2, tezos: 5, lifecycle: 3))
         endpoints.adopt(.init(ens: 1, lifecycle: 4))
         XCTAssertEqual(endpoints.generations, .init(ens: 2, tezos: 5, lifecycle: 4), "none goes back")
 
-        let endpoint = #""endpoint":"\#(endpoints.reference(to: server))""#
+        func endpoint(_ server: CoreEndpoints.Server) -> String { #""endpoint":"\#(endpoints.reference(to: server))""# }
         func ask(_ method: String, _ params: String, _ generations: String) async throws -> String {
             try await self.ask(shell, method, "{\(params),\"generations\":\(generations)}", endpoints)
         }
         for (method, params, old, new) in [
-            ("shell.rpc", #"\#(endpoint),"body":"""#, #"{"ens":1}"#, #"{"ens":2}"#),
+            ("shell.rpc", #"\#(endpoint(names)),"body":"""#, #"{"ens":1}"#, #"{"ens":2}"#),
             ("shell.gateway", #""url":"https://gw.example/","method":"GET""#, #"{"ens":1}"#, #"{"ens":3}"#),
-            ("shell.tezos", #"\#(endpoint),"method":"GET","path":"/""#, #"{"tezos":4}"#, #"{"tezos":5}"#),
+            ("shell.tezos", #"\#(endpoint(tezos)),"method":"GET","path":"/""#, #"{"tezos":4}"#, #"{"tezos":5}"#),
         ] {
             for old in [old, #"{"lifecycle":9}"#, "null"] {
                 await assertRefuses(.staleGeneration, "\(method) \(old)") { _ = try await ask(method, params, old) }
@@ -371,6 +390,127 @@ final class CoreAdaptersTests: XCTestCase {
         light.whileProving = nil
         let later = try await ask(shell, "shell.verified", Self.proof)
         XCTAssertTrue(later.contains("result_hex"), later)
+    }
+
+    // MARK: - Chain data
+
+    private func chainEndpoints() -> CoreEndpoints {
+        let endpoints = CoreEndpoints()
+        endpoints.allowForChains([.init(url: server, purpose: .chain(100)), .init(url: server, purpose: .prover(100))])
+        endpoints.adopt(chains: [1: 1, 100: 3])
+        return endpoints
+    }
+
+    func testAChainsServerIsAskedOnce() async throws {
+        let stack = try ChainStackBundle()
+        let shell = shell(stack.light, stack) { _, _, _ in throw CoreRefusal.network }
+        let endpoints = chainEndpoints()
+        func ask(_ purpose: CoreEndpoints.Server.Purpose, generation: Int) async throws -> String {
+            let reference = endpoints.reference(to: .init(url: server, purpose: purpose))
+            return try await self.ask(
+                shell, "shell.rpc", #"{"endpoint":"\#(reference)","body":"{}","policy":"plain","max_bytes":10,"generation":\#(generation)}"#,
+                endpoints
+            )
+        }
+        var seen = try await ask(.chain(100), generation: 3)
+        XCTAssertTrue(seen.contains(#""status":200"#), seen)
+        // The app may not have heard of a new one yet.
+        seen = try await ask(.chain(100), generation: 4)
+        XCTAssertTrue(seen.contains(#""status":200"#), seen)
+        for (purpose, generation) in [
+            (CoreEndpoints.Server.Purpose.chain(100), 2), (.chain(1), 3), (.prover(100), 3), (.names, 3),
+        ] {
+            seen = try await ask(purpose, generation: generation)
+            XCTAssertEqual(seen, #"{"not_sent":true}"#, "\(purpose)")
+        }
+    }
+
+    func testWhatTheLightClientReads() async throws {
+        let stack = try ChainStackBundle()
+        let light = stack.light
+        let shell = shell(light, stack) { _, _, _ in throw CoreRefusal.network }
+        func read(_ op: String, generation: Int = 3) async throws -> JSONValue? {
+            JSONValue(text: try await ask(
+                shell, "shell.verified", #"{"chain_id":100,"generation":\#(generation),\#(op)}"#, chainEndpoints()
+            ))
+        }
+        func failure(_ why: String) -> JSONValue { ["failure": .string(why)] }
+        let account = #""myotis":"account","address":"0xAb""#
+
+        light.answer = #"{"verifyMethod":"headerChain","balanceWei":"42","nonce":3,"blockNumber":25684159}"#
+        var seen = try await read(account)
+        XCTAssertEqual(seen, [
+            "payload": [
+                "verify_method": "headerChain", "balance_wei": "42", "nonce": .number(3), "block_number": .number(25_684_159),
+            ],
+            "block_before": .number(25_684_159), "block_after": .number(25_684_159),
+        ])
+        light.answer = "{}"
+        for (op, expected) in [
+            (#""myotis":"code","address":"0xAb""#, MyotisRead.code(address: "0xAb")),
+            (#""myotis":"storage","address":"0xAb","slot":"0x1""#, .storage(address: "0xAb", slot: "0x1")),
+            (#""myotis":"call_tx","tx":{"to":"0x01", "data":"0x"}"#, .call(transaction: #"{"to":"0x01", "data":"0x"}"#)),
+            (#""myotis":"estimate_tx","tx":{"to":"0x01"}"#, .gas(transaction: #"{"to":"0x01"}"#)),
+            (#""myotis":"fee""#, .fees),
+        ] {
+            _ = try await read(op)
+            XCTAssertEqual(light.reads.last, expected)
+        }
+
+        let count = light.reads.count
+        seen = try await read(account, generation: 2)
+        XCTAssertEqual(seen, ["not_sent": true])
+        seen = try await read(#""myotis":"account","address":7"#)
+        XCTAssertEqual(seen, failure("error"), "a page may ask for anything")
+        light.isReady = false
+        seen = try await read(account)
+        XCTAssertEqual(seen, failure("not_ready"))
+        XCTAssertEqual(light.reads.count, count)
+
+        light.isReady = true
+        light.whileProving = { light.isReady = false }
+        seen = try await read(account)
+        XCTAssertEqual(seen, failure("state_changed"))
+        (light.isReady, light.whileProving, light.answer) = (true, nil, nil)
+        seen = try await read(account)
+        XCTAssertEqual(seen, failure("error"))
+    }
+
+    func testWhatTheProverProves() async throws {
+        let stack = try ChainStackBundle()
+        let shell = shell(stack.light, stack) { _, _, _ in throw CoreRefusal.network }
+        func prove(_ method: String = "eth_getBalance", generation: Int = 3) async throws -> JSONValue? {
+            JSONValue(text: try await ask(
+                shell, "shell.verified",
+                #"{"chain_id":100,"generation":\#(generation),"colibri":"request","method":"\#(method)","params":["0xAb", "latest"],"deadline_ms":900}"#,
+                chainEndpoints()
+            ))
+        }
+        prover.outcome = .success(Data(#""0x2a""#.utf8))
+        var seen = try await prove()
+        XCTAssertEqual(seen, ["result": "0x2a"])
+        XCTAssertEqual(prover.asked, [#"100 eth_getBalance ["0xAb", "latest"]"#])
+        prover.outcome = .failure(ColibriError.revert(data: "0x08c379a0"))
+        seen = try await prove()
+        XCTAssertEqual(seen, ["revert": ["data": "0x08c379a0"]])
+        prover.outcome = .failure(ColibriError.revert(data: ""))
+        seen = try await prove()
+        XCTAssertEqual(seen, ["failure": "error"], "no reason, no answer")
+        prover.outcome = .failure(ColibriError.rpcError("EVM execution failed: out of gas"))
+        seen = try await prove()
+        XCTAssertEqual(seen, ["failure": "capacity"])
+        prover.outcome = .failure(URLError(.notConnectedToInternet))
+        seen = try await prove()
+        XCTAssertEqual(seen, ["failure": "error"])
+
+        let count = prover.asked.count
+        seen = try await prove(generation: 1)
+        XCTAssertEqual(seen, ["not_sent": true])
+        for method in ["eth_getTransactionByHash", "eth_getTransactionReceipt"] {
+            seen = try await prove(method)
+            XCTAssertEqual(seen, ["failure": "error"], "it may not be in a block")
+        }
+        XCTAssertEqual(prover.asked.count, count)
     }
 
     // MARK: - The engine's life

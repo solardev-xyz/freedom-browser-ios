@@ -27,46 +27,76 @@ nonisolated struct NamingGenerations: Decodable, Equatable, Sendable {
 /// requests must be. The engine knows each server by a reference only: what
 /// it logs or reports names none.
 nonisolated final class CoreEndpoints: Sendable {
-    enum Purpose: Sendable {
-        case names
-        case tezos
+    /// A server the user or the app chose, and all it may be asked for.
+    struct Server: Hashable, Sendable {
+        enum Purpose: Hashable, Sendable {
+            case names
+            case tezos
+            /// A chain's data, by the chain's ID.
+            case chain(Int)
+            /// The proofs for it.
+            case prover(Int)
+        }
+
+        let url: URL
+        let purpose: Purpose
+    }
+
+    private struct State {
+        var names: [String: Server] = [:]
+        var chains: [String: Server] = [:]
+        var naming = NamingGenerations()
+        var chainGenerations: [Int: Int] = [:]
     }
 
     private let key = SymmetricKey(size: .bits256)
-    private let known = Mutex<[Purpose: [String: URL]]>([:])
-    private let latest = Mutex(NamingGenerations())
+    private let state = Mutex(State())
 
-    /// The same URL has the same reference for as long as the engine runs,
-    /// and no other.
-    func reference(to url: URL) -> String {
-        let code = HMAC<SHA256>.authenticationCode(for: Data(url.absoluteString.utf8), using: key)
+    /// The same server has the same reference for as long as the engine
+    /// runs, and no other.
+    func reference(to server: Server) -> String {
+        let text = "\(server.purpose) \(server.url.absoluteString)"
+        let code = HMAC<SHA256>.authenticationCode(for: Data(text.utf8), using: key)
         return "e" + code.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// The servers the engine may use from now on. A request for one that
-    /// was taken out fails, whenever the engine made it.
-    func allow(_ urls: [URL], for purpose: Purpose) {
-        let named = Dictionary(urls.map { (reference(to: $0), $0) }, uniquingKeysWith: { first, _ in first })
-        known.withLock { $0[purpose] = named }
+    /// The servers the engine may ask about names from now on. A request for
+    /// one that was taken out fails, whenever the engine made it.
+    func allowForNames(_ servers: [Server]) {
+        let named = byReference(servers)
+        state.withLock { $0.names = named }
     }
 
-    func url(_ reference: String, for purpose: Purpose) -> URL? {
-        known.withLock { $0[purpose]?[reference] }
+    /// The same for chain data.
+    func allowForChains(_ servers: [Server]) {
+        let named = byReference(servers)
+        state.withLock { $0.chains = named }
     }
 
-    /// The host to show for a reference in an answer.
-    func host(_ reference: String) -> String {
-        let url = known.withLock { known in known.values.lazy.compactMap { $0[reference] }.first }
-        guard let url, let host = url.host() else { return "a server" }
-        return url.port.map { "\(host):\($0)" } ?? host
+    private func byReference(_ servers: [Server]) -> [String: Server] {
+        Dictionary(servers.map { (reference(to: $0), $0) }) { first, _ in first }
+    }
+
+    func server(_ reference: String) -> Server? {
+        state.withLock { $0.names[reference] ?? $0.chains[reference] }
+    }
+
+    /// The host to show for a server in an answer.
+    func host(_ server: Wire.Server) -> String {
+        switch server {
+        case .label(let label): return label
+        case .reference(let reference):
+            guard let url = self.server(reference)?.url, let host = url.host() else { return "a server" }
+            return url.port.map { "\(host):\($0)" } ?? host
+        }
     }
 
     // MARK: - Generations
 
-    var generations: NamingGenerations { latest.withLock(\.self) }
+    var generations: NamingGenerations { state.withLock(\.naming) }
 
     /// What the engine said when it was told of a change.
-    func adopt(_ generations: NamingGenerations) { latest.withLock { $0.adopt(generations) } }
+    func adopt(_ generations: NamingGenerations) { state.withLock { $0.naming.adopt(generations) } }
 
     /// Whether the engine still wants what it asked for then. It asks for
     /// nothing twice, but a request may have waited here. `scope` is what
@@ -75,7 +105,22 @@ nonisolated final class CoreEndpoints: Sendable {
         generations?[keyPath: scope] != nil && !self.generations.isNewer(than: generations)
     }
 
+    /// The number of a chain's settings: the engine counts them up with each
+    /// change. Nil for a chain it doesn't have, or doesn't have any more.
+    func generation(ofChain id: Int) -> Int? { state.withLock { $0.chainGenerations[id] } }
+
+    /// Whether something still counts that the engine asked for, or said,
+    /// under these settings. Newer ones than the app has seen do.
+    func isCurrent(_ generation: Int, ofChain id: Int) -> Bool {
+        self.generation(ofChain: id).map { generation >= $0 } ?? false
+    }
+
+    func adopt(chains: [Int: Int]) { state.withLock { $0.chainGenerations = chains } }
+
     // MARK: - Providers
+
+    /// The most servers the engine takes for names, or for one chain.
+    static let maxServers = 64
 
     /// A number for the provider each URL reaches. A quorum counts
     /// providers: two URLs of one provider must not agree with each other

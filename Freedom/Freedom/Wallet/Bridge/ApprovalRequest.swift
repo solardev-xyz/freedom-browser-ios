@@ -133,7 +133,7 @@ struct AutoApproveOffer: Equatable {
 }
 
 /// Payload for `wallet_switchEthereumChain`. Both chains resolved against
-/// `ChainRegistry` before the sheet shows; unknown chains short-circuit
+/// `ChainStore` before the sheet shows; unknown chains short-circuit
 /// with EIP-3326's `4902` before reaching the sheet.
 struct SwitchChainDetails {
     let from: Chain

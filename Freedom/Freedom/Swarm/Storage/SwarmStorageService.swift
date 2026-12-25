@@ -22,7 +22,7 @@ struct SwarmStorageService {
     var ownerKey: @MainActor () -> (address: String, privateKey: Data)?
     var now: @MainActor () -> Date = { .now }
 
-    static func live(bee: BeeAPIClient, chain: ChainDataRouter, vault: Vault) -> SwarmStorageService {
+    static func live(bee: BeeAPIClient, chain: any ChainAccess, vault: Vault) -> SwarmStorageService {
         SwarmStorageService(
             nodeAddress: {
                 let dict = try await bee.getJSON("/addresses")
@@ -36,13 +36,11 @@ struct SwarmStorageService {
             },
             connect: { batchId, relay in await bee.connectStorageBatch(batchId: batchId, relay: relay) },
             postageCall: { data in
-                let answer = try await chain.request(
-                    chainID: SwarmStorage.gnosisChainID,
-                    method: "eth_call",
-                    params: [["to": SwarmStorage.postageStamp, "data": data], "latest"]
-                )
-                guard let result = answer.result as? String else { throw BeeAPIClient.Error.malformedResponse }
-                return (result, answer.trust.level == .verified)
+                let answer = try await chain.read(ChainAsk(
+                    chainID: SwarmStorage.gnosisChainID, method: "eth_call",
+                    params: [["to": .string(SwarmStorage.postageStamp), "data": .string(data)], "latest"]
+                ))
+                return (try answer.value(), answer.isVerified)
             },
             ownerKey: {
                 guard vault.state == .unlocked, let key = try? vault.signingKey(at: .beeWallet),
