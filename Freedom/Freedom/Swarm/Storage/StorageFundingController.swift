@@ -21,7 +21,7 @@ struct StorageFFI {
     /// `ant_deploy_chequebook`: deploy or adopt the chequebook and
     /// switch settlement on. Returns the address.
     var deployChequebook: @MainActor () async throws -> String
-    /// What became of a purchase begun at `start` that failed
+    /// What became of the purchases tried since `start` that failed
     /// (`AntChainBridge.purchaseOutcome`).
     var outcome: @MainActor (_ start: Date) async -> StoragePurchaseOutcome?
     /// `ant_storage_connect_batch`: use a plan the wallet owns already.
@@ -110,8 +110,10 @@ final class StorageFundingController {
 
     @ObservationIgnored private let ffi: StorageFFI
     @ObservationIgnored private var pollTask: Task<Void, Never>?
-    /// When the attempt that is being looked up began.
-    @ObservationIgnored private var attemptStart: Date?
+    /// When the first attempt began whose transactions aren't all settled.
+    /// Kept across further attempts and other plans: a transaction every
+    /// server turned down can still be mined later, when the fee falls.
+    @ObservationIgnored private var unsettledSince: Date?
     @ObservationIgnored private var isLookingUp = false
     /// While `.checking`: the plan is bought, and only the node doesn't
     /// have it yet.
@@ -244,8 +246,15 @@ final class StorageFundingController {
         pollTask = nil
         error = nil
         step = .activating
-        let start = Date.now
         defer { isActivating = false }
+        if let unsettledSince {
+            switch await ffi.outcome(unsettledSince) {
+            case .notBought, nil: break
+            case let earlier: return await settle(earlier, of: purchase, failure: Self.notBoughtText)
+            }
+        }
+        let since = unsettledSince ?? .now
+        unsettledSince = since
         do {
             switch purchase {
             case .buy(let plan):
@@ -256,13 +265,13 @@ final class StorageFundingController {
             await finish(purchase)
         } catch {
             log.warning("storage activation failed: \(error.localizedDescription, privacy: .public)")
-            attemptStart = start
-            await settle(await ffi.outcome(start), of: purchase, failure: error.localizedDescription)
+            await settle(await ffi.outcome(since), of: purchase, failure: error.localizedDescription)
         }
     }
 
     private func finish(_ purchase: Purchase) async {
         isBought = false
+        unsettledSince = nil
         step = .done
         log.info("storage \(String(describing: purchase), privacy: .public) activated")
         await onActivated?(purchase)
@@ -287,6 +296,7 @@ final class StorageFundingController {
             }
             await finish(purchase)
         case .notBought, nil:
+            if outcome == nil { unsettledSince = nil }
             // What went through before it failed changes what is missing.
             if let fresh = try? await requote(purchase) { quote = fresh }
             error = outcome == nil ? failure : Self.notBoughtText
@@ -310,10 +320,10 @@ final class StorageFundingController {
 
     /// Ask again what became of the purchase that wasn't confirmed.
     func lookUp() async {
-        guard step == .checking, !isLookingUp, let purchase, let attemptStart else { return }
+        guard step == .checking, !isLookingUp, let purchase, let unsettledSince else { return }
         isLookingUp = true
         defer { isLookingUp = false }
-        await settle(await ffi.outcome(attemptStart), of: purchase, failure: Self.notBoughtText)
+        await settle(await ffi.outcome(unsettledSince), of: purchase, failure: Self.notBoughtText)
     }
 
     static let notBoughtText = "Nothing was bought. Your node still holds the money, so you can try again."

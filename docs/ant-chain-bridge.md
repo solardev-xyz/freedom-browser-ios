@@ -70,7 +70,7 @@ Ant buys storage with a chain of transactions (swap, `approve`, `createBatch`), 
 | not mined: another transaction of the node has its number, or the count has passed it and the servers have had no receipt for 60 s, or every server asked turns it down and none has it waiting | nothing was bought: the user can try again, from a fresh price |
 | anything else, including servers that don't answer | open: the screen says so, looks again every 6 s and starts nothing |
 
-A lost transaction is therefore never written off because of its age: a second purchase could be mined next to it. The state is kept in memory only. After a restart, Ant's own scan finds a plan that was bought.
+A lost transaction is therefore never written off because of its age: a second purchase could be mined next to it. And a refusal isn't final: a purchase the servers turned down for its fee can still be mined from a peer of the light client when the fee falls. So the controller keeps the start of the first attempt that isn't settled, across further attempts and other plans, looks at everything sent since then again before it buys, and connects what was bought meanwhile. The state is kept in memory only. After a restart, Ant's own scan finds a plan that was bought.
 
 ## Lifecycle and threading
 

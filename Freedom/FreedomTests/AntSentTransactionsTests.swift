@@ -92,6 +92,10 @@ final class AntSentTransactionsTests: XCTestCase {
         var losesPurchases = false
         /// Still starting up.
         var isAvailable = true
+        /// Its peers hold purchases without mining them: the fee is too low.
+        var peersHold = false
+        private(set) var held: [String] = []
+        var onSending: (() -> Void)?
         private(set) var numbers: [UInt64] = []
         init(_ chain: Chain) { self.chain = chain }
 
@@ -102,7 +106,8 @@ final class AntSentTransactionsTests: XCTestCase {
         func result(method: String, params: [Any], chainID: Int) async throws -> Any {
             let raw = params[0] as! String, transaction = SignedTransactionInspector.fields(rawTransaction: raw)!
             numbers.append(transaction.nonce)
-            if !(losesPurchases && transaction.isStoragePurchase) { chain.mine(raw) }
+            onSending?()
+            if peersHold, transaction.isStoragePurchase { held.append(raw) } else if !(losesPurchases && transaction.isStoragePurchase) { chain.mine(raw) }
             return transaction.hash
         }
         func evidenceLabel(chainID: Int) -> String { "light client" }
@@ -202,6 +207,30 @@ final class AntSentTransactionsTests: XCTestCase {
 
     private func outcome() async -> StoragePurchaseOutcome? { await bridge.purchaseOutcome(since: started) }
 
+    private var connected: [String] = []
+
+    /// The real controller on this bridge, with a node that has the money.
+    private func controller() -> StorageFundingController {
+        let quote = StorageQuote(
+            depth: 20, days: 30, amountPerChunk: "1", totalCostBzz: "1", settlementDepositPlur: "0", settlementDepositBzz: "0",
+            capacityBytes: 1, accountBzzDisplay: "9", accountXdai: "1", accountXdaiDisplay: "1", neededBzz: "0", neededBzzDisplay: "0",
+            swapInput: "0", xdaiRequiredDisplay: "0", xdaiToSendDisplay: "0", sufficientFunds: true
+        )
+        let controller = StorageFundingController(ffi: StorageFFI(
+            quote: { _, _ in quote }, buy: { [unowned self] _, _, _, _ in try await buy() },
+            topupQuote: { _ in quote }, topup: { _, _ in }, status: { StorageStatus(enabled: true, batchID: nil) },
+            settlementDeposit: { throw NoReceipt() }, settlementTopup: { _ in throw NoReceipt() }, deployChequebook: { "" },
+            outcome: { [unowned self] start in await bridge.purchaseOutcome(since: start.addingTimeInterval(-1)) },
+            connect: { [unowned self] in connected.append($0) }
+        ))
+        keep.append(controller)
+        return controller
+    }
+
+    private func settle(_ condition: () -> Bool) async {
+        for _ in 0..<600 where !condition() { try? await Task.sleep(for: .milliseconds(5)) }
+    }
+
     private func createdBatches() -> Int { chain.calls.filter { $0 == Call.createBatch.selector }.count }
 
     // MARK: - The purchase of 2026-12-25
@@ -241,21 +270,9 @@ final class AntSentTransactionsTests: XCTestCase {
         client.losesPurchases = true
         bundle.registry.verifiedSources = [client]
         chain.sending = [.hangs]
-        let quote = StorageQuote(
-            depth: 20, days: 30, amountPerChunk: "1", totalCostBzz: "1", settlementDepositPlur: "0", settlementDepositBzz: "0",
-            capacityBytes: 1, accountBzzDisplay: "9", accountXdai: "1", accountXdaiDisplay: "1", neededBzz: "0", neededBzzDisplay: "0",
-            swapInput: "0", xdaiRequiredDisplay: "0", xdaiToSendDisplay: "0", sufficientFunds: true
-        )
-        var connected: [String] = []
-        let controller = StorageFundingController(ffi: StorageFFI(
-            quote: { _, _ in quote }, buy: { [unowned self] _, _, _, _ in try await buy() },
-            topupQuote: { _ in quote }, topup: { _, _ in }, status: { StorageStatus(enabled: true, batchID: nil) },
-            settlementDeposit: { throw NoReceipt() }, settlementTopup: { _ in throw NoReceipt() }, deployChequebook: { "" },
-            outcome: { [unowned self] _ in await outcome() }, connect: { connected.append($0) }
-        ))
-        keep.append(controller)
+        let controller = controller()
         await controller.start(.buy(StoragePlan.all[0]))
-        for _ in 0..<400 where controller.step != .checking { try await Task.sleep(for: .milliseconds(5)) }
+        await settle { controller.step == .checking }
         XCTAssertEqual(controller.step, .checking)
         await controller.activate()
         await controller.start(.buy(StoragePlan.all[1]))
@@ -273,6 +290,43 @@ final class AntSentTransactionsTests: XCTestCase {
         XCTAssertEqual(connected, [Self.batch])
         XCTAssertEqual(createdBatches(), 1)
         XCTAssertEqual(client.numbers, [5, 6], "nothing else was signed")
+    }
+
+    /// Every server turns the purchase down for its fee, but peers of the
+    /// light client keep it. The fee falls, and it is mined after the user
+    /// was told that nothing was bought: before or after the next tap.
+    func testAPurchaseTurnedDownAndMinedLaterIsNotBoughtTwice() async throws {
+        for minedAfterTheTap in [false, true] {
+            chain = Chain()
+            bridge = AntChainBridge(
+                router: ChainDataRouter(registry: bundle.registry, transport: chain.transport),
+                sent: AntSentTransactions(now: { [unowned self] in clock })
+            )
+            connected = []
+            let client = LightClient(chain)
+            client.peersHold = true
+            bundle.registry.verifiedSources = [client]
+            chain.sending = [.refuses("FeeTooLow, EffectivePriorityFeePerGas too low")]
+            let controller = controller()
+            await controller.start(.buy(StoragePlan.all[0]))
+            await settle { controller.error != nil }
+            XCTAssertEqual(controller.step, .payment)
+            XCTAssertEqual(controller.error, StorageFundingController.notBoughtText)
+            let purchase = try XCTUnwrap(client.held.first)
+
+            if minedAfterTheTap {
+                client.onSending = { [chain] in chain?.mine(purchase) }
+            } else {
+                chain.mine(purchase)
+            }
+            // Another plan is no way around it either.
+            await controller.start(.buy(StoragePlan.all[1]))
+            await settle { controller.step == .done || controller.step == .checking }
+            XCTAssertEqual(controller.step, .done)
+            XCTAssertEqual(connected, [Self.batch])
+            XCTAssertEqual(createdBatches(), 1)
+            XCTAssertEqual(client.numbers, minedAfterTheTap ? [5, 6, 6] : [5, 6])
+        }
     }
 
     // MARK: - The next number

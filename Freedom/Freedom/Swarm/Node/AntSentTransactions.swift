@@ -71,6 +71,7 @@ final class AntSentTransactions {
         guard let index = sent.firstIndex(where: { $0.hash == hash.lowercased() }), sent[index].succeeded == nil,
               elapsed(since: sent[index].lastSent) >= interval else { return nil }
         sent[index].lastSent = now()
+        sent[index].refused = false
         return sent[index]
     }
 

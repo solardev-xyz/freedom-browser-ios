@@ -193,7 +193,7 @@ final class AntChainBridge {
         }
     }
 
-    /// What became of the purchase the node tried since `start` and
+    /// What became of what the node tried to buy since `start` and
     /// reported as failed. The node waits a minute for each receipt and
     /// then gives up, whatever happens later. `nil` when it saw everything
     /// it sent being mined, and its own error says what went wrong.
