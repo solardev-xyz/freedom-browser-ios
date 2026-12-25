@@ -9,7 +9,8 @@ import web3
 /// block behind still names the number just used: the light client sends
 /// such a transaction without a word, and it can never be mined. And a
 /// purchase that got no confirmation in time may have been made all the
-/// same, so it has to be looked up before the user is offered another.
+/// same, so what became of it has to be known before the user is offered
+/// another.
 @MainActor
 final class AntSentTransactions {
     struct Sent: Equatable {
@@ -17,6 +18,8 @@ final class AntSentTransactions {
         /// The node's address, as it asked for its count before sending.
         let sender: String?
         let nonce: UInt64
+        /// The signed transaction, to send the very same one again.
+        let raw: String
         /// Buys or extends storage (`createBatch`, `topUp`); the others
         /// are the steps before it (swap, approval) and after.
         let isPurchase: Bool
@@ -28,6 +31,10 @@ final class AntSentTransactions {
         /// Since when its number is known to be used while no receipt
         /// shows for it.
         var numberUsedSince: Date?
+        /// When it last went out, and whether every server asked then
+        /// turned it down.
+        var lastSent: Date
+        var refused = false
     }
 
     /// How long a mined transaction's number outranks a lower count. The
@@ -47,25 +54,37 @@ final class AntSentTransactions {
         self.now = now
     }
 
-    func noteSending(_ transaction: SignedTransactionInspector.Fields) {
+    func noteSending(_ transaction: SignedTransactionInspector.Fields, raw: String) {
         sent.removeAll { $0.hash == transaction.hash }
         sent.append(Sent(
-            hash: transaction.hash, sender: address, nonce: transaction.nonce,
-            isPurchase: transaction.isStoragePurchase, sentAt: now()
+            hash: transaction.hash, sender: address, nonce: transaction.nonce, raw: raw,
+            isPurchase: transaction.isStoragePurchase, sentAt: now(), lastSent: now()
         ))
         sent.removeFirst(max(0, sent.count - Self.remembered))
     }
 
-    /// A server refused it: it isn't out.
-    func noteRefused(hash: String) {
-        sent.removeAll { $0.hash == hash && $0.succeeded == nil }
+    subscript(hash: String) -> Sent? { sent.first { $0.hash == hash.lowercased() } }
+
+    /// The transaction, if it has had `interval` to be mined and isn't.
+    /// It counts as sent again from here on.
+    func takeForResending(hash: String, after interval: TimeInterval) -> Sent? {
+        guard let index = sent.firstIndex(where: { $0.hash == hash.lowercased() }), sent[index].succeeded == nil,
+              elapsed(since: sent[index].lastSent) >= interval else { return nil }
+        sent[index].lastSent = now()
+        return sent[index]
+    }
+
+    func noteResent(hash: String, refused: Bool) {
+        guard let index = sent.firstIndex(where: { $0.hash == hash }) else { return }
+        sent[index].refused = refused
     }
 
     func noteReceipt(_ receipt: Any, for hash: String) {
         guard let receipt = receipt as? [String: Any],
               (receipt["transactionHash"] as? String)?.lowercased() == hash.lowercased(),
+              let status = receipt["status"] as? String, ["0x0", "0x1"].contains(status),
               let index = sent.firstIndex(where: { $0.hash == hash.lowercased() }), sent[index].succeeded == nil else { return }
-        sent[index].succeeded = receipt["status"] as? String == "0x1"
+        sent[index].succeeded = status == "0x1"
         sent[index].batchID = Self.createdBatch(receipt)
         guard let sender = sent[index].sender else { return }
         let next = sent[index].nonce + 1
@@ -84,11 +103,13 @@ final class AntSentTransactions {
         return nil
     }
 
+    /// The node asks for its own count only, and right before it sends.
+    func noteAsked(for address: String) { self.address = address.lowercased() }
+
     /// The count to answer `address` with: what the chain said, or the
     /// number after the last one known to be mined where that is higher.
     func count(_ answered: UInt64, for address: String) -> UInt64 {
         let address = address.lowercased()
-        self.address = address
         guard let mined = minedCount[address], now().timeIntervalSince(mined.at) < Self.countFloorLifetime else { return answered }
         return max(answered, mined.next)
     }
@@ -107,7 +128,6 @@ final class AntSentTransactions {
         }
     }
 
-    func age(of transaction: Sent) -> TimeInterval { now().timeIntervalSince(transaction.sentAt) }
     func elapsed(since date: Date) -> TimeInterval { now().timeIntervalSince(date) }
 }
 
@@ -116,8 +136,9 @@ enum StoragePurchaseOutcome: Equatable {
     /// It is on the chain; with the id of the plan it created, if it
     /// created one.
     case bought(batchID: String?)
-    /// It may still be mined: another one now could buy twice.
+    /// Something the node sent may still be mined: another purchase now
+    /// could buy twice.
     case open
-    /// It wasn't mined and never will be.
+    /// Nothing was bought, and nothing it sent can be mined any more.
     case notBought
 }

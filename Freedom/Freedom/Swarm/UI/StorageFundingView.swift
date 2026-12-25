@@ -180,7 +180,9 @@ struct StorageFundingView: View {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(purchaseTitle).font(.headline)
-                    Text("Send \(amount) xDAI on Gnosis Chain to your node. It buys the plan on its own once the transfer lands.")
+                    Text(funding.didAutoActivate
+                        ? "Send \(amount) xDAI on Gnosis Chain to your node, then try again."
+                        : "Send \(amount) xDAI on Gnosis Chain to your node. It buys the plan on its own once the transfer lands.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -343,9 +345,11 @@ struct StorageFundingView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 ProgressView()
-                Text("Checking your purchase…").font(.callout)
+                Text(funding.isBought ? "Connecting your plan…" : "Checking your purchase…").font(.callout)
             }
-            Text("Your node sent it, but Gnosis hasn't confirmed it yet. The app keeps checking, so you don't pay twice. This can take a few minutes. You don't need to do anything.")
+            Text(funding.isBought
+                ? "Your plan is bought. Your node is still loading it from Gnosis. You don't need to do anything."
+                : "Your node sent it, but Gnosis hasn't confirmed it yet. The app keeps checking, so you don't pay twice. This can take a few minutes. You don't need to do anything.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

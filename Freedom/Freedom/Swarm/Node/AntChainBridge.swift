@@ -40,11 +40,12 @@ final class AntChainBridge {
     /// Desktop `timeoutMs`: the whole routed request.
     static let requestTimeout: TimeInterval = 120
 
-    /// A purchase's number was used by something else, and no server has
-    /// shown a receipt for the purchase in this long: it wasn't mined.
-    static let receiptLag: TimeInterval = 30
-    /// No server has heard of a purchase after this long: it got lost.
-    static let lostAfter: TimeInterval = 180
+    /// Three blocks without a receipt: the same transaction goes out
+    /// again, through a public server.
+    static let resendAfter: TimeInterval = 15
+    /// A transaction's number is used, and the servers have said for this
+    /// long that they have no receipt for it: something else used it.
+    static let receiptLag: TimeInterval = 60
 
     private let router: ChainDataRouter
     let sent: AntSentTransactions
@@ -104,17 +105,12 @@ final class AntChainBridge {
                       transaction.chainID == Self.chainID else {
                     return Self.encode(Self.errorBody(id: id, code: -32602, message: "Expected a signed Gnosis transaction"))
                 }
-                sent.noteSending(transaction)
-                do {
-                    let receipt = try await withTimeout(Self.requestTimeout) {
-                        try await self.router.broadcast(chainID: Self.chainID, rawTransaction: rawTransaction)
-                    }
-                    result = receipt.hash
-                    source = receipt.source
-                } catch {
-                    if Self.isRefusal(error) { sent.noteRefused(hash: transaction.hash) }
-                    throw error
+                sent.noteSending(transaction, raw: rawTransaction)
+                let receipt = try await withTimeout(Self.requestTimeout) {
+                    try await self.router.broadcast(chainID: Self.chainID, rawTransaction: rawTransaction)
                 }
+                result = receipt.hash
+                source = receipt.source
             } else {
                 var options = ChainDataRouter.Options()
                 // Ant's polling must not queue ahead of wallet/app reads.
@@ -153,8 +149,10 @@ final class AntChainBridge {
         switch method {
         case "eth_getTransactionReceipt":
             sent.noteReceipt(result, for: first)
+            if result is NSNull { Task { await resend(first) } }
             return result
         case "eth_getTransactionCount":
+            sent.noteAsked(for: first)
             guard let answered = Self.quantity(result) else { return result }
             let count = sent.count(answered, for: first)
             if count > answered { log.info("[Ant chain] transaction count \(answered) is behind, using \(count)") }
@@ -164,47 +162,84 @@ final class AntChainBridge {
         }
     }
 
-    /// Whether every server asked turned the transaction down. A server
-    /// that didn't answer may have taken it, and one that knows it, or its
-    /// number, may say so because another did.
+    /// Send a transaction that isn't mined once more, exactly as signed:
+    /// it can't be mined twice. The light client is content when a single
+    /// peer took it, and says nothing when its number was used already.
+    private func resend(_ hash: String) async {
+        guard let transaction = sent.takeForResending(hash: hash, after: Self.resendAfter) else { return }
+        do {
+            let receipt = try await router.rebroadcast(chainID: Self.chainID, rawTransaction: transaction.raw)
+            sent.noteResent(hash: transaction.hash, refused: false)
+            log.info("[Ant chain] sent \(receipt.hash, privacy: .public) again via \(receipt.source.rawValue, privacy: .public)")
+        } catch {
+            sent.noteResent(hash: transaction.hash, refused: Self.isRefusal(error))
+            log.info("[Ant chain] sending \(transaction.hash, privacy: .public) again: \(Self.sanitize(ChainDataRouter.safeErrorMessage(Self.leaf(error))), privacy: .public)")
+        }
+    }
+
+    /// Whether every server asked judged the transaction and turned it
+    /// down. One that knows it already, or its number, may say so because
+    /// it was sent before; one that failed may have taken it.
     static func isRefusal(_ error: Swift.Error) -> Bool {
         switch error as? WalletRPC.Error {
         case .allProvidersFailed(let errors)?: !errors.isEmpty && errors.allSatisfy(isRefusal)
-        case .rpc(_, let message, _)?: message.range(of: "known|imported|nonce|replacement", options: [.regularExpression, .caseInsensitive]) == nil
-        case .insufficientFunds?, .noProviders?: true
+        case .rpc(_, let message, _)?:
+            message.range(
+                of: "insufficient ?funds|underpriced|fee ?too ?low|block base fee|intrinsic gas|gas ?limit|invalid (sender|chain|signature|transaction)",
+                options: [.regularExpression, .caseInsensitive]
+            ) != nil
+        case .insufficientFunds?: true
         default: false
         }
     }
 
     /// What became of the purchase the node tried since `start` and
-    /// reported as failed. The node waits a minute for a receipt and then
-    /// gives up, whatever happens later. `nil` when nothing it sent is
-    /// open or bought anything: its own error says what went wrong.
+    /// reported as failed. The node waits a minute for each receipt and
+    /// then gives up, whatever happens later. `nil` when it saw everything
+    /// it sent being mined, and its own error says what went wrong.
     func purchaseOutcome(since start: Date) async -> StoragePurchaseOutcome? {
-        // Steps follow a purchase too (the chequebook's), so it is the one
-        // that counts wherever it stands; without one, the last step
-        // before it.
-        let attempt = sent.sent.filter { $0.sentAt >= start }
-        guard let last = attempt.last(where: \.isPurchase) ?? attempt.last else { return nil }
-        if last.succeeded == nil, let receipt = await read("eth_getTransactionReceipt", [last.hash]) {
-            sent.noteReceipt(receipt, for: last.hash)
+        var isOpen = false, gaveUp = false
+        for transaction in sent.sent where transaction.sentAt >= start {
+            switch await fate(of: transaction.hash) {
+            case .mined(let batchID, let succeeded):
+                if transaction.isPurchase, succeeded { return .bought(batchID: batchID) }
+                if transaction.succeeded == nil { gaveUp = true }
+            case .open: isOpen = true
+            case .dead: gaveUp = true
+            }
         }
-        guard let known = sent.sent.first(where: { $0.hash == last.hash }) else { return nil }
-        if let succeeded = known.succeeded { return succeeded && known.isPurchase ? .bought(batchID: known.batchID) : nil }
-        if sent.isSuperseded(known) { return .notBought }
+        return isOpen ? .open : gaveUp ? .notBought : nil
+    }
 
-        guard let address = known.sender,
-              let mined = Self.quantity(await read("eth_getTransactionCount", [address, "latest"])) else { return .open }
-        if mined > known.nonce {
-            // The number is used. By this one, if the receipt is only late.
-            guard let since = sent.noteNumberUsed(hash: known.hash) else { return .open }
-            return sent.elapsed(since: since) >= Self.receiptLag ? .notBought : .open
+    private enum Fate {
+        case mined(batchID: String?, succeeded: Bool)
+        case open
+        case dead
+    }
+
+    private func fate(of hash: String) async -> Fate {
+        var hasNoReceipt = false
+        if sent[hash]?.succeeded == nil, let answer = await read("eth_getTransactionReceipt", [hash]) {
+            sent.noteReceipt(answer, for: hash)
+            hasNoReceipt = answer is NSNull
         }
-        // Not mined. Once no server has it waiting either, another try gets
-        // the same number, so at most one of the two can ever be mined.
-        guard sent.age(of: known) >= Self.lostAfter,
-              let waiting = Self.quantity(await read("eth_getTransactionCount", [address, "pending"])) else { return .open }
-        return waiting > known.nonce ? .open : .notBought
+        guard let transaction = sent[hash] else { return .open }
+        if let succeeded = transaction.succeeded { return .mined(batchID: transaction.batchID, succeeded: succeeded) }
+        if sent.isSuperseded(transaction) { return .dead }
+
+        guard let sender = transaction.sender,
+              let mined = Self.quantity(await read("eth_getTransactionCount", [sender, "latest"])) else { return .open }
+        if mined > transaction.nonce {
+            // The number is used. By this one, if only its receipt is late.
+            guard hasNoReceipt, let since = sent.noteNumberUsed(hash: hash) else { return .open }
+            return sent.elapsed(since: since) >= Self.receiptLag ? .dead : .open
+        }
+        // Not mined: help it along. It is dead only when no server takes
+        // it and none has it waiting.
+        await resend(hash)
+        guard sent[hash]?.refused == true,
+              let waiting = Self.quantity(await read("eth_getTransactionCount", [sender, "pending"])) else { return .open }
+        return waiting > transaction.nonce ? .open : .dead
     }
 
     private func read(_ method: String, _ params: [Any]) async -> Any? {

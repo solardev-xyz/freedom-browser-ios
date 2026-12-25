@@ -15,6 +15,8 @@ final class StorageFundingControllerTests: XCTestCase {
     private var activated: [StorageFundingController.Purchase] = []
     private var topupQuoteDays: [UInt64] = []
     private var outcomes: [StoragePurchaseOutcome?] = []
+    /// How long pricing a plan of so many days takes.
+    private var quoteDelays: [UInt64: Duration] = [:]
     private var connected: [String] = []
     /// How many times connecting fails before it works.
     private var connectFailures = 0
@@ -34,6 +36,7 @@ final class StorageFundingControllerTests: XCTestCase {
         let ffi = StorageFFI(
             quote: { [unowned self] depth, days in
                 quoteCalls += 1
+                if let delay = quoteDelays[days] { try await Task.sleep(for: delay) }
                 return quote(depth: depth, days: days, sufficient: sufficient)
             },
             buy: { [unowned self] depth, amount, immutable, cap in
@@ -66,7 +69,6 @@ final class StorageFundingControllerTests: XCTestCase {
             }
         )
         let c = StorageFundingController(ffi: ffi)
-        c.connectRetry = .milliseconds(5)
         c.onActivated = { [unowned self] purchase in activated.append(purchase) }
         keep.append(c)
         return c
@@ -217,9 +219,15 @@ final class StorageFundingControllerTests: XCTestCase {
         outcomes = [.bought(batchID: "0xbatch")]
         let c = controller()
         await c.start(.buy(StoragePlan.all[0]))
-        await settle(c, until: .done)
+        await settle(c, until: .checking)
+        XCTAssertTrue(c.isBought, "bought, but the node doesn't have it yet: not done, and not for sale again")
+        XCTAssertTrue(activated.isEmpty)
+        await c.lookUp()
+        XCTAssertEqual(c.step, .checking)
+        await c.lookUp()
         XCTAssertEqual(c.step, .done)
-        XCTAssertEqual(connected.count, 3, "a server may not have the plan yet")
+        XCTAssertEqual(connected.count, 3)
+        XCTAssertFalse(c.isBought)
         XCTAssertNil(c.error)
         XCTAssertEqual(buys.count, 1)
     }
@@ -238,18 +246,49 @@ final class StorageFundingControllerTests: XCTestCase {
         XCTAssertEqual(buys.count, 1)
     }
 
-    /// A plan the node can't connect now is found at its next start.
-    func testABoughtPlanIsNeverOfferedAgainBecauseConnectingFails() async {
+    /// The swap went through before the purchase failed: what is missing,
+    /// and how much may be swapped, is read again before another try.
+    func testAnotherTryStartsFromAFreshPrice() async {
         sufficient = true
         buyError = Boom()
-        connectFailures = .max
-        outcomes = [.bought(batchID: "0xbatch")]
+        outcomes = [.open]
         let c = controller()
         await c.start(.buy(StoragePlan.all[0]))
+        await settle(c, until: .checking)
+        let before = quoteCalls
+        sufficient = false
+        outcomes = [.notBought]
+        await c.lookUp()
+        XCTAssertEqual(quoteCalls, before + 1)
+        XCTAssertEqual(c.quote?.sufficientFunds, false)
+        XCTAssertTrue(c.didAutoActivate, "the page says that the user has to try again")
+    }
+
+    /// Two taps on Continue while the first price is on its way.
+    func testAPriceForAnEarlierChoiceBuysNothing() async {
+        sufficient = true
+        let c = controller()
+        quoteDelays = [30: .milliseconds(60), 7: .milliseconds(120)]
+        async let first: Void = c.start(.buy(StoragePlan.all[1]))
+        try? await Task.sleep(for: .milliseconds(10))
+        async let second: Void = c.start(.buy(StoragePlan.all[0]))
+        _ = await (first, second)
         await settle(c, until: .done)
-        XCTAssertEqual(c.step, .done)
-        XCTAssertEqual(connected.count, StorageFundingController.connectAttempts)
-        XCTAssertEqual(buys.count, 1)
+        XCTAssertEqual(buys.map(\.depth), [StoragePlan.all[0].depth])
+        XCTAssertEqual(activated, [.buy(StoragePlan.all[0])])
+    }
+
+    func testAPriceThatArrivesAfterGoingBackBuysNothing() async {
+        sufficient = true
+        let c = controller()
+        quoteDelays = [7: .milliseconds(60)]
+        async let started: Void = c.start(.buy(StoragePlan.all[0]))
+        try? await Task.sleep(for: .milliseconds(10))
+        c.back()
+        await started
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(c.step, .plan)
+        XCTAssertTrue(buys.isEmpty)
     }
 
     func testAnUnconfirmedExtensionNeedsNoConnecting() async {

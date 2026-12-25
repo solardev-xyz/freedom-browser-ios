@@ -95,7 +95,6 @@ final class StorageFundingController {
     /// default for published sites.
     static let immutable = true
     static let paymentPoll: Duration = .seconds(6)
-    static let connectAttempts = 5
 
     private(set) var step: Step = .plan
     private(set) var purchase: Purchase?
@@ -114,7 +113,12 @@ final class StorageFundingController {
     /// When the attempt that is being looked up began.
     @ObservationIgnored private var attemptStart: Date?
     @ObservationIgnored private var isLookingUp = false
-    @ObservationIgnored var connectRetry: Duration = .seconds(6)
+    /// While `.checking`: the plan is bought, and only the node doesn't
+    /// have it yet.
+    private(set) var isBought = false
+    /// Counts the purchases begun; a price that arrives for an earlier one
+    /// is dropped.
+    @ObservationIgnored private var session = 0
     /// Runs after a successful buy or extend (switch to light mode,
     /// refresh stamps).
     @ObservationIgnored var onActivated: (@MainActor (Purchase) async -> Void)?
@@ -144,21 +148,23 @@ final class StorageFundingController {
     func start(_ purchase: Purchase) async {
         // One purchase at a time: the running one may still go through.
         guard step != .activating, step != .checking else { return }
+        back()
         self.purchase = purchase
-        error = nil
-        didAutoActivate = false
+        let session = session
         do {
             let fresh = try await requote(purchase)
+            guard session == self.session else { return }
             quote = fresh
             step = .payment
             if fresh.sufficientFunds { activateIfNeeded() } else { startPolling() }
         } catch {
+            guard session == self.session else { return }
             self.error = error.localizedDescription
-            step = .plan
         }
     }
 
     func back() {
+        session += 1
         pollTask?.cancel()
         pollTask = nil
         step = .plan
@@ -185,6 +191,7 @@ final class StorageFundingController {
                 try? await Task.sleep(for: Self.paymentPoll)
                 guard let self, !Task.isCancelled, self.step == .payment, let purchase = self.purchase else { return }
                 guard let fresh = try? await self.requote(purchase) else { continue }
+                guard !Task.isCancelled, self.step == .payment, self.purchase == purchase else { return }
                 self.quote = fresh
                 if let plan = self.plan(of: purchase) { self.quotes[plan.id] = fresh }
                 if fresh.sufficientFunds {
@@ -198,11 +205,11 @@ final class StorageFundingController {
     /// Ask for a fresh quote now (pull to refresh, or after paying from
     /// the Freedom wallet).
     func refreshQuote() async {
-        guard let purchase else { return }
-        if let fresh = try? await requote(purchase) {
-            quote = fresh
-            if fresh.sufficientFunds, step == .payment { activateIfNeeded() }
-        }
+        guard step == .payment, let purchase else { return }
+        let session = session
+        guard let fresh = try? await requote(purchase), session == self.session, step == .payment else { return }
+        quote = fresh
+        if fresh.sufficientFunds { activateIfNeeded() }
     }
 
     private func requote(_ purchase: Purchase) async throws -> StorageQuote {
@@ -255,24 +262,33 @@ final class StorageFundingController {
     }
 
     private func finish(_ purchase: Purchase) async {
+        isBought = false
         step = .done
         log.info("storage \(String(describing: purchase), privacy: .public) activated")
         await onActivated?(purchase)
     }
 
-    /// Ant gives up on a receipt after a minute, and a plan that was
-    /// bought all the same can fail later (connecting it). So another try
-    /// is offered only once nothing from this one can still buy.
+    /// Ant gives up on a receipt after a minute, and once a plan is
+    /// bought, connecting it can fail. So another try is offered only when
+    /// nothing from this one can still be mined.
     private func settle(_ outcome: StoragePurchaseOutcome?, of purchase: Purchase, failure: String) async {
         switch outcome {
         case .open:
-            guard step != .checking else { return }
-            step = .checking
-            startLookingUp()
+            keepLookingUp()
         case .bought(let batchID):
-            if let batchID { await connect(batchID) }
+            if let batchID {
+                do { try await ffi.connect(batchID) } catch {
+                    // The servers the node asks may not have it yet.
+                    log.warning("connecting the bought plan failed: \(error.localizedDescription, privacy: .public)")
+                    isBought = true
+                    keepLookingUp()
+                    return
+                }
+            }
             await finish(purchase)
         case .notBought, nil:
+            // What went through before it failed changes what is missing.
+            if let fresh = try? await requote(purchase) { quote = fresh }
             error = outcome == nil ? failure : Self.notBoughtText
             step = .payment
             didAutoActivate = true
@@ -280,19 +296,9 @@ final class StorageFundingController {
         }
     }
 
-    /// The servers the node asks may not have the new plan yet. If it
-    /// can't be connected now, the node finds it at its next start.
-    private func connect(_ batchID: String) async {
-        for attempt in 1...Self.connectAttempts {
-            do { return try await ffi.connect(batchID) } catch {
-                log.warning("connecting the bought plan failed: \(error.localizedDescription, privacy: .public)")
-            }
-            if attempt < Self.connectAttempts { try? await Task.sleep(for: connectRetry) }
-        }
-    }
-
-    private func startLookingUp() {
-        pollTask?.cancel()
+    private func keepLookingUp() {
+        guard step != .checking else { return }
+        step = .checking
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: Self.paymentPoll)
@@ -310,7 +316,7 @@ final class StorageFundingController {
         await settle(await ffi.outcome(attemptStart), of: purchase, failure: Self.notBoughtText)
     }
 
-    static let notBoughtText = "The payment didn't go through, so nothing was bought. You can try again."
+    static let notBoughtText = "Nothing was bought. Your node still holds the money, so you can try again."
 
     // MARK: - Settlement deposit (existing installs)
 

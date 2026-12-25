@@ -391,6 +391,20 @@ final class ChainDataRouter {
         throw WalletRPC.Error.allProvidersFailed(sourceFailures)
     }
 
+    /// Send a transaction again that is out already, byte for byte the
+    /// same, through a public server only: the light client keeps sending
+    /// its own. Only where the policy lets public servers broadcast.
+    func rebroadcast(chainID: Int, rawTransaction: String) async throws -> BroadcastReceipt {
+        let policy = registry.policy(forChainID: chainID)
+        guard policy.broadcastOrder.contains(.direct) else { throw ChainSourceUnavailable(reason: "public servers may not broadcast") }
+        let answer = try await requestDirect(
+            chainID: chainID, method: "eth_sendRawTransaction", params: [rawTransaction], policy: policy,
+            options: .init(rejectNull: true)
+        )
+        guard let hash = answer.result as? String else { throw WalletRPC.Error.invalidResponse }
+        return BroadcastReceipt(hash: hash, source: .direct)
+    }
+
     // MARK: - Fee quote
 
     /// A gas price and the block it should be sanity-checked against,

@@ -59,17 +59,18 @@ Ant buys storage with a chain of transactions (swap, `approve`, `createBatch`), 
 
 **The next number.** Right after a transaction is mined, a server one block behind still answers with the number just used. Neither Myotis nor Colibri serves a `pending` count, so when the quorum disagrees, one server's answer decides. Myotis checks a number only against its own head, which trails too, so such a transaction goes out without an error and is never mined. So once a receipt has passed through the bridge, the sender's count is answered with at least that transaction's number plus one, for two minutes (`countFloorLifetime`). Only a mined transaction counts: one that was sent and lost would leave a gap nothing ever fills.
 
-**What became of it.** When a purchase fails, `StorageFundingController` asks `purchaseOutcome(since:)` before it offers another try:
+**The same transaction again.** Myotis reports success once a single peer took a transaction. If there is no receipt 15 s after sending (`resendAfter`, three blocks), the bridge sends the same signed bytes again through the public servers (`ChainDataRouter.rebroadcast`), and every 15 s from then on for as long as someone waits for it. That can't spend anything twice. It only happens where the chain's broadcast order lets public servers send.
+
+**What became of it.** When a purchase fails, `StorageFundingController` asks `purchaseOutcome(since:)` before it offers another try. It looks at every transaction the attempt sent:
 
 | Found | Outcome |
 | --- | --- |
-| a receipt with success for the purchase | bought: the plan's id is read from `BatchCreated` and connected (`ant_storage_connect_batch`) |
-| a mined step before it, a reverted purchase, a refusal by every server, nothing sent | Ant's own error stands, and the user can try again |
-| another transaction of the node was mined with its number, or the count has passed it for 30 s without a receipt | never mined: the user can try again |
-| not mined after three minutes, and not in the `pending` count | lost: another try gets the same number, so at most one of the two can be mined |
+| a receipt with success for the purchase | bought: the plan's id is read from `BatchCreated` and connected (`ant_storage_connect_batch`), again and again until the node has it |
+| everything was mined while Ant watched, or nothing was sent | Ant's own error stands, and the user can try again |
+| not mined: another transaction of the node has its number, or the count has passed it and the servers have had no receipt for 60 s, or every server asked turns it down and none has it waiting | nothing was bought: the user can try again, from a fresh price |
 | anything else, including servers that don't answer | open: the screen says so, looks again every 6 s and starts nothing |
 
-This is kept in memory only. After a restart, Ant's own scan finds a plan that was bought.
+A lost transaction is therefore never written off because of its age: a second purchase could be mined next to it. The state is kept in memory only. After a restart, Ant's own scan finds a plan that was bought.
 
 ## Lifecycle and threading
 
@@ -83,7 +84,7 @@ Errors forwarded to ant are sanitized (URLs replaced by `[url]`, control charact
 
 `AntChainBridgeTests`: routed read with id echo, allowlist and envelope validation, signed-Gnosis-only broadcast (typed and legacy), `-32000` re-coding, revert data pass-through, transport failure as error, the four ranks with the wording rules, quorum-only log scans with the wide budget, range-cap parsing, background admission never queueing behind Myotis, and the RLP inspector.
 
-`AntSentTransactionsTests`: a count behind the last mined transaction, one address's numbers never applied to another, every row of the table above, and the fields of legacy and typed transactions. `StorageFundingControllerTests`: no second purchase while the first is open.
+`AntSentTransactionsTests`, against a simulated chain and a node that takes the same steps as Ant: a purchase right after an approval while servers are behind, one the light client lost, one given up on while no server answered, every row of the table above, and the fields of legacy and typed transactions. `StorageFundingControllerTests`: no second purchase while the first is open, and a price that arrives for an earlier choice buys nothing.
 
 `LogScanRoutingTests`, against the three RPCs as measured on 2026-12-23: a first wallet scan in one answer, a catch-up wider than the quorum serves, a verifiable span that stays verified while members disagree or are down, a lowered limit, every endpoint down, scans that only a quorum may answer, learned caps and the refusal Ant narrows to, cap expiry and cooldown.
 

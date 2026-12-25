@@ -6,69 +6,127 @@ import web3
 /// the next one gets, and what became of a purchase the node gave up on.
 @MainActor
 final class AntSentTransactionsTests: XCTestCase {
-    /// A chain as its servers tell it, by host where they differ.
+    /// Gnosis with three public servers. A transaction they take is mined
+    /// at once if its number is next.
     private final class Chain: @unchecked Sendable {
-        private let lock = NSLock()
-        private var _mined: UInt64 = 5
-        private var _waiting: UInt64?
-        private var _behind: [String: UInt64] = [:]
-        private var _receipts: [String: String] = [:]
-        private var _creates: Set<String> = []
-        private var _refusal: String?
-        private var _silent = false
+        enum Sending { case takes, refuses(String), hangs, takesAndHangs, holds }
 
-        var mined: UInt64 { get { lock.withLock { _mined } } set { lock.withLock { _mined = newValue } } }
-        /// The count with what waits in the pool; the mined one if unset.
-        var waiting: UInt64? { get { lock.withLock { _waiting } } set { lock.withLock { _waiting = newValue } } }
-        /// Servers that still give an older count.
-        var behind: [String: UInt64] { get { lock.withLock { _behind } } set { lock.withLock { _behind = newValue } } }
-        /// Hash to receipt status.
-        var receipts: [String: String] { get { lock.withLock { _receipts } } set { lock.withLock { _receipts = newValue } } }
-        /// Transactions whose receipt has a new plan.
-        var creates: Set<String> { get { lock.withLock { _creates } } set { lock.withLock { _creates = newValue } } }
-        var refusal: String? { get { lock.withLock { _refusal } } set { lock.withLock { _refusal = newValue } } }
-        /// Takes a transaction and never answers.
-        var silent: Bool { get { lock.withLock { _silent } } set { lock.withLock { _silent = newValue } } }
+        private let lock = NSRecursiveLock()
+        private(set) var mined: UInt64 = 5
+        /// Mined transactions in order, and their receipts' status.
+        private(set) var calls: [String] = []
+        private var receipts: [String: String] = [:]
+        private var creates: Set<String> = []
+        private var pool: [UInt64: String] = [:]
+        /// Sent to a public server, by anyone.
+        private(set) var publicSends: [String] = []
+        /// The first server's behaviour, and the others'.
+        var sending: [Sending] = [.takes]
+        /// How many blocks a server is behind when it is asked for a count.
+        var lag: [String: UInt64] = [:]
+        var hidesReceipts = false, receiptsFail = false
+
+        func mine(_ raw: String, status: String = "0x1") {
+            lock.withLock {
+                let transaction = SignedTransactionInspector.fields(rawTransaction: raw)!
+                guard transaction.nonce == mined else { return }
+                mined += 1
+                pool[transaction.nonce] = nil
+                calls.append(transaction.selector)
+                receipts[transaction.hash] = status
+                if transaction.selector == Call.createBatch.selector { creates.insert(transaction.hash) }
+            }
+        }
+
+        func useNumber() { lock.withLock { mined += 1 } }
+
+        private func take(_ raw: String, host: String) throws -> [String: Any] {
+            let transaction = SignedTransactionInspector.fields(rawTransaction: raw)!
+            publicSends.append(transaction.hash)
+            let index = Int(host.dropFirst().prefix(1))! - 1
+            switch sending[min(index, sending.count - 1)] {
+            case .refuses(let message): return ["error": ["code": -32000, "message": message]]
+            case .hangs: throw URLError(.timedOut)
+            case .takesAndHangs: mine(raw); throw URLError(.timedOut)
+            case .holds: pool[transaction.nonce] = raw
+            case .takes:
+                if transaction.nonce < mined { return ["error": ["code": -32000, "message": "nonce too low"]] }
+                mine(raw)
+            }
+            return ["result": transaction.hash]
+        }
 
         var transport: ChainDataRouter.Transport {
             { [self] url, body, _ in
-                let request = try JSONSerialization.jsonObject(with: body) as! [String: Any]
-                let params = request["params"] as! [Any]
-                let answer: [String: Any]
-                switch request["method"] as! String {
-                case "eth_getTransactionCount":
-                    let count = behind[url.host!] ?? (params[1] as! String == "pending" ? waiting ?? mined : mined)
-                    answer = ["result": "0x" + String(count, radix: 16)]
-                case "eth_getTransactionReceipt":
-                    let hash = params[0] as! String
-                    let created: [String: Any] = [
-                        "address": SwarmStorage.postageStamp,
-                        "topics": ["0x9b088e2c89b322a3c1d81515e1c88db3d386d022926f0e2d0b9b5813b7413d58", "0x" + String(repeating: "c7", count: 32)],
-                    ]
-                    answer = ["result": receipts[hash].map {
-                        ["transactionHash": hash, "status": $0, "logs": creates.contains(hash) ? [created] : []] as Any
-                    } ?? NSNull()]
-                case "eth_sendRawTransaction":
-                    if silent { throw URLError(.timedOut) }
-                    if let refusal {
-                        answer = ["error": ["code": -32000, "message": refusal]]
-                    } else {
-                        answer = ["result": SignedTransactionInspector.fields(rawTransaction: params[0] as! String)!.hash]
+                try lock.withLock {
+                    let request = try JSONSerialization.jsonObject(with: body) as! [String: Any]
+                    let params = request["params"] as! [Any]
+                    let answer: [String: Any]
+                    switch request["method"] as! String {
+                    case "eth_getTransactionCount":
+                        let waiting = params[1] as! String == "pending" ? UInt64(pool.count) : 0
+                        answer = ["result": "0x" + String(mined + waiting - (lag[url.host!] ?? 0), radix: 16)]
+                    case "eth_getTransactionReceipt":
+                        if receiptsFail { throw URLError(.timedOut) }
+                        let hash = params[0] as! String
+                        let created: [String: Any] = [
+                            "address": SwarmStorage.postageStamp,
+                            "topics": ["0x9b088e2c89b322a3c1d81515e1c88db3d386d022926f0e2d0b9b5813b7413d58", AntSentTransactionsTests.batch],
+                        ]
+                        answer = ["result": (hidesReceipts ? nil : receipts[hash]).map {
+                            ["transactionHash": hash, "status": $0, "logs": creates.contains(hash) ? [created] : []] as Any
+                        } ?? NSNull()]
+                    case "eth_sendRawTransaction": answer = try take(params[0] as! String, host: url.host!)
+                    default: throw URLError(.unsupportedURL)
                     }
-                default: throw URLError(.unsupportedURL)
+                    return try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1].merging(answer) { $1 })
                 }
-                return try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1].merging(answer) { $1 })
             }
         }
     }
 
-    private enum Call { case approve, createBatch, topUp }
+    /// The built-in client: says "sent" whatever becomes of it.
+    private final class LightClient: ChainDataSource {
+        let chain: Chain
+        /// Hands the network nothing (its only peer dropped it).
+        var losesPurchases = false
+        private(set) var numbers: [UInt64] = []
+        init(_ chain: Chain) { self.chain = chain }
 
+        let kind = ChainSource.myotis
+        let sourceName = "myotis"
+        func isAvailable(chainID: Int) -> Bool { true }
+        func serves(method: String, params: [Any], chainID: Int) -> Bool { method == "eth_sendRawTransaction" }
+        func result(method: String, params: [Any], chainID: Int) async throws -> Any {
+            let raw = params[0] as! String, transaction = SignedTransactionInspector.fields(rawTransaction: raw)!
+            numbers.append(transaction.nonce)
+            if !(losesPurchases && transaction.isStoragePurchase) { chain.mine(raw) }
+            return transaction.hash
+        }
+        func evidenceLabel(chainID: Int) -> String { "light client" }
+        func verifiedHead(chainID: Int) -> UInt64? { nil }
+    }
+
+    private enum Call: CaseIterable {
+        case approve, createBatch, topUp
+        var to: String { self == .approve ? AntChainBridge.xbzzToken : SwarmStorage.postageStamp }
+        var selector: String {
+            switch self {
+            case .approve: "095ea7b3"
+            case .createBatch: SwarmStorage.selector("createBatch(address,uint256,uint8,uint8,bytes32,bool)")
+            case .topUp: SwarmStorage.selector("topUp(bytes32,uint256)")
+            }
+        }
+    }
+
+    nonisolated private static let batch = "0x" + String(repeating: "c7", count: 32)
+    private let node = "0x" + String(repeating: "ab", count: 20)
     private var bundle: ChainStackBundle!
     private var chain: Chain!
     private var bridge: AntChainBridge!
     private var clock = Date.now
-    private let node = "0x" + String(repeating: "ab", count: 20)
+    private var started = Date.distantPast
+    private var keep: [AnyObject] = []
 
     override func setUp() async throws {
         try await super.setUp()
@@ -76,6 +134,7 @@ final class AntSentTransactionsTests: XCTestCase {
         bundle.chainStore.updateRPCURLs(forChainID: 100, ["https://g1.example", "https://g2.example", "https://g3.example"])
         chain = Chain()
         clock = .now
+        started = clock
         bridge = AntChainBridge(
             router: ChainDataRouter(registry: bundle.registry, transport: chain.transport),
             sent: AntSentTransactions(now: { [unowned self] in clock })
@@ -90,111 +149,187 @@ final class AntSentTransactionsTests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(XCTUnwrap(answer).utf8)) as? [String: Any])
     }
 
-    private func nextNumber() async throws -> String? {
-        try await ask("eth_getTransactionCount", [node, "pending"])["result"] as? String
+    private func nextNumber(for address: String? = nil) async throws -> UInt64 {
+        let answer = try await ask("eth_getTransactionCount", [address ?? node, "pending"])["result"] as? String
+        return try XCTUnwrap(UInt64(XCTUnwrap(answer).dropFirst(2), radix: 16))
     }
 
-    private func transaction(_ call: Call, nonce: Int, typed: Bool = false) -> String {
-        let to: String, function: String
-        switch call {
-        case .approve: (to, function) = (AntChainBridge.xbzzToken, "approve(address,uint256)")
-        case .createBatch: (to, function) = (SwarmStorage.postageStamp, "createBatch(address,uint256,uint8,uint8,bytes32,bool)")
-        case .topUp: (to, function) = (SwarmStorage.postageStamp, "topUp(bytes32,uint256)")
-        }
-        let target = to.web3.hexData!, data = (SwarmStorage.selector(function) + String(repeating: "00", count: 32)).web3.hexData!
-        let (r, s) = (Data([0x01]), Data([0x02]))
+    /// `salt` makes two otherwise equal transactions differ, as a batch's
+    /// random part does.
+    private func transaction(_ call: Call, nonce: UInt64, salt: Int = 0, typed: Bool = false) -> String {
+        let target = call.to.web3.hexData!
+        let data = call.selector.web3.hexData! + Data(repeating: UInt8(salt), count: 32)
+        let (r, s) = (Data([0x01]), Data([0x02])), number = Int(nonce)
         let body = typed
-            ? Data([0x02]) + RLP.encode([100, nonce, 1, 1, 21_000, target, 0, data, [Any](), 0, r, s])!
-            : RLP.encode([nonce, 1, 21_000, target, 0, data, 235, r, s])!
+            ? Data([0x02]) + RLP.encode([100, number, 1, 1, 21_000, target, 0, data, [Any](), 0, r, s])!
+            : RLP.encode([number, 1, 21_000, target, 0, data, 235, r, s])!
         return "0x" + body.map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Sends it as the node does, asking for its count first, and returns
-    /// its hash.
+    /// One step as Ant takes it: ask for the number, sign, send, wait up to
+    /// a minute for the receipt. Returns the transaction and its receipt.
     @discardableResult
-    private func send(_ call: Call, nonce: Int) async throws -> String {
-        _ = try await nextNumber()
-        let raw = transaction(call, nonce: nonce)
-        _ = try await ask("eth_sendRawTransaction", [raw])
-        return try XCTUnwrap(SignedTransactionInspector.fields(rawTransaction: raw)).hash
+    private func step(_ call: Call, waits: Bool = true) async throws -> (raw: String, status: String?) {
+        salt += 1
+        let raw = transaction(call, nonce: try await nextNumber(), salt: salt)
+        let hash = try XCTUnwrap(SignedTransactionInspector.fields(rawTransaction: raw)).hash
+        guard try await ask("eth_sendRawTransaction", [raw])["result"] as? String == hash, waits else { return (raw, nil) }
+        for _ in 0..<12 {
+            let receipt = try await ask("eth_getTransactionReceipt", [hash])["result"] as? [String: Any]
+            if let receipt { return (raw, receipt["status"] as? String) }
+            clock += 5
+            await Task.yield()
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        return (raw, nil)
+    }
+    private var salt = 0
+
+    private struct NoReceipt: LocalizedError { var errorDescription: String? { "no receipt arrived within 60s; it may still be mined" } }
+
+    private func buy() async throws {
+        for call in [Call.approve, .createBatch] {
+            guard try await step(call).status == "0x1" else { throw NoReceipt() }
+        }
     }
 
-    private func receipt(_ hash: String) async throws { _ = try await ask("eth_getTransactionReceipt", [hash]) }
+    /// A server that didn't answer sits out for a while by the real clock.
+    private func serversAreAskedAgain() {
+        for host in ["g1", "g2", "g3"] { bundle.registry.markSuccess(url: URL(string: "https://\(host).example")!, chainID: 100) }
+    }
+
+    private func outcome() async -> StoragePurchaseOutcome? { await bridge.purchaseOutcome(since: started) }
+
+    private func createdBatches() -> Int { chain.calls.filter { $0 == Call.createBatch.selector }.count }
+
+    // MARK: - The purchase of 2026-12-25
+
+    /// The approval was mined, the servers then disagreed about the count,
+    /// the one asked was behind, and the purchase went out with the
+    /// approval's number: sent without an error, and never mined.
+    func testThePurchaseAfterAnApprovalDoesntGetItsNumber() async throws {
+        let client = LightClient(chain)
+        bundle.registry.verifiedSources = [client]
+        try await step(.approve)
+        for lag: [String: UInt64] in [["g1.example": 1], ["g1.example": 1, "g2.example": 1, "g3.example": 1]] {
+            chain.lag = lag
+            try await step(.createBatch)
+        }
+        XCTAssertEqual(client.numbers, [5, 6, 7])
+        XCTAssertEqual(createdBatches(), 2)
+    }
+
+    /// The light client's only peer dropped it: the same transaction goes
+    /// to a public server while Ant still waits.
+    func testAPurchaseTheLightClientLostIsSentAgain() async throws {
+        let client = LightClient(chain)
+        client.losesPurchases = true
+        bundle.registry.verifiedSources = [client]
+        try await buy()
+        XCTAssertEqual(chain.publicSends.count, 1)
+        XCTAssertEqual(createdBatches(), 1)
+        let became = await outcome()
+        XCTAssertEqual(became, .bought(batchID: Self.batch))
+    }
+
+    /// Ant gave up while no server answered. When they are back, the first
+    /// purchase goes through, and the user never gets to buy another.
+    func testAPurchaseGivenUpOnIsFinishedNotRepeated() async throws {
+        let client = LightClient(chain)
+        client.losesPurchases = true
+        bundle.registry.verifiedSources = [client]
+        chain.sending = [.hangs]
+        let quote = StorageQuote(
+            depth: 20, days: 30, amountPerChunk: "1", totalCostBzz: "1", settlementDepositPlur: "0", settlementDepositBzz: "0",
+            capacityBytes: 1, accountBzzDisplay: "9", accountXdai: "1", accountXdaiDisplay: "1", neededBzz: "0", neededBzzDisplay: "0",
+            swapInput: "0", xdaiRequiredDisplay: "0", xdaiToSendDisplay: "0", sufficientFunds: true
+        )
+        var connected: [String] = []
+        let controller = StorageFundingController(ffi: StorageFFI(
+            quote: { _, _ in quote }, buy: { [unowned self] _, _, _, _ in try await buy() },
+            topupQuote: { _ in quote }, topup: { _, _ in }, status: { StorageStatus(enabled: true, batchID: nil) },
+            settlementDeposit: { throw NoReceipt() }, settlementTopup: { _ in throw NoReceipt() }, deployChequebook: { "" },
+            outcome: { [unowned self] _ in await outcome() }, connect: { connected.append($0) }
+        ))
+        keep.append(controller)
+        await controller.start(.buy(StoragePlan.all[0]))
+        for _ in 0..<400 where controller.step != .checking { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(controller.step, .checking)
+        await controller.activate()
+        await controller.start(.buy(StoragePlan.all[1]))
+        clock += 3600
+        await controller.lookUp()
+        XCTAssertEqual(controller.step, .checking, "however long it takes")
+        XCTAssertEqual(createdBatches(), 0)
+
+        chain.sending = [.takes]
+        serversAreAskedAgain()
+        clock += AntChainBridge.resendAfter
+        await controller.lookUp()
+        await controller.lookUp()
+        XCTAssertEqual(controller.step, .done)
+        XCTAssertEqual(connected, [Self.batch])
+        XCTAssertEqual(createdBatches(), 1)
+        XCTAssertEqual(client.numbers, [5, 6], "nothing else was signed")
+    }
 
     // MARK: - The next number
 
-    /// 2026-12-25 on a phone: the approval was mined, the servers then
-    /// disagreed about the count, the one asked was behind, and the
-    /// purchase went out with the approval's number.
-    func testAServerThatIsBehindDoesntHandOutAUsedNumber() async throws {
-        let approval = try await send(.approve, nonce: 5)
-        chain.receipts[approval] = "0x1"
-        chain.mined = 6
-        try await receipt(approval)
-        let stranger = try await ask("eth_getTransactionCount", ["0x" + String(repeating: "cd", count: 20), "pending"])
-        chain.mined = 2
-        XCTAssertEqual(stranger["result"] as? String, "0x6")
-        let other = try await ask("eth_getTransactionCount", ["0x" + String(repeating: "cd", count: 20), "pending"])
-        XCTAssertEqual(other["result"] as? String, "0x2", "the numbers belong to one address")
-        chain.mined = 6
-
-        chain.behind = ["g1.example": 5]
+    func testNumbersBelongToOneAddressAndAHigherCountStands() async throws {
+        try await step(.approve)
+        chain.lag = ["g1.example": 1, "g2.example": 1, "g3.example": 1]
         var next = try await nextNumber()
-        XCTAssertEqual(next, "0x6")
-        chain.behind = ["g1.example": 5, "g2.example": 5, "g3.example": 5]
+        XCTAssertEqual(next, 6)
+        next = try await nextNumber(for: "0x" + String(repeating: "cd", count: 20))
+        XCTAssertEqual(next, 5)
+        chain.lag = [:]
+        chain.useNumber()
         next = try await nextNumber()
-        XCTAssertEqual(next, "0x6", "even if all are behind")
-
-        chain.behind = [:]
-        chain.waiting = 8
-        next = try await nextNumber()
-        XCTAssertEqual(next, "0x8", "a higher count stands")
+        XCTAssertEqual(next, 7)
     }
 
     func testAnUnconfirmedTransactionDoesntRaiseTheNumber() async throws {
-        let approval = try await send(.approve, nonce: 5)
-        try await receipt(approval)
+        chain.sending = [.hangs]
+        try await step(.approve)
+        serversAreAskedAgain()
         let next = try await nextNumber()
-        XCTAssertEqual(next, "0x5", "it may never be mined, and the next one would wait for it forever")
+        XCTAssertEqual(next, 5, "it may never be mined, and the next one would wait for it forever")
     }
 
     func testTheChainHasTheSayAgainAfterAWhile() async throws {
-        let approval = try await send(.approve, nonce: 5)
-        chain.receipts[approval] = "0x1"
-        try await receipt(approval)
+        try await step(.approve)
+        chain.lag = ["g1.example": 1, "g2.example": 1, "g3.example": 1]
         clock += AntSentTransactions.countFloorLifetime - 1
         var next = try await nextNumber()
-        XCTAssertEqual(next, "0x6")
+        XCTAssertEqual(next, 6)
         clock += 2
         next = try await nextNumber()
-        XCTAssertEqual(next, "0x5")
+        XCTAssertEqual(next, 5)
     }
 
     // MARK: - What became of a purchase
 
-    private func outcome() async -> StoragePurchaseOutcome? { await bridge.purchaseOutcome(since: started) }
-    private var started = Date.distantPast
-
-    func testNothingSentIsNoPurchase() async throws {
-        let before = await outcome()
-        XCTAssertNil(before)
-        try await send(.createBatch, nonce: 5)
+    func testNothingSentSinceIsNoPurchase() async throws {
+        var became = await outcome()
+        XCTAssertNil(became)
+        chain.sending = [.hangs]
+        try await step(.createBatch, waits: false)
         clock += 1
         started = clock
-        let later = await outcome()
-        XCTAssertNil(later, "an earlier attempt's transaction isn't this one's")
+        became = await outcome()
+        XCTAssertNil(became, "an earlier attempt's transaction isn't this one's")
     }
 
-    func testAPurchaseMinedLateIsBought() async throws {
+    func testAPurchaseMinedAfterAntGaveUpIsBought() async throws {
         for call in [Call.createBatch, .topUp] {
-            let purchase = try await send(call, nonce: Int(chain.mined))
+            chain.hidesReceipts = true
+            let status = try await step(call).status
+            XCTAssertNil(status)
             var became = await outcome()
             XCTAssertEqual(became, .open)
-            chain.receipts[purchase] = "0x1"
-            if call == .createBatch { chain.creates = [purchase] }
-            chain.mined += 1
+            chain.hidesReceipts = false
             became = await outcome()
-            XCTAssertEqual(became, .bought(batchID: call == .createBatch ? "0x" + String(repeating: "c7", count: 32) : nil))
+            XCTAssertEqual(became, .bought(batchID: call == .createBatch ? Self.batch : nil))
             clock += 1
             started = clock
         }
@@ -202,84 +337,126 @@ final class AntSentTransactionsTests: XCTestCase {
 
     /// The chequebook's transactions follow the purchase.
     func testAPurchaseCountsWhateverWasSentAfterIt() async throws {
-        let purchase = try await send(.createBatch, nonce: 5)
-        chain.receipts[purchase] = "0x1"
-        chain.mined = 6
-        try await receipt(purchase)
-        try await send(.approve, nonce: 6)
+        try await step(.createBatch)
+        chain.sending = [.hangs]
+        try await step(.approve, waits: false)
         let became = await outcome()
-        XCTAssertEqual(became, .bought(batchID: nil))
+        XCTAssertEqual(became, .bought(batchID: Self.batch))
     }
 
-    func testAMinedApprovalIsNoPurchaseAndARevertedOneNeither() async throws {
-        let approval = try await send(.approve, nonce: 5)
+    /// Another payment of the node may follow a step that is still out.
+    func testEveryStepHasToBeSettled() async throws {
+        chain.sending = [.holds]
+        let first = try await step(.approve, waits: false).raw
+        try await step(.approve, waits: false)
+        clock += 3600
         var became = await outcome()
-        XCTAssertEqual(became, .open, "a step before it that is still out holds the next try too")
-        chain.receipts[approval] = "0x1"
+        XCTAssertEqual(became, .open)
+        chain.mine(first)
         became = await outcome()
-        XCTAssertNil(became, "the node's own error says what went wrong")
-        let purchase = try await send(.createBatch, nonce: 6)
-        chain.receipts[purchase] = "0x0"
-        became = await outcome()
+        XCTAssertEqual(became, .open)
+    }
+
+    func testAStepMinedLateIsNoPurchase() async throws {
+        chain.hidesReceipts = true
+        try await step(.approve)
+        chain.hidesReceipts = false
+        let became = await outcome()
+        XCTAssertEqual(became, .notBought)
+    }
+
+    func testWhatAntSawItselfIsLeftToItsOwnError() async throws {
+        try await step(.approve)
+        var became = await outcome()
         XCTAssertNil(became)
+        chain.sending = [.holds]
+        let purchase = try await step(.createBatch, waits: false).raw
+        chain.mine(purchase, status: "0x0")
+        _ = try await ask("eth_getTransactionReceipt", [try XCTUnwrap(SignedTransactionInspector.fields(rawTransaction: purchase)).hash])
+        became = await outcome()
+        XCTAssertNil(became, "reverted")
     }
 
     func testAPurchaseWithAUsedNumberCanNeverBuy() async throws {
-        let approval = try await send(.approve, nonce: 5)
-        chain.receipts[approval] = "0x1"
-        try await receipt(approval)
-        try await send(.createBatch, nonce: 5)
+        try await step(.approve)
+        _ = try await ask("eth_sendRawTransaction", [transaction(.createBatch, nonce: 5)])
         let became = await outcome()
         XCTAssertEqual(became, .notBought)
     }
 
     func testAUsedNumberWithoutAReceiptIsGivenTime() async throws {
-        let purchase = try await send(.createBatch, nonce: 5)
-        chain.mined = 6
+        chain.hidesReceipts = true
+        try await step(.createBatch, waits: false)
         var became = await outcome()
         XCTAssertEqual(became, .open, "its own receipt may only be late")
-        clock += AntChainBridge.receiptLag - 1
+        clock += AntChainBridge.receiptLag
+        chain.receiptsFail = true
         became = await outcome()
-        XCTAssertEqual(became, .open)
-        clock += 1
-        became = await outcome()
-        XCTAssertEqual(became, .notBought)
-        chain.receipts[purchase] = "0x1"
-        became = await outcome()
-        XCTAssertEqual(became, .bought(batchID: nil), "a receipt always has the last word")
-    }
-
-    func testAPurchaseNoServerKnowsIsLostOnlyAfterAWhile() async throws {
-        try await send(.createBatch, nonce: 5)
-        clock += AntChainBridge.lostAfter - 1
-        var became = await outcome()
-        XCTAssertEqual(became, .open)
-        clock += 1
-        chain.waiting = 6
-        became = await outcome()
-        XCTAssertEqual(became, .open, "a server has it waiting")
-        chain.waiting = nil
+        XCTAssertEqual(became, .open, "no answer isn't \"no receipt\"")
+        chain.receiptsFail = false
+        serversAreAskedAgain()
         became = await outcome()
         XCTAssertEqual(became, .notBought)
+        chain.hidesReceipts = false
+        became = await outcome()
+        XCTAssertEqual(became, .bought(batchID: Self.batch), "a receipt always has the last word")
     }
 
-    func testARefusedPurchaseIsNotOutButAnUnansweredOneMayBe() async throws {
-        chain.refusal = "transaction underpriced"
-        try await send(.createBatch, nonce: 5)
+    /// Dead only when every server judged it and none has it waiting.
+    func testOnlyARefusalByEveryServerEndsIt() async throws {
+        chain.sending = [.refuses("insufficient funds for gas * price + value")]
+        try await step(.createBatch, waits: false)
         var became = await outcome()
-        XCTAssertNil(became)
-        for message in ["already known", "nonce too low"] {
-            chain.refusal = message
-            try await send(.createBatch, nonce: 5)
+        XCTAssertEqual(became, .open, "too soon to ask again")
+        for (sending, expected) in [
+            ([.hangs, .refuses("transaction underpriced")], .open),
+            ([.refuses("already known")], .open),
+            ([.refuses("nonce too low")], .open),
+            ([.refuses("upstream timed out")], .open),
+            ([.holds], .open),
+            ([.refuses("transaction underpriced")], .open),
+        ] as [([Chain.Sending], StoragePurchaseOutcome)] {
+            chain.sending = sending
+            serversAreAskedAgain()
+            clock += AntChainBridge.resendAfter
             became = await outcome()
-            XCTAssertEqual(became, .open, message)
+            XCTAssertEqual(became, expected, "\(sending)")
         }
-        chain.silent = true
-        clock += 1
-        started = clock
-        try await send(.createBatch, nonce: 5)
-        became = await outcome()
+    }
+
+    func testAPurchaseEveryServerTurnsDownIsOver() async throws {
+        for message in ["transaction underpriced", "insufficient funds for gas * price + value", "FeeTooLow, EffectivePriorityFeePerGas too low"] {
+            chain.sending = [.refuses(message)]
+            try await step(.createBatch, waits: false)
+            clock += AntChainBridge.resendAfter
+            let became = await outcome()
+            XCTAssertEqual(became, .notBought, message)
+            clock += 1
+            started = clock
+        }
+    }
+
+    /// The first server took it and didn't answer; the second is behind.
+    func testARefusalAfterASilentAcceptanceDoesntHideThePurchase() async throws {
+        chain.sending = [.takesAndHangs, .refuses("insufficient funds for gas * price + value")]
+        try await step(.createBatch, waits: false)
+        let became = await outcome()
+        XCTAssertEqual(became, .bought(batchID: Self.batch))
+    }
+
+    /// A user who lets no public server broadcast keeps it that way.
+    func testNothingIsSentAgainWherePublicServersMayNotBroadcast() async throws {
+        let client = LightClient(chain)
+        client.losesPurchases = true
+        bundle.registry.verifiedSources = [client]
+        var policy = bundle.registry.policy(forChainID: 100)
+        policy.broadcastOrder = [.myotis]
+        bundle.registry.policyOverrides[100] = policy
+        try await step(.createBatch)
+        clock += 60
+        let became = await outcome()
         XCTAssertEqual(became, .open)
+        XCTAssertTrue(chain.publicSends.isEmpty)
     }
 
     // MARK: - Reading a transaction
@@ -295,7 +472,7 @@ final class AntSentTransactionsTests: XCTestCase {
             XCTAssertEqual(approve.nonce, 0)
             XCTAssertFalse(approve.isStoragePurchase)
         }
-        // The hash and call of a transaction ethers signed (EIP-155's own example, on chain 1).
+        // EIP-155's own example, signed for chain 1.
         let known = "0xf86c098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a76400008025a028ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276a067cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83"
         let fields = try XCTUnwrap(SignedTransactionInspector.fields(rawTransaction: known))
         XCTAssertEqual(fields.nonce, 9)
