@@ -14,6 +14,10 @@ final class StorageFundingControllerTests: XCTestCase {
     private var buyError: Error?
     private var activated: [StorageFundingController.Purchase] = []
     private var topupQuoteDays: [UInt64] = []
+    private var outcomes: [StoragePurchaseOutcome?] = []
+    private var connected: [String] = []
+    /// How many times connecting fails before it works.
+    private var connectFailures = 0
 
     private func quote(depth: UInt8 = 20, days: UInt64 = 30, sufficient: Bool) -> StorageQuote {
         StorageQuote(
@@ -41,7 +45,10 @@ final class StorageFundingControllerTests: XCTestCase {
                 topupQuoteDays.append(days)
                 return quote(days: days, sufficient: sufficient)
             },
-            topup: { [unowned self] amount, cap in topups.append((amount, cap)) },
+            topup: { [unowned self] amount, cap in
+                topups.append((amount, cap))
+                if let buyError { throw buyError }
+            },
             status: { StorageStatus(enabled: true, batchID: "abcd") },
             settlementDeposit: { [unowned self] in
                 depositReads += 1
@@ -51,9 +58,15 @@ final class StorageFundingControllerTests: XCTestCase {
                 depositTopupCaps.append(cap)
                 return deposit(needsTopUp: false)
             },
-            deployChequebook: { "0xcheq" }
+            deployChequebook: { "0xcheq" },
+            outcome: { [unowned self] _ in outcomes.count > 1 ? outcomes.removeFirst() : outcomes.first ?? nil },
+            connect: { [unowned self] batchID in
+                connected.append(batchID)
+                if connected.count <= connectFailures { throw Boom() }
+            }
         )
         let c = StorageFundingController(ffi: ffi)
+        c.connectRetry = .milliseconds(5)
         c.onActivated = { [unowned self] purchase in activated.append(purchase) }
         keep.append(c)
         return c
@@ -145,6 +158,113 @@ final class StorageFundingControllerTests: XCTestCase {
         XCTAssertEqual(c.step, .done)
         XCTAssertEqual(buys.count, 2)
         XCTAssertNil(c.error)
+    }
+
+    /// Ant stops waiting for a receipt after a minute, and "try again"
+    /// right then bought a second plan if the first one was mined later.
+    func testAnUnconfirmedPurchaseIsLookedUpBeforeAnother() async {
+        sufficient = true
+        buyError = Boom()
+        outcomes = [.open]
+        let c = controller()
+        let plan = StoragePlan.all[0]
+        await c.start(.buy(plan))
+        await settle(c, until: .checking)
+        XCTAssertEqual(c.step, .checking)
+        XCTAssertNil(c.error)
+
+        // Nothing starts another purchase meanwhile.
+        await c.activate()
+        await c.refreshQuote()
+        await c.start(.buy(StoragePlan.all[1]))
+        await c.lookUp()
+        XCTAssertEqual(c.step, .checking)
+        XCTAssertEqual(c.purchase, .buy(plan))
+        XCTAssertEqual(buys.count, 1)
+
+        outcomes = [.bought(batchID: "0xbatch")]
+        await c.lookUp()
+        XCTAssertEqual(c.step, .done)
+        XCTAssertEqual(connected, ["0xbatch"], "ant takes up the plan it gave up on")
+        XCTAssertEqual(activated, [.buy(plan)])
+        XCTAssertEqual(buys.count, 1)
+    }
+
+    func testALostPurchaseCanBeTriedAgain() async {
+        sufficient = true
+        buyError = Boom()
+        outcomes = [.open]
+        let c = controller()
+        await c.start(.buy(StoragePlan.all[0]))
+        await settle(c, until: .checking)
+        outcomes = [.notBought]
+        await c.lookUp()
+        XCTAssertEqual(c.step, .payment)
+        XCTAssertEqual(c.error, StorageFundingController.notBoughtText)
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(buys.count, 1, "only when the user says so")
+        buyError = nil
+        await c.activate()
+        XCTAssertEqual(c.step, .done)
+        XCTAssertEqual(buys.count, 2)
+    }
+
+    /// The plan was bought and only connecting it failed.
+    func testAPlanBoughtDespiteAnErrorIsConnectedNotBoughtAgain() async {
+        sufficient = true
+        buyError = Boom()
+        connectFailures = 2
+        outcomes = [.bought(batchID: "0xbatch")]
+        let c = controller()
+        await c.start(.buy(StoragePlan.all[0]))
+        await settle(c, until: .done)
+        XCTAssertEqual(c.step, .done)
+        XCTAssertEqual(connected.count, 3, "a server may not have the plan yet")
+        XCTAssertNil(c.error)
+        XCTAssertEqual(buys.count, 1)
+    }
+
+    /// The number was taken: nothing to wait for, and "it may still be
+    /// mined" from the node would be wrong.
+    func testAPurchaseThatCantBeMinedSaysSoAtOnce() async {
+        sufficient = true
+        buyError = Boom()
+        outcomes = [.notBought]
+        let c = controller()
+        await c.start(.buy(StoragePlan.all[0]))
+        await settle { c.error != nil }
+        XCTAssertEqual(c.step, .payment)
+        XCTAssertEqual(c.error, StorageFundingController.notBoughtText)
+        XCTAssertEqual(buys.count, 1)
+    }
+
+    /// A plan the node can't connect now is found at its next start.
+    func testABoughtPlanIsNeverOfferedAgainBecauseConnectingFails() async {
+        sufficient = true
+        buyError = Boom()
+        connectFailures = .max
+        outcomes = [.bought(batchID: "0xbatch")]
+        let c = controller()
+        await c.start(.buy(StoragePlan.all[0]))
+        await settle(c, until: .done)
+        XCTAssertEqual(c.step, .done)
+        XCTAssertEqual(connected.count, StorageFundingController.connectAttempts)
+        XCTAssertEqual(buys.count, 1)
+    }
+
+    func testAnUnconfirmedExtensionNeedsNoConnecting() async {
+        sufficient = true
+        buyError = Boom()
+        outcomes = [.open]
+        let c = controller()
+        await c.start(.extend(days: 30))
+        await settle(c, until: .checking)
+        outcomes = [.bought(batchID: nil)]
+        await c.lookUp()
+        XCTAssertEqual(c.step, .done)
+        XCTAssertEqual(topups.count, 1)
+        XCTAssertTrue(connected.isEmpty)
+        XCTAssertEqual(activated, [.extend(days: 30)])
     }
 
     func testExtendUsesTheTopupCalls() async {

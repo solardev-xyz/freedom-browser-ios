@@ -53,6 +53,24 @@ Ant's `scan_logs` halves its `eth_getLogs` window when the error text matches on
 
 Only `eth_getLogs` is ranked; wallet and app reads are unchanged.
 
+## The node's own transactions: the next number, and a purchase without a receipt
+
+Ant buys storage with a chain of transactions (swap, `approve`, `createBatch`), asks for its `pending` count before each one and waits 60 s for each receipt. `AntSentTransactions` keeps what went out through the bridge since the app started, for two reasons.
+
+**The next number.** Right after a transaction is mined, a server one block behind still answers with the number just used. Neither Myotis nor Colibri serves a `pending` count, so when the quorum disagrees, one server's answer decides. Myotis checks a number only against its own head, which trails too, so such a transaction goes out without an error and is never mined. So once a receipt has passed through the bridge, the sender's count is answered with at least that transaction's number plus one, for two minutes (`countFloorLifetime`). Only a mined transaction counts: one that was sent and lost would leave a gap nothing ever fills.
+
+**What became of it.** When a purchase fails, `StorageFundingController` asks `purchaseOutcome(since:)` before it offers another try:
+
+| Found | Outcome |
+| --- | --- |
+| a receipt with success for the purchase | bought: the plan's id is read from `BatchCreated` and connected (`ant_storage_connect_batch`) |
+| a mined step before it, a reverted purchase, a refusal by every server, nothing sent | Ant's own error stands, and the user can try again |
+| another transaction of the node was mined with its number, or the count has passed it for 30 s without a receipt | never mined: the user can try again |
+| not mined after three minutes, and not in the `pending` count | lost: another try gets the same number, so at most one of the two can be mined |
+| anything else, including servers that don't answer | open: the screen says so, looks again every 6 s and starts nothing |
+
+This is kept in memory only. After a restart, Ant's own scan finds a plan that was bought.
+
 ## Lifecycle and threading
 
 `SwarmNode.chainTransport` is set once in `FreedomApp` and installed right after `ant_init`, before the chequebook step and `ant_start_gateway` (the gateway captures its chain wiring at start). The callback runs on ant's blocking pool, possibly concurrently, and blocks that thread on a main-actor task; `SwarmNode` calls into ant only from detached tasks, so neither side waits on the other. `ant_shutdown` drains in-flight callbacks before returning, and the retained context is released after it.
@@ -64,6 +82,8 @@ Errors forwarded to ant are sanitized (URLs replaced by `[url]`, control charact
 ## Validation
 
 `AntChainBridgeTests`: routed read with id echo, allowlist and envelope validation, signed-Gnosis-only broadcast (typed and legacy), `-32000` re-coding, revert data pass-through, transport failure as error, the four ranks with the wording rules, quorum-only log scans with the wide budget, range-cap parsing, background admission never queueing behind Myotis, and the RLP inspector.
+
+`AntSentTransactionsTests`: a count behind the last mined transaction, one address's numbers never applied to another, every row of the table above, and the fields of legacy and typed transactions. `StorageFundingControllerTests`: no second purchase while the first is open.
 
 `LogScanRoutingTests`, against the three RPCs as measured on 2026-12-23: a first wallet scan in one answer, a catch-up wider than the quorum serves, a verifiable span that stays verified while members disagree or are down, a lowered limit, every endpoint down, scans that only a quorum may answer, learned caps and the refusal Ant narrows to, cap expiry and cooldown.
 

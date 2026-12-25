@@ -70,6 +70,8 @@ struct StorageFundingView: View {
             paymentCard
         case .activating:
             activatingCard
+        case .checking:
+            checkingCard
         case .done:
             doneCard
         }
@@ -171,7 +173,9 @@ struct StorageFundingView: View {
     // MARK: - Payment
 
     @ViewBuilder private var paymentCard: some View {
-        if let quote = funding.quote {
+        if let quote = funding.quote, quote.sufficientFunds {
+            fundedCard
+        } else if let quote = funding.quote {
             let amount = StoragePayment.roundedUpXdai(quote.xdaiToSendDisplay)
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -212,19 +216,36 @@ struct StorageFundingView: View {
                     .accessibilityLabel("Check again")
                 }
                 if let error = funding.error {
-                    VStack(alignment: .leading, spacing: 8) {
-                        stampStatusText(error, tint: .red)
-                        if quote.sufficientFunds {
-                            Button("Activate again") { Task { await funding.activate() } }
-                                .font(.callout)
-                        }
-                    }
+                    stampStatusText(error, tint: .red)
                 }
-                if !embedded, initialPurchase == nil {
-                    Button("Choose another plan") { funding.back() }
-                        .font(.callout)
-                }
+                chooseAnotherPlan
             }
+        }
+    }
+
+    /// The node holds enough: nothing to send, only a failed try to repeat.
+    private var fundedCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(purchaseTitle).font(.headline)
+                Text("Your node holds enough for this plan. You don't need to send anything.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let error = funding.error {
+                stampStatusText(error, tint: .red)
+                Button("Try again") { Task { await funding.activate() } }
+                    .font(.callout)
+            }
+            chooseAnotherPlan
+        }
+    }
+
+    @ViewBuilder private var chooseAnotherPlan: some View {
+        if !embedded, initialPurchase == nil {
+            Button("Choose another plan") { funding.back() }
+                .font(.callout)
         }
     }
 
@@ -312,6 +333,19 @@ struct StorageFundingView: View {
                 Text(activatingLabel).font(.callout)
             }
             Text(activatingDetail)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var checkingCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("Checking your purchase…").font(.callout)
+            }
+            Text("Your node sent it, but Gnosis hasn't confirmed it yet. The app keeps checking, so you don't pay twice. This can take a few minutes. You don't need to do anything.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

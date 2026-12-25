@@ -21,9 +21,14 @@ struct StorageFFI {
     /// `ant_deploy_chequebook`: deploy or adopt the chequebook and
     /// switch settlement on. Returns the address.
     var deployChequebook: @MainActor () async throws -> String
+    /// What became of a purchase begun at `start` that failed
+    /// (`AntChainBridge.purchaseOutcome`).
+    var outcome: @MainActor (_ start: Date) async -> StoragePurchaseOutcome?
+    /// `ant_storage_connect_batch`: use a plan the wallet owns already.
+    var connect: @MainActor (_ batchID: String) async throws -> Void
 
     @MainActor
-    static func live(_ node: SwarmNode) -> StorageFFI {
+    static func live(_ node: SwarmNode, chain: AntChainBridge) -> StorageFFI {
         StorageFFI(
             quote: { depth, days in try StorageQuote.decode(try await node.storageQuote(depth: depth, days: days)) },
             buy: { depth, amount, immutable, cap in
@@ -34,7 +39,9 @@ struct StorageFFI {
             status: { try StorageStatus.decode(try await node.storageStatus()) },
             settlementDeposit: { try SettlementDeposit.decode(try await node.settlementDeposit()) },
             settlementTopup: { cap in try SettlementDeposit.decode(try await node.settlementTopup(maxXdaiWei: cap)) },
-            deployChequebook: { try await node.deployChequebook() }
+            deployChequebook: { try await node.deployChequebook() },
+            outcome: { await chain.purchaseOutcome(since: $0) },
+            connect: { try await node.storageConnect(batchID: $0) }
         )
     }
 }
@@ -78,6 +85,8 @@ final class StorageFundingController {
         case plan
         case payment
         case activating
+        /// Sent, but not confirmed: looking up what became of it.
+        case checking
         case done
     }
 
@@ -86,6 +95,7 @@ final class StorageFundingController {
     /// default for published sites.
     static let immutable = true
     static let paymentPoll: Duration = .seconds(6)
+    static let connectAttempts = 5
 
     private(set) var step: Step = .plan
     private(set) var purchase: Purchase?
@@ -101,6 +111,10 @@ final class StorageFundingController {
 
     @ObservationIgnored private let ffi: StorageFFI
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    /// When the attempt that is being looked up began.
+    @ObservationIgnored private var attemptStart: Date?
+    @ObservationIgnored private var isLookingUp = false
+    @ObservationIgnored var connectRetry: Duration = .seconds(6)
     /// Runs after a successful buy or extend (switch to light mode,
     /// refresh stamps).
     @ObservationIgnored var onActivated: (@MainActor (Purchase) async -> Void)?
@@ -128,6 +142,8 @@ final class StorageFundingController {
 
     /// Start a purchase: a fresh quote, then the payment step.
     func start(_ purchase: Purchase) async {
+        // One purchase at a time: the running one may still go through.
+        guard step != .activating, step != .checking else { return }
         self.purchase = purchase
         error = nil
         didAutoActivate = false
@@ -215,12 +231,13 @@ final class StorageFundingController {
     /// price has moved past it ant refuses, and the payment step's next
     /// re-quote shows the new price.
     func activate() async {
-        guard !isActivating, let purchase, let quote else { return }
+        guard !isActivating, step != .checking, let purchase, let quote else { return }
         isActivating = true
         pollTask?.cancel()
         pollTask = nil
         error = nil
         step = .activating
+        let start = Date.now
         defer { isActivating = false }
         do {
             switch purchase {
@@ -229,17 +246,71 @@ final class StorageFundingController {
             case .extend:
                 try await ffi.topup(quote.amountPerChunk, quote.swapInput)
             }
-            step = .done
-            log.info("storage \(String(describing: purchase), privacy: .public) activated")
-            await onActivated?(purchase)
+            await finish(purchase)
         } catch {
             log.warning("storage activation failed: \(error.localizedDescription, privacy: .public)")
-            self.error = error.localizedDescription
+            attemptStart = start
+            await settle(await ffi.outcome(start), of: purchase, failure: error.localizedDescription)
+        }
+    }
+
+    private func finish(_ purchase: Purchase) async {
+        step = .done
+        log.info("storage \(String(describing: purchase), privacy: .public) activated")
+        await onActivated?(purchase)
+    }
+
+    /// Ant gives up on a receipt after a minute, and a plan that was
+    /// bought all the same can fail later (connecting it). So another try
+    /// is offered only once nothing from this one can still buy.
+    private func settle(_ outcome: StoragePurchaseOutcome?, of purchase: Purchase, failure: String) async {
+        switch outcome {
+        case .open:
+            guard step != .checking else { return }
+            step = .checking
+            startLookingUp()
+        case .bought(let batchID):
+            if let batchID { await connect(batchID) }
+            await finish(purchase)
+        case .notBought, nil:
+            error = outcome == nil ? failure : Self.notBoughtText
             step = .payment
             didAutoActivate = true
             startPolling()
         }
     }
+
+    /// The servers the node asks may not have the new plan yet. If it
+    /// can't be connected now, the node finds it at its next start.
+    private func connect(_ batchID: String) async {
+        for attempt in 1...Self.connectAttempts {
+            do { return try await ffi.connect(batchID) } catch {
+                log.warning("connecting the bought plan failed: \(error.localizedDescription, privacy: .public)")
+            }
+            if attempt < Self.connectAttempts { try? await Task.sleep(for: connectRetry) }
+        }
+    }
+
+    private func startLookingUp() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.paymentPoll)
+                guard let self, !Task.isCancelled, self.step == .checking else { return }
+                await self.lookUp()
+            }
+        }
+    }
+
+    /// Ask again what became of the purchase that wasn't confirmed.
+    func lookUp() async {
+        guard step == .checking, !isLookingUp, let purchase, let attemptStart else { return }
+        isLookingUp = true
+        defer { isLookingUp = false }
+        await settle(await ffi.outcome(attemptStart), of: purchase, failure: Self.notBoughtText)
+    }
+
+    static let notBoughtText = "The payment didn't go through, so nothing was bought. You can try again."
 
     // MARK: - Settlement deposit (existing installs)
 
