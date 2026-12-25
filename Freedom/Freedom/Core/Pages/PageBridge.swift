@@ -8,7 +8,8 @@ import WebKit
 private let log = Logger(subsystem: "com.browser.Freedom", category: "PageBridge")
 
 /// A tab's page to the engine's providers: which document asks through
-/// `window.ethereum` or `window.swarm`, and the way back to it.
+/// `window.ethereum`, `window.swarm` or `window.radicle`, and the way back to
+/// it.
 ///
 /// A page says nothing about itself that is believed. WebKit gives every
 /// frame the way to the app, so an iframe is turned away here: it must not
@@ -20,6 +21,7 @@ final class PageBridge: NSObject, WKScriptMessageHandler, PageHost {
     private enum Provider: String, CaseIterable {
         case ethereum = "freedomEthereum"
         case swarm = "freedomSwarm"
+        case radicle = "freedomRadicle"
     }
 
     private(set) var document: PageDocument?
@@ -29,12 +31,13 @@ final class PageBridge: NSObject, WKScriptMessageHandler, PageHost {
     @ObservationIgnored private weak var webView: WKWebView?
     @ObservationIgnored private let pages: CorePages
     @ObservationIgnored private let swarm: SwarmPages
+    @ObservationIgnored private let radicle: RadiclePages
 
     /// Of all tabs' documents.
     private static var lastNavigation = 0
 
-    init(_ webView: WKWebView, pages: CorePages, swarm: SwarmPages) {
-        (self.webView, self.pages, self.swarm) = (webView, pages, swarm)
+    init(_ webView: WKWebView, pages: CorePages, swarm: SwarmPages, radicle: RadiclePages) {
+        (self.webView, self.pages, self.swarm, self.radicle) = (webView, pages, swarm, radicle)
         super.init()
         // It holds on to this, which is why this doesn't hold on to the tab.
         for provider in Provider.allCases {
@@ -50,7 +53,7 @@ final class PageBridge: NSObject, WKScriptMessageHandler, PageHost {
     static func scripts() -> [WKUserScript] {
         let info = Info(uuid: UUID().uuidString.lowercased())
         guard let json = try? JSONEncoder().encode(info) else { return [] }
-        return ["\(ethereum)(\(String(decoding: json, as: UTF8.self)));", swarm].map {
+        return ["\(ethereum)(\(String(decoding: json, as: UTF8.self)));", swarm, radicle].map {
             WKUserScript(source: $0, injectionTime: .atDocumentStart, forMainFrameOnly: true)
         }
     }
@@ -64,6 +67,7 @@ final class PageBridge: NSObject, WKScriptMessageHandler, PageHost {
 
     private static let ethereum = script("EthereumPage")
     private static let swarm = script("SwarmPage")
+    private static let radicle = script("RadiclePage")
     private static let icon = "data:image/png;base64,"
         + (UIImage(named: "WalletProviderIcon")?.pngData()?.base64EncodedString() ?? "")
 
@@ -113,13 +117,15 @@ final class PageBridge: NSObject, WKScriptMessageHandler, PageHost {
             return answer(provider, id, PageRefusal.noAddress)
         }
         switch provider {
-        case .ethereum:
+        case .ethereum, .radicle:
             guard Self.mayUseWallet(document.site) else {
-                return answer(provider, id, PageRefusal(4100, "A page has to be encrypted (https) to use a wallet"))
+                let what = provider == .ethereum ? "a wallet" : "Radicle"
+                return answer(provider, id, PageRefusal(4100, "A page has to be encrypted (https) to use \(what)"))
             }
             guard let params = JSONValue(ofPage: params) else { return answer(provider, id, PageRefusal.invalid) }
             Task {
-                let answer = await pages.request(method, params, from: self)
+                let answer = provider == .ethereum
+                    ? await pages.request(method, params, from: self) : await radicle.request(method, params, from: self)
                 guard self.document == document else { return }
                 switch answer {
                 case .result(let result): self.answer(provider, id, ["result": result])
@@ -162,6 +168,7 @@ final class PageBridge: NSObject, WKScriptMessageHandler, PageHost {
         case .chainChanged(let chain): tell(.ethereum, "chainChanged", .string(Self.hex(chain)))
         case .connect(let chain): tell(.ethereum, "connect", ["chainId": .string(Self.hex(chain))])
         case .swarm(let name, let data): tell(.swarm, name, data)
+        case .radicle(let name, let data): tell(.radicle, name, data)
         }
     }
 

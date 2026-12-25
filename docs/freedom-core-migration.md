@@ -1,6 +1,6 @@
 # Moving the iOS app onto freedom-core
 
-**Status:** agreed on 2026-12-23, with all eight [decisions](#11-decisions). Revised the same day after Codex's review ([what changed](#14-changes-after-the-review)). Work has started with [M0](#m0-foundations). All of it goes to an [integration branch](#branches).
+**Status:** agreed on 2026-12-23, with all eight [decisions](#11-decisions). Revised the same day after Codex's review ([what changed](#14-changes-after-the-review)). The core's side and most of the app's are written; [section 15](#15-what-was-built) says where they differ from this plan. All of it goes to an [integration branch](#branches).
 
 **Summary.** The app should embed freedom-core's own engine, the code desktop runs as `freedom-cored`, inside the app process behind one entry point in freedom-mobile-ffi. I tested this against the code: the engine builds for iOS, runs in-process on a simulator, produces the right addresses, and stops and restarts cleanly. It needs one refactor first, because today the engine exists only as a program and not as a library. Chain data and names should move first, because they hold no keys and everything else depends on them. The vault, all signing, `window.swarm`, the node identities, page requests, approvals and sends then switch over together, because a key can't live in two places, and the core signs for a page only on its own prompt or its own "Always allow" rule. The biggest risk is not the crypto, which already matches desktop exactly. It is the backup: today's wallet is backed up only by iCloud Keychain, and users were never shown their recovery phrase. iCloud Keychain stays, which needs a written exception to two of the core's key-storage rules.
 
@@ -202,6 +202,8 @@ Switching the active wallet no longer touches connected sites. It comes with [th
 ---
 
 ## 7. Existing installs
+
+> The core's designs 0019 to 0021 are what was built, and they go further into detail. Where this section says something else, they count ([section 15](#15-what-was-built)).
 
 ### What exists
 
@@ -425,11 +427,11 @@ One pull request makes the core the only vault, signer and approver, and deletes
 | Blockscout as a second log source | **drop** | it has refused apps since 2026-11-06; desktop and the core removed it ([D6](#11-decisions)) |
 | iCloud backup of the wallet | **core** (C4), stored through freedom-mobile-ffi | the phrase must not pass through Swift |
 | `rad://` pages, error pages, trust icons | **iOS only** | display and node access |
-| Deleting one history row | **drop** | desktop only clears all (`0013:427`) |
+| Deleting one payment | **drop** | desktop only clears all (`0013:427`). A single upload can still be removed: the core has that |
 
 ### iOS lacks something the core expects
 
-Provider numbers and chain-ID checks for endpoints; a connect-time address check for gateways; document handles; the new sheet states in section 5; a separate Colibri store for private tabs; per-write prompts for Radicle (one grant covers all writes today, `app:Radicle/Bridge/RadicleBridge.swift:306-324`).
+Provider numbers and chain-ID checks for endpoints; a connect-time address check for gateways; document handles; the new sheet states in section 5; a separate Colibri store for private tabs; per-write prompts for Radicle (one grant covers all writes today, `app:Radicle/Bridge/RadicleBridge.swift:306-324`). All but the first two of these are written now ([section 15](#15-what-was-built)).
 
 ---
 
@@ -498,3 +500,66 @@ Codex reviewed the first version on 2026-12-23. Its findings and my answers are 
 - **M2 and M3 switch over together,** and the core sends nothing before C8.
 - **The phrase never passes through Swift** during create, restore and import.
 - **An ended engine can't write late:** its threads keep the profile's lock.
+
+---
+
+## 15. What was built
+
+Where the plan above left something open, or turned out differently. The core's designs are the reference for its side; this lists what the app does with them.
+
+| Core design | What it settles |
+|---|---|
+| 0018 | the engine as a library in the app's process |
+| 0019 | the phone's wallet: made, opened, recovered, copied to iCloud Keychain, deleted. The engine talks to the Keychain itself, so freedom-mobile-ffi needs no key store of its own (F3) |
+| 0020 | the keys of the Swarm and Radicle nodes |
+| 0021 | what the old app left, and how it is taken over. The engine does the import, not a separate importer (F4) |
+| 0022 | sending payments |
+| 0023 | the phone as signer for a paired computer |
+
+### The wallet
+
+- **A copy in iCloud Keychain is never deleted automatically.** Deleting the wallet leaves it. Deleting the copy is a question of its own, because it affects every device.
+- **The app asks for Face ID by itself** where iOS wouldn't: before a wallet is restored from a copy, before a copy or a discarded wallet is deleted, and where the wallet's key opens without a prompt although the phone has a passcode by now. It never starts a prompt while it is in the background.
+- **After an answer that never came,** the app reads the state again and shows what is there, instead of guessing.
+
+### Page requests
+
+- **One bridge per tab** serves `window.ethereum`, `window.swarm` and `window.radicle`. A page says nothing about itself that is believed. What counts is the address of the last document WebKit has committed, only in the main frame, and only if WebKit gives that document the same origin.
+- **The page scripts are thin.** They write JavaScript's values out in the core's typed form (Swarm) or as JSON, and read the answers back. They have no timers: a time limit runs in the app and stands still while the user is looking at a question.
+- **One question at a time per tab.** The app's own questions wait for their turn. The engine's answer `-32002` if one is open, as on desktop.
+- **A sheet that is swiped away is a "no".** A question goes away with its page.
+- **Connecting needs no unlock.** The user picks which account the site gets.
+- **"Don't ask again for signatures"** exists on iOS now, for 30 days, as on desktop.
+- **A fee far above the usual** needs a second confirmation. A payment whose fee isn't known can't be approved.
+- **Bytes and BigInt in `window.ethereum` parameters** are refused (`-32602`): JSON would turn them into something else.
+- **Until the old app's data is taken over,** sites are told "Open your wallet in the app once, then try again".
+
+### `window.swarm`
+
+- **The engine makes the requests to the node** and checks them. The app passes them on, and checks only that each one has a form the design knows.
+- **Uploads are streamed to the node,** from the page's bytes or from disk.
+- **`publishFiles` takes bytes only.** Base64 text is refused, as on desktop.
+- **A page's answers stop with the page.** A document's permission key can't change without a new document on iOS, so desktop's repeated name checks reduce to "is this document still shown?".
+- **An open wallet is needed** for a storage purchase, the owner of the storage and a sign-in, and for signed chunks where there is a wallet. The user is asked to unlock first.
+
+### The user's own uploads
+
+- They go through the engine too, which also keeps the list. Files are read while they are sent, so the 100 MB limit is gone.
+- What can't be sent at all (an empty folder, a file that can't be read) isn't written into the list. Desktop writes it down as failed.
+- `.DS_Store` files are left out.
+
+### `window.radicle`
+
+Its dispatcher stays in Swift until desktop's is in the core. The permissions are the core's, and the rules are desktop's:
+
+- **Each issue, comment or change of state is shown before it is published,** exactly as it will be signed. Today one permission covers all of them.
+- **"Always allow"** exists, and the core counts: 5 in a row, then one every 30 seconds, at most 50 in 24 hours. Beyond that the user is asked again, and can take the rule back from there.
+- **Seeding and to stop seeding both ask.** Today only seeding does, and it can be allowed for good; that goes, as on desktop.
+- **Syncing is only for repositories the user seeds.** For any other it would be a way to seed without a question.
+- **Pages don't see the node's own error texts,** which can name folders on the phone.
+- **Kept from today's app:** the 500 MB limit, checked before the user is asked, and the answer `integration-disabled` when the node is switched off.
+
+### Later, with the switch
+
+- Starting the two nodes with keys from the engine (F5), the wiring, the changed screens, and deleting what is replaced.
+- Endpoints' chain IDs and address checks for gateways (section 10).

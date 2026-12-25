@@ -28,6 +28,10 @@ final class Tab: PageHost {
         take(answers) { if case .swarm(let question) = $0 { question } else { nil } }
     }
 
+    func answersRadicle(_ answers: (RadicleQuestion?) -> CorePrompt.Decision...) {
+        take(answers) { if case .radicle(let question) = $0 { question } else { nil } }
+    }
+
     func answersNothing() { asked = { XCTFail("nothing to ask: \($0.kind)"); $0.decide(.closed(.closed)) } }
 
     private func take<Question>(

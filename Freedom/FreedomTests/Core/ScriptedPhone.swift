@@ -21,6 +21,9 @@ final class ScriptedPhone {
     let swarmSites: SwarmSites
     let swarmStores: SwarmStores
     let publisher: SwarmPublisher
+    let radicle: RadiclePages
+    let radicleSites: RadicleSites
+    let repositories = ScriptedRadicle()
     let world = SwarmWorld()
     /// The network the user has selected.
     var selected: Int { choice.chain }
@@ -121,6 +124,11 @@ final class ScriptedPhone {
                 return (200, Data(text.utf8))
             },
             setUp: { world.setUps.append($0) }
+        )
+        radicleSites = RadicleSites(runtime: runtime, pages: pages)
+        radicle = RadiclePages(
+            pages: pages, sites: radicleSites, node: repositories, fetches: repositories,
+            whyNot: { [repositories] in repositories.whyNot }, whyNoRoom: { [repositories] _ in repositories.whyNoRoom }
         )
         _ = try await wallet.restore(phrase: TestPhrase.words, withCopy: false)
     }
