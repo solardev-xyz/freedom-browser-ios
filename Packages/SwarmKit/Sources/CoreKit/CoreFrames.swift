@@ -1,8 +1,7 @@
 import Foundation
 
 /// The frame kinds of freedom-core's protocol that carry messages (its
-/// `fc-protocol/src/frame.rs`). The kinds for streams come with what needs
-/// them.
+/// `fc-protocol/src/frame.rs`). `CoreStreams` has the others.
 struct CoreFrame: Sendable, Equatable {
     static let message: UInt8 = 0x01
     static let fragment: UInt8 = 0x10
@@ -65,7 +64,9 @@ struct CoreOutbox {
     private struct Message {
         let frame: CoreFrame
         /// The request it is, if it is one.
-        let request: UInt64?
+        var request: UInt64?
+        /// Whose answer it is a piece of, if it is one.
+        var stream: UInt64?
     }
 
     private struct LargeReply {
@@ -93,6 +94,21 @@ struct CoreOutbox {
     mutating func append(_ kind: UInt8, _ payload: Data, request: UInt64? = nil) {
         messages.append(Message(frame: CoreFrame(kind: kind, payload: payload), request: request))
         bytes += payload.count
+    }
+
+    /// A piece of a body. It stays behind the answer it belongs to.
+    mutating func append(piece: Data, of id: UInt64) {
+        messages.append(Message(frame: CoreFrame(kind: CoreFrame.data, payload: piece), stream: id))
+        bytes += piece.count
+    }
+
+    /// Drops the pieces of a body that haven't left.
+    mutating func withdraw(piecesOf id: UInt64) {
+        messages.removeAll {
+            guard $0.stream == id else { return false }
+            bytes -= $0.frame.payload.count
+            return true
+        }
     }
 
     mutating func append(reply: Data, to id: UInt64) {
