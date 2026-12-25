@@ -119,7 +119,6 @@ final class AntSentTransactionsTests: XCTestCase {
             return ChainAnswer(json: try JSONEncoder().encode(answer), source: .quorum, isVerified: true)
         }
 
-        func fees(chainID _: Int) async throws -> ChainFees { throw ChainFailure.unreadable }
         func document(of _: OnchainAppRef) async throws -> ChainDocument { throw ChainFailure.unreadable }
     }
 
