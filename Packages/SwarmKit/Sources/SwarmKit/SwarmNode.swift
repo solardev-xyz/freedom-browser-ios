@@ -412,6 +412,15 @@ public final class SwarmNode {
         try await storageCall { handle, rpc, err in ant_deploy_chequebook(handle, rpc, err) }
     }
 
+    /// Connect a plan the node wallet owns, by its batch id, and set up
+    /// settlement as a purchase does: for one that was bought after ant
+    /// stopped waiting for its receipt.
+    public func storageConnect(batchID: String) async throws {
+        _ = try await storageCall { handle, rpc, err in
+            batchID.withCString { ant_storage_connect_batch(handle, rpc, $0, err) }
+        }
+    }
+
     /// `ant_storage_status` JSON (the connected plan).
     public func storageStatus() async throws -> String {
         try await storageCall { handle, _, err in ant_storage_status(handle, err) }
