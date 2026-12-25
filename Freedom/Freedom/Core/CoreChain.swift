@@ -8,8 +8,8 @@ private let log = Logger(subsystem: "com.browser.Freedom", category: "ChainData"
 
 /// Chains through the engine (freedom-core design 0005). It is told how each
 /// is set up before it is asked, and of a change while it is at work. A read
-/// that a change has overtaken is made again once. A transaction is never
-/// sent again.
+/// that a change has overtaken is made again once. A transaction is only
+/// sent again when asked to.
 @MainActor
 final class CoreChain: ChainAccess, CoreListener {
     private let runtime: CoreRuntime
@@ -150,15 +150,27 @@ final class CoreChain: ChainAccess, CoreListener {
     /// What it has begun it ends, whoever still waits: the wallet has to
     /// know what became of a transaction.
     func send(_ transaction: String, chainID: Int) async throws -> SentTransaction {
+        try await send(transaction, chainID, without: nil)
+    }
+
+    func sendAgain(_ transaction: String, chainID: Int) async throws -> SentTransaction {
+        let policy = setups().first { $0.id == chainID }?.policy
+        let hasServers = policy?.broadcastOrder.contains(.direct) ?? false
+        return try await send(transaction, chainID, without: hasServers ? [.myotis] : nil)
+    }
+
+    private func send(_ transaction: String, _ chainID: Int, without excluded: [ChainSource]?) async throws -> SentTransaction {
         guard let bytes = transaction.web3.hexData, !bytes.isEmpty else {
             throw ChainFailure(message: "Not a transaction", code: -32602)
         }
         let hash = bytes.web3.keccak256.web3.hexString
         try Task.checkCancellation()
-        return try await Task { try await broadcast(transaction, hash, chainID) }.value
+        return try await Task { try await broadcast(transaction, hash, chainID, excluded) }.value
     }
 
-    private func broadcast(_ transaction: String, _ hash: String, _ chain: Int) async throws -> SentTransaction {
+    private func broadcast(
+        _ transaction: String, _ hash: String, _ chain: Int, _ excluded: [ChainSource]?
+    ) async throws -> SentTransaction {
         let end = ContinuousClock.now + deadline
         do {
             let run = try await Task { try await runtime.run() }.value(by: end)
@@ -169,7 +181,8 @@ final class CoreChain: ChainAccess, CoreListener {
             let isCertain: Bool
             do {
                 let sent: Sent = try await run.session.request(
-                    "chain.broadcast", Timed(params: SendParams(chain_id: chain, raw: transaction), deadline_ms: left),
+                    "chain.broadcast",
+                    Timed(params: SendParams(chain_id: chain, raw: transaction, exclude_sources: excluded), deadline_ms: left),
                     as: .shell, deadline: .session(left)
                 )
                 isCertain = sent.outcome == "sent"
@@ -315,6 +328,7 @@ nonisolated private struct ChainParams: Encodable, Sendable { let chain_id: Int 
 nonisolated private struct SendParams: Encodable, Sendable {
     let chain_id: Int
     let raw: String
+    let exclude_sources: [ChainSource]?
 }
 
 /// `sent`, or `uncertain`. Anything else is an error.
@@ -365,6 +379,8 @@ nonisolated private struct FailedReply: Decodable, Sendable {
     let generation: Int?
     let message: String?
     let props: [String: JSONValue]?
+    /// What became of a transaction that wasn't sent.
+    let outcome: String?
 }
 
 nonisolated private extension ChainFailure {
@@ -388,6 +404,7 @@ nonisolated private extension ChainFailure {
             self.init(
                 message: details?.message ?? error.message, code: code, data: data == .null ? nil : data,
                 isTimeout: error.code == "deadline" || prop("failureKind") == "timeout",
+                wasRefused: details?.outcome == "rejected",
                 isTooLarge: prop("code") == "ONCHAIN_APP_TOO_LARGE",
                 isNoPage: details?.kind == "core" && Self.noPage.contains(details?.message ?? "")
             )

@@ -83,28 +83,6 @@ struct FreedomApp: App {
             let walletInfo = BeeWalletInfo(swarm: swarmInstance, settings: settings)
             self._stampService = State(wrappedValue: stamps)
             self._beeWalletInfo = State(wrappedValue: walletInfo)
-            // Storage plans are bought node-side (`ant_storage_*`); the
-            // calls fall back to the pinned RPC when the chain transport
-            // can't serve.
-            swarmInstance.storageRPC = SwarmDefaults.pinnedGnosisRPC
-            let storageFunding = StorageFundingController(ffi: .live(swarmInstance))
-            // The running gateway lists a bought batch at once, but only
-            // a repeated (idempotent) gateway start lets it adopt the
-            // chequebook the buy deployed.
-            // ant v0.5.52+: a C-API buy / deploy updates the running
-            // gateway's chequebook slot itself; only the app's caches
-            // need a re-read.
-            let adoptChainState: @MainActor () async -> Void = {
-                await readiness.refreshChequebookAddress()
-                await walletInfo.refresh()
-            }
-            storageFunding.onActivated = { purchase in
-                stamps.expectNewPlan()
-                await stamps.refreshStamps()
-                if case .buy = purchase { await adoptChainState() } else { await walletInfo.refresh() }
-            }
-            storageFunding.onSettlementSetUp = adoptChainState
-            self._storageFunding = State(wrappedValue: storageFunding)
             let radicleInstance = RadicleNode()
             self._radicle = State(wrappedValue: radicleInstance)
             let radicleTracker = RadicleSeedTracker(node: radicleInstance)
@@ -124,7 +102,30 @@ struct FreedomApp: App {
             self._core = State(wrappedValue: core)
             // Ant's Gnosis reads and broadcasts go where the wallet's do
             // (desktop PR #419 parity) instead of to the pinned RPC.
-            swarmInstance.chainTransport = AntChainBridge(chains: core.chains).transport
+            let antChain = AntChainBridge(chains: core.chains)
+            swarmInstance.chainTransport = antChain.transport
+            // Storage plans are bought node-side (`ant_storage_*`); the
+            // calls fall back to the pinned RPC when the chain transport
+            // can't serve.
+            swarmInstance.storageRPC = SwarmDefaults.pinnedGnosisRPC
+            let storageFunding = StorageFundingController(ffi: .live(swarmInstance, chain: antChain))
+            // The running gateway lists a bought batch at once, but only
+            // a repeated (idempotent) gateway start lets it adopt the
+            // chequebook the buy deployed.
+            // ant v0.5.52+: a C-API buy / deploy updates the running
+            // gateway's chequebook slot itself; only the app's caches
+            // need a re-read.
+            let adoptChainState: @MainActor () async -> Void = {
+                await readiness.refreshChequebookAddress()
+                await walletInfo.refresh()
+            }
+            storageFunding.onActivated = { purchase in
+                stamps.expectNewPlan()
+                await stamps.refreshStamps()
+                if case .buy = purchase { await adoptChainState() } else { await walletInfo.refresh() }
+            }
+            storageFunding.onSettlementSetUp = adoptChainState
+            self._storageFunding = State(wrappedValue: storageFunding)
             self._walletBalances = State(wrappedValue: WalletBalanceStore(rpc: WalletRPC(chains: core.chains)))
             myotisInstance.onAvailabilityChange = { [weak names = core.names] chain, _ in
                 names?.lightClientChanged(chainId: chain)
