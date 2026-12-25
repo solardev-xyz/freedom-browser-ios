@@ -13,6 +13,11 @@ protocol ChainAccess: AnyObject {
     /// wasn't sent, and is only cancelled before it has begun: then what
     /// became of it has to be known.
     func send(_ transaction: String, chainID: Int) async throws -> SentTransaction
+    /// Sends one that isn't mined once more, as it is: it can only be
+    /// mined once. Through the public servers, since those say when they
+    /// turn one down; where the chain's settings let none of them send,
+    /// the way it went before.
+    func sendAgain(_ transaction: String, chainID: Int) async throws -> SentTransaction
 }
 
 /// A transaction that has left the app.
@@ -90,6 +95,9 @@ nonisolated struct ChainFailure: LocalizedError, Equatable {
     /// What the contract gave as its reason, for instance.
     var data: JSONValue?
     var isTimeout = false
+    /// Everyone who was asked judged the transaction and turned it down.
+    /// The message is the last one's.
+    var wasRefused = false
     /// The page a contract holds is too large.
     var isTooLarge = false
     /// The contract answered with something that isn't a page.
