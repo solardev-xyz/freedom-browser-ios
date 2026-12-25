@@ -23,7 +23,7 @@ final class StorageFundingControllerTests: XCTestCase {
 
     private func quote(depth: UInt8 = 20, days: UInt64 = 30, sufficient: Bool) -> StorageQuote {
         StorageQuote(
-            depth: depth, days: days, amountPerChunk: "4142000000", totalCostBzz: "0.4344",
+            depth: depth, days: days, amountPerChunk: quoteDelays[days] == nil ? "4142000000" : "\(days)", totalCostBzz: "0.4344",
             settlementDepositPlur: sufficient ? "0" : "10000000000000000", settlementDepositBzz: sufficient ? "0" : "1.0",
             capacityBytes: 1_000_000_000, accountBzzDisplay: "0.0000", accountXdai: "0.1", accountXdaiDisplay: "0.1000",
             neededBzz: sufficient ? "0" : "14344000000000000", neededBzzDisplay: sufficient ? "0.0000" : "1.4344",
@@ -275,6 +275,7 @@ final class StorageFundingControllerTests: XCTestCase {
         _ = await (first, second)
         await settle(c, until: .done)
         XCTAssertEqual(buys.map(\.depth), [StoragePlan.all[0].depth])
+        XCTAssertEqual(buys.map(\.amount), ["7"], "the first choice's price would buy the second one")
         XCTAssertEqual(activated, [.buy(StoragePlan.all[0])])
     }
 

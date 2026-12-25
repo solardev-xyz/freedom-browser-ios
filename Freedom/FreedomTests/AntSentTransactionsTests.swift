@@ -67,7 +67,7 @@ final class AntSentTransactionsTests: XCTestCase {
                         let waiting = params[1] as! String == "pending" ? UInt64(pool.count) : 0
                         answer = ["result": "0x" + String(mined + waiting - (lag[url.host!] ?? 0), radix: 16)]
                     case "eth_getTransactionReceipt":
-                        if receiptsFail { throw URLError(.timedOut) }
+                        if receiptsFail { answer = ["error": ["code": -32603, "message": "internal error"]]; break }
                         let hash = params[0] as! String
                         let created: [String: Any] = [
                             "address": SwarmStorage.postageStamp,
@@ -90,12 +90,14 @@ final class AntSentTransactionsTests: XCTestCase {
         let chain: Chain
         /// Hands the network nothing (its only peer dropped it).
         var losesPurchases = false
+        /// Still starting up.
+        var isAvailable = true
         private(set) var numbers: [UInt64] = []
         init(_ chain: Chain) { self.chain = chain }
 
         let kind = ChainSource.myotis
         let sourceName = "myotis"
-        func isAvailable(chainID: Int) -> Bool { true }
+        func isAvailable(chainID: Int) -> Bool { isAvailable }
         func serves(method: String, params: [Any], chainID: Int) -> Bool { method == "eth_sendRawTransaction" }
         func result(method: String, params: [Any], chainID: Int) async throws -> Any {
             let raw = params[0] as! String, transaction = SignedTransactionInspector.fields(rawTransaction: raw)!
@@ -394,7 +396,6 @@ final class AntSentTransactionsTests: XCTestCase {
         became = await outcome()
         XCTAssertEqual(became, .open, "no answer isn't \"no receipt\"")
         chain.receiptsFail = false
-        serversAreAskedAgain()
         became = await outcome()
         XCTAssertEqual(became, .notBought)
         chain.hidesReceipts = false
@@ -444,18 +445,24 @@ final class AntSentTransactionsTests: XCTestCase {
         XCTAssertEqual(became, .bought(batchID: Self.batch))
     }
 
-    /// A user who lets no public server broadcast keeps it that way.
-    func testNothingIsSentAgainWherePublicServersMayNotBroadcast() async throws {
+    /// A user who lets no public server broadcast keeps it that way, and
+    /// a light client that was still starting gets it once it's ready.
+    func testWherePublicServersMayNotBroadcastTheLightClientSendsAgain() async throws {
         let client = LightClient(chain)
-        client.losesPurchases = true
+        client.isAvailable = false
         bundle.registry.verifiedSources = [client]
         var policy = bundle.registry.policy(forChainID: 100)
         policy.broadcastOrder = [.myotis]
         bundle.registry.policyOverrides[100] = policy
         try await step(.createBatch)
-        clock += 60
-        let became = await outcome()
+        clock += AntChainBridge.resendAfter
+        var became = await outcome()
         XCTAssertEqual(became, .open)
+        client.isAvailable = true
+        clock += AntChainBridge.resendAfter
+        _ = await outcome()
+        became = await outcome()
+        XCTAssertEqual(became, .bought(batchID: Self.batch))
         XCTAssertTrue(chain.publicSends.isEmpty)
     }
 
