@@ -60,6 +60,10 @@ final class FakeChains: ChainAccess {
         )
     }
 
+    func sendAgain(_ transaction: String, chainID: Int) async throws -> SentTransaction {
+        try await send(transaction, chainID: chainID)
+    }
+
     func read(_ ask: ChainAsk) async throws -> ChainAnswer {
         asked.append(ask)
         if let failure = failures[ask.method] { throw failure }

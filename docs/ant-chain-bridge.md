@@ -53,6 +53,25 @@ Ant's `scan_logs` halves its `eth_getLogs` window when the error text matches on
 
 Only `eth_getLogs` is ranked; wallet and app reads are unchanged.
 
+## The node's own transactions: the next number, and a purchase without a receipt
+
+Ant buys storage with a chain of transactions (swap, `approve`, `createBatch`), asks for its `pending` count before each one and waits 60 s for each receipt. `AntSentTransactions` keeps what went out through the bridge since the app started, for two reasons.
+
+**The next number.** Right after a transaction is mined, a server one block behind still answers with the number just used. Neither Myotis nor Colibri serves a `pending` count, so when the quorum disagrees, one server's answer decides. Myotis checks a number only against its own head, which trails too, so such a transaction goes out without an error and is never mined. So once a receipt has passed through the bridge, the sender's count is answered with at least that transaction's number plus one, for two minutes (`countFloorLifetime`). Only a mined transaction counts: one that was sent and lost would leave a gap nothing ever fills.
+
+**The same transaction again.** Myotis reports success once a single peer took a transaction. If there is no receipt 15 s after sending (`resendAfter`, three blocks), the bridge sends the same signed bytes again through the public servers (`ChainAccess.sendAgain`: `chain.broadcast` without Myotis), and every 15 s from then on for as long as someone waits for it. That can't spend anything twice. Where the chain's broadcast order has no public server, it goes the way it went the first time.
+
+**What became of it.** When a purchase fails, `StorageFundingController` asks `purchaseOutcome(since:)` before it offers another try. It looks at every transaction the attempt sent:
+
+| Found | Outcome |
+| --- | --- |
+| a receipt with success for the purchase | bought: the plan's id is read from `BatchCreated` and connected (`ant_storage_connect_batch`), again and again until the node has it |
+| everything was mined while Ant watched, or nothing was sent | Ant's own error stands, and the user can try again |
+| not mined: another transaction of the node has its number, or the count has passed it and the servers have had no receipt for 60 s, or every server asked turns it down and none has it waiting | nothing was bought: the user can try again, from a fresh price |
+| anything else, including servers that don't answer | open: the screen says so, looks again every 6 s and starts nothing |
+
+A lost transaction is therefore never written off because of its age: a second purchase could be mined next to it. And a refusal isn't final: a purchase the servers turned down for its fee can still be mined from a peer of the light client when the fee falls. So the controller keeps the start of the first attempt that isn't settled, across further attempts and other plans, looks at everything sent since then again before it asks for money and before it buys, and connects what was bought meanwhile. The state is kept in memory only. After a restart, Ant's own scan finds a plan that was bought.
+
 ## Lifecycle and threading
 
 `SwarmNode.chainTransport` is set once in `FreedomApp` and installed right after `ant_init`, before the chequebook step and `ant_start_gateway` (the gateway captures its chain wiring at start). The callback runs on ant's blocking pool, possibly concurrently, and blocks that thread on a main-actor task; `SwarmNode` calls into ant only from detached tasks, so neither side waits on the other. `ant_shutdown` drains in-flight callbacks before returning, and the retained context is released after it.
@@ -64,6 +83,8 @@ Errors forwarded to ant are sanitized (URLs replaced by `[url]`, control charact
 ## Validation
 
 `AntChainBridgeTests`: ids and envelopes, the allowlist, broadcasts of signed Gnosis transactions only (typed and legacy), `-32000` re-coding, revert data, failures as errors, which scans one server may answer, and the wording Ant reads.
+
+`AntSentTransactionsTests`, against a simulated chain and a node that takes the same steps as Ant: a purchase right after an approval while servers are behind, one the light client lost, one given up on while no server answered, every row of the table above, and the fields of legacy and typed transactions. `StorageFundingControllerTests`: no second purchase while the first is open, and a price that arrives for an earlier choice buys nothing.
 
 `CoreChainTests`: scans through the real engine, that need servers that agree, that one busy server doesn't make Ant halve, and that one server may answer. The rest of the rules are tested in freedom-core.
 
