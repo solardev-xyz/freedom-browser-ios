@@ -11,7 +11,7 @@ private let log = Logger(subsystem: "com.browser.Freedom", category: "ChainData"
 /// that a change has overtaken is made again once. A transaction is only
 /// sent again when asked to.
 @MainActor
-final class CoreChain: ChainAccess {
+final class CoreChain: ChainAccess, CoreListener {
     private let runtime: CoreRuntime
     private let setups: Derived<[ChainSetup]>
     private let myotis: any LightClient
@@ -45,7 +45,13 @@ final class CoreChain: ChainAccess {
                 try? await told.telling.settle { self.due(for: told) }
             }
         }
+        runtime.add(self)
     }
+
+    /// It follows the payments from there on, without being asked.
+    func began(_: CoreRuntime.Run) { Task { try? await settle() } }
+    func heard(_: CoreEvent) {}
+    func ended(_: CoreEnd) {}
 
     // MARK: - Telling
 
@@ -92,6 +98,13 @@ final class CoreChain: ChainAccess {
         return nil
     }
 
+    /// Has the engine know how the chains are set up before it goes to one by
+    /// itself, for a page or a payment.
+    func settle() async throws {
+        let told = told(for: try await runtime.run())
+        try await told.telling.settle(by: .now + deadline) { due(for: told) }
+    }
+
     // MARK: - Asking
 
     func read(_ ask: ChainAsk) async throws -> ChainAnswer {
@@ -126,6 +139,25 @@ final class CoreChain: ChainAccess {
             return ChainFees(gasPrice: price, baseFee: baseFee ?? amount("baseFee"))
         }
         throw ChainFailure.unsettled
+    }
+
+    /// What a payment should pay for gas now, as the engine works it out.
+    func quote(chainID: Int) async throws -> GasFees {
+        let (quote, _) = try await reply(to: "chain.fee_quote", ChainParams(chain_id: chainID), chainID, within: deadline)
+        func amount(_ name: String) throws -> BigUInt {
+            guard let text: String = try? quote.read(name), let amount = BigUInt(text), amount > 0 else {
+                throw ChainFailure.unreadable
+            }
+            return amount
+        }
+        if (try? quote.read("type")) == "legacy" { return .legacy(price: try amount("gasPrice")) }
+        return .dynamic(maximum: try amount("maxFeePerGas"), tip: try amount("maxPriorityFeePerGas"))
+    }
+
+    /// Has the engine look up what is usual now, by which it judges the fee
+    /// of the next payment. Without that it says it can't.
+    func lookUpUsualFee(chainID: Int) async {
+        _ = try? await reply(to: "chain.fee_reference", ChainParams(chain_id: chainID), chainID, within: .seconds(10))
     }
 
     func document(of app: OnchainAppRef) async throws -> ChainDocument {
