@@ -53,6 +53,14 @@ final class BalanceFormatterTests: XCTestCase {
         )
     }
 
+    func testWholePartStaysBesideASubPrecisionRest() {
+        let ether = BigUInt(10).power(18)
+        XCTAssertEqual(BalanceFormatter.format(wei: ether + 1, on: gnosis), "1 xDAI")
+        XCTAssertEqual(BalanceFormatter.format(wei: 1_000 * ether + 999_999_999_999, on: gnosis), "1000 xDAI")
+        XCTAssertEqual(BalanceFormatter.format(wei: ether + 1_000_000_000_000, on: gnosis), "1.000001 xDAI")
+        XCTAssertEqual(BalanceFormatter.bzz(plur: 25 * BigUInt(10).power(16) + 1), "25 xBZZ")
+    }
+
     func testLargeValueWithinBigUIntRange() {
         // 100 ETH = 100 × 10^18 wei = 0x56BC75E2D63100000 (17 hex digits)
         XCTAssertEqual(
