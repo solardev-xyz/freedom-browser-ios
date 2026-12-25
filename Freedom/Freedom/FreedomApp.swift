@@ -161,7 +161,8 @@ struct FreedomApp: App {
             // Ant's Gnosis reads and broadcasts go through the same
             // chain-data router as the wallet (desktop PR #419 parity)
             // instead of the pinned RPC in `BeeBootConfig`.
-            swarmInstance.chainTransport = AntChainBridge(router: registry.walletRPC.router).transport
+            let antChain = AntChainBridge(router: registry.walletRPC.router)
+            swarmInstance.chainTransport = antChain.transport
             // The postage contract's log history (tens of megabytes, once)
             // is read straight from this explicitly unverified source, past
             // the router. The wallet scan falls back to it when the router
@@ -182,7 +183,7 @@ struct FreedomApp: App {
             // calls fall back to the pinned RPC when the chain transport
             // can't serve.
             swarmInstance.storageRPC = SwarmDefaults.pinnedGnosisRPC
-            let storageFunding = StorageFundingController(ffi: .live(swarmInstance))
+            let storageFunding = StorageFundingController(ffi: .live(swarmInstance, chain: antChain))
             // The running gateway lists a bought batch at once, but only
             // a repeated (idempotent) gateway start lets it adopt the
             // chequebook the buy deployed.

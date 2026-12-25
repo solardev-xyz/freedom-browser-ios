@@ -21,9 +21,14 @@ struct StorageFFI {
     /// `ant_deploy_chequebook`: deploy or adopt the chequebook and
     /// switch settlement on. Returns the address.
     var deployChequebook: @MainActor () async throws -> String
+    /// What became of the purchases tried since `start` that failed
+    /// (`AntChainBridge.purchaseOutcome`).
+    var outcome: @MainActor (_ start: Date) async -> StoragePurchaseOutcome?
+    /// `ant_storage_connect_batch`: use a plan the wallet owns already.
+    var connect: @MainActor (_ batchID: String) async throws -> Void
 
     @MainActor
-    static func live(_ node: SwarmNode) -> StorageFFI {
+    static func live(_ node: SwarmNode, chain: AntChainBridge) -> StorageFFI {
         StorageFFI(
             quote: { depth, days in try StorageQuote.decode(try await node.storageQuote(depth: depth, days: days)) },
             buy: { depth, amount, immutable, cap in
@@ -34,7 +39,9 @@ struct StorageFFI {
             status: { try StorageStatus.decode(try await node.storageStatus()) },
             settlementDeposit: { try SettlementDeposit.decode(try await node.settlementDeposit()) },
             settlementTopup: { cap in try SettlementDeposit.decode(try await node.settlementTopup(maxXdaiWei: cap)) },
-            deployChequebook: { try await node.deployChequebook() }
+            deployChequebook: { try await node.deployChequebook() },
+            outcome: { await chain.purchaseOutcome(since: $0) },
+            connect: { try await node.storageConnect(batchID: $0) }
         )
     }
 }
@@ -78,6 +85,8 @@ final class StorageFundingController {
         case plan
         case payment
         case activating
+        /// Sent, but not confirmed: looking up what became of it.
+        case checking
         case done
     }
 
@@ -101,6 +110,17 @@ final class StorageFundingController {
 
     @ObservationIgnored private let ffi: StorageFFI
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    /// When the first attempt began whose transactions aren't all settled.
+    /// Kept across further attempts and other plans: a transaction every
+    /// server turned down can still be mined later, when the fee falls.
+    @ObservationIgnored private var unsettledSince: Date?
+    @ObservationIgnored private var isLookingUp = false
+    /// While `.checking`: the plan is bought, and only the node doesn't
+    /// have it yet.
+    private(set) var isBought = false
+    /// Counts the purchases begun; a price that arrives for an earlier one
+    /// is dropped.
+    @ObservationIgnored private var session = 0
     /// Runs after a successful buy or extend (switch to light mode,
     /// refresh stamps).
     @ObservationIgnored var onActivated: (@MainActor (Purchase) async -> Void)?
@@ -128,21 +148,26 @@ final class StorageFundingController {
 
     /// Start a purchase: a fresh quote, then the payment step.
     func start(_ purchase: Purchase) async {
+        // One purchase at a time: the running one may still go through.
+        guard step != .activating, step != .checking else { return }
+        back()
         self.purchase = purchase
-        error = nil
-        didAutoActivate = false
+        if await settleEarlier(for: purchase) { return }
+        let session = session
         do {
             let fresh = try await requote(purchase)
+            guard session == self.session else { return }
             quote = fresh
             step = .payment
             if fresh.sufficientFunds { activateIfNeeded() } else { startPolling() }
         } catch {
+            guard session == self.session else { return }
             self.error = error.localizedDescription
-            step = .plan
         }
     }
 
     func back() {
+        session += 1
         pollTask?.cancel()
         pollTask = nil
         step = .plan
@@ -166,9 +191,13 @@ final class StorageFundingController {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
+                // The money may be gone because the plan was bought.
+                if let self, self.step == .payment, let purchase = self.purchase,
+                   await self.settleEarlier(for: purchase) { return }
                 try? await Task.sleep(for: Self.paymentPoll)
                 guard let self, !Task.isCancelled, self.step == .payment, let purchase = self.purchase else { return }
                 guard let fresh = try? await self.requote(purchase) else { continue }
+                guard !Task.isCancelled, self.step == .payment, self.purchase == purchase else { return }
                 self.quote = fresh
                 if let plan = self.plan(of: purchase) { self.quotes[plan.id] = fresh }
                 if fresh.sufficientFunds {
@@ -182,11 +211,11 @@ final class StorageFundingController {
     /// Ask for a fresh quote now (pull to refresh, or after paying from
     /// the Freedom wallet).
     func refreshQuote() async {
-        guard let purchase else { return }
-        if let fresh = try? await requote(purchase) {
-            quote = fresh
-            if fresh.sufficientFunds, step == .payment { activateIfNeeded() }
-        }
+        guard step == .payment, let purchase else { return }
+        let session = session
+        guard let fresh = try? await requote(purchase), session == self.session, step == .payment else { return }
+        quote = fresh
+        if fresh.sufficientFunds { activateIfNeeded() }
     }
 
     private func requote(_ purchase: Purchase) async throws -> StorageQuote {
@@ -215,13 +244,16 @@ final class StorageFundingController {
     /// price has moved past it ant refuses, and the payment step's next
     /// re-quote shows the new price.
     func activate() async {
-        guard !isActivating, let purchase, let quote else { return }
+        guard !isActivating, step == .payment, let purchase, let quote else { return }
         isActivating = true
         pollTask?.cancel()
         pollTask = nil
         error = nil
         step = .activating
         defer { isActivating = false }
+        if await settleEarlier(for: purchase) { return }
+        let since = unsettledSince ?? .now
+        unsettledSince = since
         do {
             switch purchase {
             case .buy(let plan):
@@ -229,17 +261,90 @@ final class StorageFundingController {
             case .extend:
                 try await ffi.topup(quote.amountPerChunk, quote.swapInput)
             }
-            step = .done
-            log.info("storage \(String(describing: purchase), privacy: .public) activated")
-            await onActivated?(purchase)
+            await finish(purchase)
         } catch {
             log.warning("storage activation failed: \(error.localizedDescription, privacy: .public)")
-            self.error = error.localizedDescription
+            await settle(await ffi.outcome(since), of: purchase, failure: error.localizedDescription)
+        }
+    }
+
+    /// An earlier attempt that went through after all, or still can, comes
+    /// before asking for money and before spending it. True if there is
+    /// one, or if the user went elsewhere meanwhile.
+    private func settleEarlier(for purchase: Purchase) async -> Bool {
+        guard let unsettledSince else { return false }
+        let session = session
+        let outcome = await ffi.outcome(unsettledSince)
+        guard session == self.session, !Task.isCancelled else { return true }
+        switch outcome {
+        case .notBought, nil:
+            return false
+        case .open, .bought:
+            error = nil
+            step = .activating
+            await settle(outcome, of: purchase, failure: Self.notBoughtText)
+            return true
+        }
+    }
+
+    private func finish(_ purchase: Purchase) async {
+        isBought = false
+        unsettledSince = nil
+        step = .done
+        log.info("storage \(String(describing: purchase), privacy: .public) activated")
+        await onActivated?(purchase)
+    }
+
+    /// Ant gives up on a receipt after a minute, and once a plan is
+    /// bought, connecting it can fail. So another try is offered only when
+    /// nothing from this one can still be mined.
+    private func settle(_ outcome: StoragePurchaseOutcome?, of purchase: Purchase, failure: String) async {
+        switch outcome {
+        case .open:
+            keepLookingUp()
+        case .bought(let batchID):
+            if let batchID {
+                do { try await ffi.connect(batchID) } catch {
+                    // The servers the node asks may not have it yet.
+                    log.warning("connecting the bought plan failed: \(error.localizedDescription, privacy: .public)")
+                    isBought = true
+                    keepLookingUp()
+                    return
+                }
+            }
+            await finish(purchase)
+        case .notBought, nil:
+            if outcome == nil { unsettledSince = nil }
+            // What went through before it failed changes what is missing.
+            if let fresh = try? await requote(purchase) { quote = fresh }
+            error = outcome == nil ? failure : Self.notBoughtText
             step = .payment
             didAutoActivate = true
             startPolling()
         }
     }
+
+    private func keepLookingUp() {
+        guard step != .checking else { return }
+        step = .checking
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.paymentPoll)
+                guard let self, !Task.isCancelled, self.step == .checking else { return }
+                await self.lookUp()
+            }
+        }
+    }
+
+    /// Ask again what became of the purchase that wasn't confirmed.
+    func lookUp() async {
+        guard step == .checking, !isLookingUp, let purchase, let unsettledSince else { return }
+        isLookingUp = true
+        defer { isLookingUp = false }
+        await settle(await ffi.outcome(unsettledSince), of: purchase, failure: Self.notBoughtText)
+    }
+
+    static let notBoughtText = "Nothing was bought. Your node still holds the money, so you can try again."
 
     // MARK: - Settlement deposit (existing installs)
 
