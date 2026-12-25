@@ -50,7 +50,7 @@ Page-created windows (`window.open`, `target=_blank`) return nothing for an onch
 
 ## Wallet
 
-The app gets the normal EIP-1193 / EIP-6963 provider. `OnchainChainPin`, shared between the tab and its `RPCRouter`, pins the chain to the one in the origin: `eth_chainId`, reads, gas estimates, signing and the `connect` event all use it, whatever the wallet's global active chain is. `wallet_switchEthereumChain` to another chain is refused (4200 with an explanation); global chain changes don't emit `chainChanged` into a pinned app. Each contract-and-chain pair has its own grants.
+The app gets the normal EIP-1193 / EIP-6963 provider. `PageDocument.chainID` pins the chain to the one in the origin: `eth_chainId`, reads, gas estimates, signing and the `connect` event all use it, whatever the wallet's global active chain is. `wallet_switchEthereumChain` to another chain is refused (4200 with an explanation); global chain changes don't emit `chainChanged` into a pinned app. Each contract-and-chain pair has its own grants.
 
 ## Chrome
 
@@ -65,7 +65,7 @@ Direct contracts exposing `html()` only. Upgrade registries and resolver discove
 ```
 Freedom/Freedom/Onchain/
 ├── OnchainApp.swift            — OnchainAppRef (URL forms, permission key), provenance, document, errors
-├── OnchainAppLoader.swift      — html() through freedom-core, OnchainApprovals, OnchainChainPin
+├── OnchainAppLoader.swift      — html() through freedom-core, OnchainApprovals
 └── Web3SchemeHandler.swift     — staged-document handler + response policy
 
 Freedom/Freedom/
@@ -73,9 +73,9 @@ Freedom/Freedom/
 ├── BrowserTab.swift            — navigate(.onchain), fetch-first gate, staging, pinned chain, presented(_:)
 ├── ENSInterstitial.swift       — Gate.unverifiedOnchain rendering
 ├── TrustShield.swift           — "Onchain app" section
-└── Wallet/Bridge/{OriginIdentity,RPCRouter,EthereumBridge}.swift — web3 origin, pinned chain, switch refusal
+└── Core/Pages/{CorePages,PageBridge}.swift — the page's pinned chain; freedom-core refuses the switch
 
 Freedom/FreedomTests/
 ├── OnchainAppRefTests.swift, OnchainAppLoaderTests.swift, Web3SchemeHandlerTests.swift,
-├── OnchainAppPolicyTests.swift (real WebKit), RPCRouterTests (pinning)
+├── OnchainAppPolicyTests.swift (real WebKit), Core/CorePagesTests.swift (pinning)
 ```

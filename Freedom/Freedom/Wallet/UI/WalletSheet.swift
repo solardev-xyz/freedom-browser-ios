@@ -2,50 +2,116 @@ import SwiftUI
 
 @MainActor
 struct WalletSheet: View {
-    @Environment(Vault.self) private var vault
+    @Environment(PhoneWallet.self) private var wallet
+    @Environment(OldAppImport.self) private var oldApp
     @Binding var isPresented: Bool
-    /// A Send form to push the moment the vault is unlocked — an
-    /// `ethereum:` payment link. Setup or unlock still come first; the
-    /// request waits, then lands on top of the wallet home.
+    /// A Send form to push the moment the wallet is open: an `ethereum:`
+    /// payment link. Setup or unlock still come first; the request waits,
+    /// then lands on top of the wallet home.
     var initialSend: SendRequest? = nil
     @State private var path = NavigationPath()
     @State private var pushedInitialSend = false
 
+    private var isOpen: Bool { oldApp.state == .done && wallet.state == .unlocked }
+
     var body: some View {
         NavigationStack(path: $path) {
-            Group {
-                switch vault.state {
-                case .empty:
-                    VaultSetupView()
-                case .locked:
-                    WalletLockedView()
-                case .unlocked:
-                    WalletHomeView()
+            home
+                .navigationDestination(for: SendRequest.self) { request in
+                    SendFlowView(chain: request.chain, recipient: request.recipient, amount: request.amount)
                 }
-            }
-            .navigationDestination(for: SendRequest.self) { request in
-                SendFlowView(chain: request.chain, recipient: request.recipient, amount: request.amount)
-            }
-            .onAppear(perform: pushInitialSendIfUnlocked)
-            .onChange(of: vault.state) { _, _ in pushInitialSendIfUnlocked() }
-            .navigationTitle("Wallet")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { isPresented = false }
+                .navigationDestination(for: WalletStep.self) { step in
+                    switch step {
+                    case .create: WalletCreateView()
+                    case .typePhrase(let purpose): PhraseForm(purpose: purpose)
+                    }
                 }
-            }
+                .onChange(of: isOpen, initial: true) { _, _ in pushInitialSendIfOpen() }
+                .navigationTitle("Wallet")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Done") { isPresented = false }
+                    }
+                }
         }
         // Exposes a "close the whole sheet" action to deeply-pushed views
         // (send flow's Done button on the confirmation screen). Apple's
         // `.dismiss` only pops one nav level; this is a full-sheet close.
         .environment(\.closeWalletSheet, CloseWalletSheetAction { isPresented = false })
+        // A wallet nobody uses is locked after a while.
+        .simultaneousGesture(TapGesture().onEnded { wallet.touch() })
+        .onAppear { wallet.touch() }
     }
 
-    private func pushInitialSendIfUnlocked() {
-        guard let initialSend, !pushedInitialSend, vault.state == .unlocked else { return }
+    @ViewBuilder private var home: some View {
+        switch oldApp.state {
+        case .unknown, .working:
+            WalletProgress(text: oldApp.state == .working ? "Bringing over what the app has kept…" : nil)
+                // Nobody may have opened the engine yet.
+                .task { if oldApp.state == .unknown { oldApp.tryAgain() } }
+        case .needsWallet(let found):
+            if found.isHere {
+                WalletLockedView(note: "Your wallet has moved. Unlock it once more, so that its accounts, the connected sites and your history come over too.")
+            } else {
+                OldWalletView(found: found)
+            }
+        case .failed(let failure): OldAppFailureView(failure: failure)
+        case .done:
+            switch wallet.state {
+            case .unknown: UnreadableWalletView()
+            case .none: WalletSetupView()
+            case .locked: WalletLockedView()
+            case .unlocked: WalletHomeView()
+            }
+        }
+    }
+
+    private func pushInitialSendIfOpen() {
+        guard let initialSend, !pushedInitialSend, isOpen else { return }
         pushedInitialSend = true
         path.append(initialSend)
+    }
+}
+
+/// A screen that stays when the one under it changes: a wallet that was just
+/// made is there already while its screen still says so.
+enum WalletStep: Hashable {
+    case create
+    case typePhrase(PhrasePurpose)
+}
+
+private struct WalletProgress: View {
+    let text: String?
+
+    var body: some View {
+        VStack(spacing: 12) {
+            ProgressView()
+            if let text { Text(text).font(.subheadline).foregroundStyle(.secondary) }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// The engine doesn't say what is there. That is no reason to offer a new
+/// wallet.
+private struct UnreadableWalletView: View {
+    @Environment(PhoneWallet.self) private var wallet
+    @State private var failure: String?
+
+    var body: some View {
+        if let failure {
+            ScrollView {
+                WalletFailureView(title: "Your wallet can't be read right now", message: failure) {
+                    self.failure = nil
+                }
+                .padding(20)
+            }
+        } else {
+            WalletProgress(text: nil).task {
+                do { try await wallet.read() } catch { failure = WalletFailure.text(error) ?? "Try again." }
+            }
+        }
     }
 }
 

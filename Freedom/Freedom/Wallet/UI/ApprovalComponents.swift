@@ -29,37 +29,6 @@ struct ApprovalOriginStrip: View {
     }
 }
 
-@MainActor
-struct ApprovalUnlockStrip: View {
-    @Environment(Vault.self) private var vault
-    @State private var unlockError: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("Wallet is locked", systemImage: "lock.fill")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            PrimaryActionButton(
-                title: "Unlock to continue",
-                systemImage: "faceid",
-                action: { Task { await attemptUnlock() } }
-            )
-            if let unlockError {
-                Text(unlockError).font(.caption).foregroundStyle(.red)
-            }
-        }
-    }
-
-    private func attemptUnlock() async {
-        unlockError = nil
-        do {
-            try await vault.unlock()
-        } catch {
-            unlockError = error.localizedDescription
-        }
-    }
-}
-
 /// Toggle + caption card for the auto-approve opt-in across approval
 /// sheets. Single source of truth for the visual styling so a future
 /// tweak lands once.

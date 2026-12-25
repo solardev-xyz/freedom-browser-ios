@@ -121,18 +121,6 @@ final class BrowserTab {
     /// Where the tab would go if the user lets it.
     private var gatedURL: URL?
 
-    /// The URL whose origin the provider bridges act for: the page WebKit
-    /// reports, or nil while an ENS name or onchain app is resolving.
-    fileprivate var bridgePageURL: URL? {
-        switch ensStatus {
-        case .resolving, .fetchingOnchain: return nil
-        case .idle, .failed: return url
-        }
-    }
-
-    /// Whose document hears of events.
-    var listener: OriginIdentity? { bridgeGate.listener }
-
     /// URL the UI presents. During the in-flight resolve phase the
     /// pseudo `ens://<name>` form carried on `.resolving` keeps the
     /// address bar locked on the user-typed name; once resolution
@@ -161,13 +149,10 @@ final class BrowserTab {
         return app.displayURL(tail: tail)
     }
 
-    /// Parked approval. The bridge awaits `ApprovalResolver`; the sheet
-    /// presents via ContentView. Call `resolvePendingApproval` from any
-    /// dismissal path (tab close, swipe) so the resolver fires exactly once
-    /// — `ApprovalResolver` is the fire-once guard.
-    var pendingEthereumApproval: ApprovalRequest?
-    var pendingSwarmApproval: ApprovalRequest?
-    var pendingRadicleApproval: ApprovalRequest?
+    /// The page's way to the wallet, Swarm and Radicle. Nil for a private
+    /// tab: those are the user's for good, so its pages find none of them,
+    /// as on desktop.
+    let bridge: PageBridge?
     /// A site permission prompt parked on this tab (camera, microphone,
     /// motion). One at a time; later requests queue behind it.
     var pendingPermissionRequest: SitePermissionRequest?
@@ -202,8 +187,7 @@ final class BrowserTab {
     var permissionContext: SitePermissionContext? {
         guard pendingGate == nil, let origin = (url ?? displayURL).flatMap(SitePermissionStore.origin(for:)) else { return nil }
         // Private tabs get no window.swarm, so no Swarm section either.
-        let swarmOrigin = isPrivate ? nil : OriginIdentity.from(displayURL: displayURL)
-            .flatMap { $0.isEligibleForSwarm ? $0.key : nil }
+        let swarmOrigin = isPrivate ? nil : displayURL.flatMap(OriginIdentity.init(page:))?.key
         return SitePermissionContext(origin: origin, store: sitePermissions, swarmOrigin: swarmOrigin)
     }
 
@@ -268,24 +252,6 @@ final class BrowserTab {
         pendingPermissionRequest = nil
         // Deliver the denial without re-entering the queue.
         for request in parked { request.respond(.block, false) }
-    }
-
-    func resolvePendingApproval(_ decision: ApprovalRequest.Decision) {
-        let pending = pendingEthereumApproval
-        pendingEthereumApproval = nil
-        pending?.decide(decision)
-    }
-
-    func resolvePendingSwarmApproval(_ decision: ApprovalRequest.Decision) {
-        let pending = pendingSwarmApproval
-        pendingSwarmApproval = nil
-        pending?.decide(decision)
-    }
-
-    func resolvePendingRadicleApproval(_ decision: ApprovalRequest.Decision) {
-        let pending = pendingRadicleApproval
-        pendingRadicleApproval = nil
-        pending?.decide(decision)
     }
 
     // The WKWebView is stored, not lazy or computed, because SwiftUI's
@@ -373,9 +339,6 @@ final class BrowserTab {
     /// opener's handlers and can't register another.
     @ObservationIgnored private let web3Handler: Web3SchemeHandler?
     @ObservationIgnored private let onchainLoader: OnchainAppLoader
-    /// The chain the current onchain app is pinned to; read by the
-    /// tab's `RPCRouter` ahead of the wallet's global active chain.
-    @ObservationIgnored let chainPin = OnchainChainPin()
     @ObservationIgnored private let uiDelegate = UIDelegate()
     /// TabStore's seam for adopting `window.open` / `target="_blank"`
     /// popups: given the configuration WebKit provides, create + activate
@@ -389,12 +352,6 @@ final class BrowserTab {
     @ObservationIgnored var onEthereumURI: ((URL) -> Void)?
     @ObservationIgnored private var activeResolveTask: Task<Void, Never>?
     @ObservationIgnored private let contentController: WKUserContentController
-    /// Which page messages the provider bridges act on, and which document
-    /// a reply may still reach (top frame, current page, current document).
-    @ObservationIgnored let bridgeGate = BridgePageGate()
-    @ObservationIgnored fileprivate var walletBridge: EthereumBridge?
-    @ObservationIgnored fileprivate var swarmBridge: SwarmBridge?
-    @ObservationIgnored fileprivate var radicleBridge: RadicleBridge?
     /// Live preload task ID for the current ipfs/ipns navigation, if
     /// any. Cancelled and re-issued on every committed top-level
     /// navigation; cleared on failure.
@@ -406,9 +363,7 @@ final class BrowserTab {
         popupConfiguration: WKWebViewConfiguration? = nil,
         ensResolver: any ENSResolving,
         settings: SettingsStore,
-        wallet: WalletServices,
-        swarm: SwarmServices,
-        radicle: RadicleServices,
+        services: PageServices,
         adblock: AdblockService,
         ipfs: IPFSNode
     ) {
@@ -419,7 +374,7 @@ final class BrowserTab {
         self.settings = settings
         self.adblock = adblock
         self.ipfs = ipfs
-        self.onchainLoader = OnchainAppLoader(chains: wallet.rpc.chains, chainStore: wallet.chainStore)
+        self.onchainLoader = OnchainAppLoader(chains: services.chains, chainStore: services.chainStore)
         let config: WKWebViewConfiguration
         if let popupConfiguration {
             // WebKit-initiated popup (window.open / target=_blank): the
@@ -469,7 +424,7 @@ final class BrowserTab {
             // repo data from the embedded node's storage — actions go
             // through the consented window.radicle provider instead.
             config.setURLSchemeHandler(
-                RadSchemeHandler(services: radicle),
+                RadSchemeHandler(services.repositories),
                 forURLScheme: "rad"
             )
         }
@@ -482,11 +437,9 @@ final class BrowserTab {
         // pages is the accepted trade-off, same as desktop.
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
         // Always a FRESH content controller — for a popup the inherited one
-        // belongs to the opener tab's bridges (its script-message handlers
-        // route approvals/subscriptions to that tab, and re-adding handlers
-        // under the same names would crash). Swapping it before the web
-        // view is created gives this tab its own bridge identity; the
-        // provider user scripts are re-injected by the bridges below.
+        // belongs to the opener tab's bridge (its script-message handlers
+        // answer that tab, and re-adding handlers under the same names
+        // would crash).
         let contentController = WKUserContentController()
         config.userContentController = contentController
         self.contentController = contentController
@@ -498,6 +451,9 @@ final class BrowserTab {
         adblock.attach(to: contentController)
         let freedomWebView = FreedomWebView(frame: .zero, configuration: config)
         self.webView = freedomWebView
+        bridge = isPrivate ? nil : PageBridge(
+            freedomWebView, pages: services.pages, swarm: services.swarm, radicle: services.radicle
+        )
         // Find in page: the system find navigator (highlights, next /
         // previous, Done), entered from the address bar's "On This Page"
         // row — Safari's flow, desktop's Cmd+F bar.
@@ -552,118 +508,22 @@ final class BrowserTab {
             hasNavigated = true
         }
 
-        // Active chain read live so a wallet-UI chain switch is picked up
-        // by dapp reads without rebuilding the router. An onchain app's
-        // pinned chain wins over it (`chainPin`).
-        let chainStore = wallet.chainStore
-        let pin = chainPin
-        // Identity and wallet are persistent by design, so a private tab
-        // gets none of the page-facing providers: no window.ethereum /
-        // window.swarm / window.radicle, nothing announces (desktop parity).
-        // The bridges act for the committed page only: not while an ENS name
-        // or onchain app is still resolving (the address bar then names a
-        // site whose document doesn't exist yet) — see `BridgePageGate`.
-        bridgeGate.pageURL = { [weak self] in self?.bridgePageURL }
-        if !isPrivate {
-        let router = RPCRouter(
-            chains: wallet.rpc.chains,
-            permissionStore: wallet.permissionStore,
-            activeChain: { WalletDefaults.activeChain(in: chainStore) },
-            pinnedChain: { pin.chainID.flatMap { chainStore.chain(id: $0) } }
-        )
-        self.walletBridge = EthereumBridge(
-            tab: self,
-            router: router,
-            contentController: contentController,
-            services: wallet
-        )
-
-        let swarmRouter = SwarmRouter(
-            isConnected: { swarm.permissionStore.isConnected($0) },
-            listFeedsForOrigin: { origin in
-                swarm.feedStore.all(forOrigin: origin).map(\.asListFeedsRow)
-            },
-            nodeFailureReason: swarm.nodeFailureReason,
-            feedOwner: { origin, name in
-                swarm.feedStore.lookup(origin: origin, name: name)?.owner
-            },
-            readFeed: { owner, topic, index in
-                // SWIP §"Exact-Match Feed Reads": entries are read by their
-                // SOC address; a latest read takes only the index from the
-                // node's lookup (whose body, for a reference entry, is the
-                // content it points to, not the entry).
-                let reader = SwarmFeedReader.live(bee: swarm.bee)
-                do {
-                    let entry = if let index {
-                        try await reader.read(owner: owner, topic: topic, index: index)
-                    } else {
-                        try await reader.readLatest(owner: owner, topic: topic)
-                    }
-                    return SwarmRouter.FeedRead(
-                        payload: entry.payload, index: entry.index, nextIndex: entry.nextIndex
-                    )
-                } catch SwarmFeedReader.ReadError.notFound {
-                    throw SwarmRouter.FeedReadError.notFound
-                } catch BeeAPIClient.Error.notRunning {
-                    throw SwarmRouter.FeedReadError.unreachable
-                }
-            },
-            readChunkRaw: { reference in
-                do {
-                    return try await swarm.bee.getChunk(reference: reference)
-                } catch BeeAPIClient.Error.notFound {
-                    throw SwarmRouter.ChunkReadError.notFound
-                } catch BeeAPIClient.Error.notRunning {
-                    throw SwarmRouter.ChunkReadError.unreachable
-                }
-            },
-            readBytes: { reference in
-                do {
-                    return try await swarm.bee.downloadBytes(reference: reference)
-                } catch BeeAPIClient.Error.notFound {
-                    throw SwarmRouter.ChunkReadError.notFound
-                } catch BeeAPIClient.Error.notRunning {
-                    throw SwarmRouter.ChunkReadError.unreachable
-                }
-            },
-            readBudget: swarm.readBudget
-        )
-        self.swarmBridge = SwarmBridge(
-            tab: self,
-            router: swarmRouter,
-            contentController: contentController,
-            services: swarm
-        )
-
-        self.radicleBridge = RadicleBridge(
-            tab: self,
-            contentController: contentController,
-            services: radicle
-        )
-        }
-
         observeWebView()
         installPullToRefresh()
     }
 
-    /// Single coordination point for per-navigation preload reinstall.
-    /// `removeAllUserScripts()` is called once, then each bridge
-    /// reinstalls its own — preserves both `window.ethereum` and
-    /// `window.swarm` on every navigation, with the wallet bridge
-    /// regenerating its EIP-6963 UUID along the way.
+    /// For every navigation anew: a wallet has another ID in each document
+    /// (EIP-6963).
     fileprivate func reinstallPreloads() {
         installUserScripts()
         lastSelection = ""
-        swarmBridge?.documentWillChange()
     }
 
     /// Every document-start script for the page about to load. WebKit has
     /// no per-script removal, so it's all or nothing.
     private func installUserScripts() {
         contentController.removeAllUserScripts()
-        walletBridge?.installUserScript()
-        swarmBridge?.installUserScript()
-        radicleBridge?.installUserScript()
+        if bridge != nil { PageBridge.scripts().forEach(contentController.addUserScript) }
         installContextMenuScript()
         installScriptlets()
     }
@@ -1053,7 +913,6 @@ final class BrowserTab {
 
     private func loadOnchain(_ document: OnchainAppDocument, url: URL) {
         web3Handler?.stage(document)
-        chainPin.chainID = document.app.chainID
         currentTrust = document.provenance.trust
         currentOnchain = document.provenance
         loadInWebView(url)
@@ -1159,11 +1018,9 @@ final class BrowserTab {
     /// isn't shown (another tab is, or the app is in the background)
     /// reloads when it's shown again.
     fileprivate func pageProcessDied() {
-        // The page that asked for these is gone, and a hidden tab reloads
-        // only when it's shown.
+        // The page that asked for these is gone.
         cancelDialog()
         cancelPermissionPrompts()
-        swarmBridge?.cancelSubscriptions()
         endFind()
         endRefreshing()
         // Nor does it say what became of what it was asked for.
@@ -1407,7 +1264,6 @@ final class BrowserTab {
         ensStatus = .idle
         currentTrust = nil
         currentOnchain = nil
-        chainPin.chainID = nil
     }
 
     /// Asks the user before the tab goes to `url`, or shows the page it has
@@ -1595,17 +1451,6 @@ final class BrowserTab {
         showVerdict()
     }
 
-    /// Tab is closing (TabStore.close) — release its subscription
-    /// pipelines; the registry outlives the tab. Not part of `stop()`
-    /// because the toolbar stop-loading button also calls that, and a
-    /// stopped-but-alive page keeps its subscriptions per the SWIP.
-    func teardownSwarmSubscriptions() {
-        swarmBridge?.cancelSubscriptions()
-        // Same lifecycle point for radicle: unhook the tab's seed-status
-        // relay from the session-scoped tracker.
-        radicleBridge?.detach()
-    }
-
     /// Render the current webview contents at a reduced width as JPEG bytes.
     /// Used for persisting tab thumbnails.
     func snapshot() async -> Data? {
@@ -1774,11 +1619,10 @@ final class BrowserTab {
                 // redirects, anchor clicks, and pushState.
                 self.adblock.updateURL(wv.url, for: self.contentController)
                 // Leaving a `web3:` origin (link out to https, etc.)
-                // ends the app: no pinned chain, no app provenance, no
-                // shield claiming the new page was fetched from chain.
+                // ends the app: no app provenance, no shield claiming the
+                // new page was fetched from chain.
                 if wv.url?.scheme?.lowercased() != OnchainAppRef.scheme, self.currentOnchain != nil {
                     self.currentOnchain = nil
-                    self.chainPin.chainID = nil
                     self.showVerdict()
                 }
             }
@@ -2386,13 +2230,8 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         MainActor.assumeIsolated {
-            // A new document: replies to the previous one's requests are dropped.
-            owner?.bridgeGate.documentCommitted(webView.url)
-            // SWIP messaging: subscriptions are page-scoped — they end
-            // when the main frame commits a new document (desktop's
-            // `did-navigate`), not when a navigation merely starts: one
-            // that never commits (a download, a cancel) leaves the page.
-            owner?.swarmBridge?.documentDidCommit()
+            // What the page before it asked for goes with it.
+            owner?.bridge?.committed(webView.url)
             owner?.applySurfaceForCommittedPage()
             owner?.pageDidCommit(navigation)
         }
@@ -2438,6 +2277,7 @@ private final class NavDelegate: NSObject, WKNavigationDelegate {
     /// process death; the tab does it (`pageProcessDied`).
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         MainActor.assumeIsolated {
+            owner?.bridge?.left()
             owner?.tearDownActiveIpfsNavigation()
             owner?.pageProcessDied()
         }

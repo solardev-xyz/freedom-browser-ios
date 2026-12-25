@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import SwiftData
 
 /// What the app kept by itself before freedom-core kept it (freedom-core's
@@ -30,8 +31,7 @@ struct OldStores {
     /// False only where the app surely never kept anything on this phone.
     /// Saying so is for good.
     var mayHaveAny: Bool {
-        KeychainItem.mayHaveAny(of: ["com.freedom.wallet", "freedom.radicle"])
-            || Store.allCases.contains(where: mayHave)
+        OldKeychain.mayHaveAny || Store.allCases.contains(where: mayHave)
     }
 
     /// Whether some of it needs the wallet it was for. A wallet that isn't
@@ -262,15 +262,25 @@ private extension JSONValue {
     init(_ date: Date?) { self = date.map(JSONValue.date) ?? .null }
 }
 
-private extension KeychainItem {
-    /// Looks at no secret. True as well where the Keychain doesn't answer.
-    static func mayHaveAny(of services: [String]) -> Bool {
-        services.contains { service in
-            let query: [CFString: Any] = [
-                kSecClass: kSecClassGenericPassword, kSecAttrService: service,
-                kSecAttrSynchronizable: kSecAttrSynchronizableAny, kSecReturnAttributes: true,
-            ]
+/// What the old app has in the Keychain. Only the engine reads its secrets.
+nonisolated enum OldKeychain {
+    /// True as well where the Keychain doesn't answer.
+    static var mayHaveAny: Bool {
+        ["com.freedom.wallet", "freedom.radicle"].contains { service in
+            var query = items(of: service)
+            query[kSecReturnAttributes] = true
             return SecItemCopyMatching(query as CFDictionary, nil) != errSecItemNotFound
         }
+    }
+
+    /// The Swarm node's key was in a file, under this.
+    static func removeSwarmPassword() {
+        var query = items(of: "freedom.swarm")
+        query[kSecAttrAccount] = "bee.keystore-password"
+        SecItemDelete(query as CFDictionary)
+    }
+
+    private static func items(of service: String) -> [CFString: Any] {
+        [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrSynchronizable: kSecAttrSynchronizableAny]
     }
 }

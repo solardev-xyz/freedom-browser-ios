@@ -55,10 +55,11 @@ enum SettingsSearchIndex {
 
     static let fixed: [SettingsSearchEntry] = [
         // Wallet
-        e("wallet", "Wallet", "Security level, recovery phrase, private key, wipe.", "Wallet", [.wallet], ["vault", "seed", "mnemonic", "face id", "biometric"]),
-        e("wallet.phrase", "Show recovery phrase", "Re-prompts for biometrics. The 24 words control every account and identity.", "Wallet", [.wallet], ["seed", "mnemonic", "backup", "export"]),
-        e("wallet.key", "Show private key", "Re-prompts for biometrics. Controls this one account; what other wallets' \"import private key\" fields take.", "Wallet", [.wallet], ["export", "account"]),
-        e("wallet.wipe", "Wipe wallet", "Deletes the vault from this device. Only the recovery phrase brings it back.", "Wallet", [.wallet], ["delete", "reset", "remove"]),
+        e("wallet", "Wallet", "Backups, recovery phrase, private key, delete.", "Wallet", [.wallet], ["vault", "seed", "mnemonic", "face id", "biometric"]),
+        e("wallet.backup", "Backups", "A copy of the wallet in iCloud Keychain, or on this phone.", "Wallet", [.wallet], ["icloud", "keychain", "copy", "restore"]),
+        e("wallet.phrase", "Show recovery phrase", "Asks who you are. The words control every account and identity.", "Wallet", [.wallet], ["seed", "mnemonic", "backup", "export"]),
+        e("wallet.key", "Show private key", "Asks who you are. Controls this one account; what other wallets' \"import private key\" fields take.", "Wallet", [.wallet], ["export", "account"]),
+        e("wallet.delete", "Delete wallet", "Deletes the wallet from this phone. Only a backup or the recovery phrase brings it back.", "Wallet", [.wallet], ["wipe", "reset", "remove"]),
         // Name resolution
         e("ens", "Name Resolution", "How .eth, .wei, .gwei and .tez names are resolved and verified.", "Name Resolution", [.ens], ["ens", "wns", "gns", "tezos", "domains"]),
         e("ens.order", "Resolution order", "Freedom tries enabled methods from top to bottom. Drag the handles to reorder; tap a method for its options.", "Name Resolution", [.ens], ["method", "myotis", "quorum", "direct"]),

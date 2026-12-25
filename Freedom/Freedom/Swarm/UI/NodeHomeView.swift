@@ -9,12 +9,13 @@ import UIKit
 @MainActor
 struct NodeHomeView: View {
     @Environment(SwarmNode.self) private var swarm
-    @Environment(BeeIdentityCoordinator.self) private var beeIdentity
+    @Environment(WalletNodes.self) private var nodes
+    @Environment(PhoneWallet.self) private var wallet
     @Environment(BeeReadiness.self) private var beeReadiness
     @Environment(SettingsStore.self) private var settings
     @Environment(StampService.self) private var stampService
     @Environment(BeeWalletInfo.self) private var beeWallet
-    @Environment(SwarmPublishHistoryStore.self) private var publishHistoryStore
+    @Environment(SwarmPublisher.self) private var publisher
     @Environment(StorageFundingController.self) private var funding
 
     var body: some View {
@@ -22,6 +23,8 @@ struct NodeHomeView: View {
             VStack(alignment: .leading, spacing: 20) {
                 enableCard
                 if settings.swarmNodeEnabled {
+                    if let wait = nodes.swarmWait { NodeWaitCard(wait: wait) }
+                    if let own = nodes.ownSwarm { OwnSwarmCard(own: own) }
                     // CTA whenever the user doesn't have a usable stamp —
                     // covers fresh ultralight users, mid-sync, and the
                     // light+ready+no-stamps gap. The setup is only "done"
@@ -54,12 +57,12 @@ struct NodeHomeView: View {
             }
             .padding(20)
         }
+        .task { await publisher.refresh() }
     }
 
     /// Top-level enable/disable for the Swarm node. When off the rest
     /// of the sheet is hidden — there's nothing meaningful to show
-    /// (no peers, no chequebook, no stamps). Toggle ON kicks off a
-    /// runtime boot using the same flow as app launch.
+    /// (no peers, no chequebook, no stamps).
     private var enableCard: some View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
@@ -84,11 +87,7 @@ struct NodeHomeView: View {
             get: { settings.swarmNodeEnabled },
             set: { newValue in
                 settings.swarmNodeEnabled = newValue
-                if newValue {
-                    Task { await SwarmRuntime.enable(swarm: swarm, settings: settings) }
-                } else {
-                    swarm.stop()
-                }
+                nodes.settle()
             }
         )
     }
@@ -128,7 +127,7 @@ struct NodeHomeView: View {
             }
             Divider().opacity(0.3)
             nodeStateRow
-            if beeIdentity.status == .swapping {
+            if nodes.isSwarmSwitching {
                 Divider().opacity(0.3)
                 row(label: "Identity", value: "Updating…")
             }
@@ -168,8 +167,14 @@ struct NodeHomeView: View {
             Text("Node wallet").font(.caption).foregroundStyle(.secondary)
             balanceRow(label: "xDAI", value: beeWallet.nodeXdai, decimals: 18, loading: balancesLoading)
             balanceRow(label: "xBZZ", value: beeWallet.nodeXbzz, decimals: 16, loading: balancesLoading)
-            if !displayAddress.isEmpty {
-                CopyableAddressRow(address: displayAddress)
+            if let address = nodes.swarmAddress {
+                CopyableAddressRow(address: Hex.prefixed(address))
+            } else if nodes.ownSwarm == nil, wallet.state == .none {
+                // Its address goes with it when there is a wallet, so
+                // nobody may be led to pay to it.
+                Text("Set up your wallet to pay for storage. Your node then belongs to it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding()
@@ -295,7 +300,7 @@ struct NodeHomeView: View {
     }
 
     private var publishHistoryRowSubtitle: String {
-        let count = publishHistoryStore.entries.count
+        let count = publisher.history.count
         if count == 0 { return "Nothing published yet" }
         return "\(count) entr\(count == 1 ? "y" : "ies")"
     }
@@ -318,9 +323,6 @@ struct NodeHomeView: View {
     }
 
     // MARK: - Helpers
-
-    // bee-lite's `0x` prefix isn't contractual; normalise.
-    private var displayAddress: String { Hex.prefixed(swarm.walletAddress) }
 
     /// Readiness in one line. The address bar shows the same suffix at
     /// all times; this row mirrors it inside the node sheet.

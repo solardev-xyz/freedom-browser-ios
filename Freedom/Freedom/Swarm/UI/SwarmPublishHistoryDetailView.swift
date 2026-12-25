@@ -1,21 +1,19 @@
 import SwiftUI
 import UIKit
 
-/// Per-row detail. Reads via `entryId` rather than capturing the row
-/// at navigation time so a delete-from-here returns to the list with
-/// the source store already up-to-date — `entry(id:)` returns nil
-/// after the deletion and the view can self-dismiss.
+/// One upload. It is looked up by its id, so that one still under way goes
+/// on here.
 @MainActor
 struct SwarmPublishHistoryDetailView: View {
-    let entryId: UUID
-    @Environment(SwarmPublishHistoryStore.self) private var store
+    let entryId: Int
+    @Environment(SwarmPublisher.self) private var publisher
     @Environment(\.dismiss) private var dismiss
     @State private var showDeleteConfirmation = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                if let entry = store.entry(id: entryId) {
+                if let entry {
                     metadataCard(entry)
                     if entry.status == .failed,
                        let message = entry.errorMessage,
@@ -39,16 +37,20 @@ struct SwarmPublishHistoryDetailView: View {
             titleVisibility: .visible
         ) {
             Button("Remove", role: .destructive) {
-                store.delete(id: entryId)
+                guard let entry else { return }
+                Task { try? await publisher.forget(entry) }
                 dismiss()
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Removes this entry from your local list. The data stays on Swarm.")
         }
+        .task { await publisher.watch() }
     }
 
-    private func metadataCard(_ entry: SwarmPublishHistoryRecord) -> some View {
+    private var entry: SwarmPublished? { publisher.history.first { $0.id == entryId } }
+
+    private func metadataCard(_ entry: SwarmPublished) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 SwarmPublishHistoryFormatting.kindIcon(entry.kind)
@@ -61,13 +63,15 @@ struct SwarmPublishHistoryDetailView: View {
             if let name = entry.name {
                 metadataRow("Name", value: name)
             }
-            metadataRow("From", value: entry.origin)
+            if let origin = entry.origin { metadataRow("From", value: origin == SwarmPublisher.origin ? "You" : origin) }
             if let bytes = entry.bytesSize {
                 metadataRow("Size", value: StampFormatting.bytes(bytes))
             }
-            metadataRow("Started", value: entry.startedAt.formatted(date: .abbreviated, time: .shortened))
-            if let completedAt = entry.completedAt {
-                metadataRow("Finished", value: completedAt.formatted(date: .abbreviated, time: .shortened))
+            if let started = entry.started {
+                metadataRow("Started", value: started.formatted(date: .abbreviated, time: .shortened))
+            }
+            if let ended = entry.ended {
+                metadataRow("Finished", value: ended.formatted(date: .abbreviated, time: .shortened))
             }
             if let reference = entry.reference {
                 CopyableMonoRow(
@@ -75,7 +79,7 @@ struct SwarmPublishHistoryDetailView: View {
                     value: reference
                 )
             }
-            if let batchId = entry.batchId {
+            if let batchId = entry.batchIdUsed {
                 CopyableMonoRow(label: "Batch", value: batchId)
             }
             if let tagUid = entry.tagUid {

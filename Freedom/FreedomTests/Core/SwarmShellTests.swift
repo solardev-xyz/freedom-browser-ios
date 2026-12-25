@@ -286,8 +286,8 @@ final class SwarmShellTests: XCTestCase {
         node.answers { exchange in
             _ = try await exchange.next()
             try await exchange.answer(413, [:], "too much")
-            // It doesn't hang up at once: that would lose the answer.
-            try await Task.sleep(for: .milliseconds(200))
+            // It doesn't hang up before iOS does: that would lose the answer.
+            while try await exchange.next() != nil {}
         }
         let body = try await upload(1, for: parent, length: 5_000_000)
         // iOS sees the answer while there is more to send.

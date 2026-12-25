@@ -21,7 +21,7 @@ final class ChainPolicyStoreTests: XCTestCase {
     private func addBase() throws {
         try store.addChain(
             id: 8453, displayName: "Base", nativeName: "Ether", nativeSymbol: "ETH", nativeDecimals: 18,
-            explorerBase: "https://basescan.org", pollIntervalSeconds: 2,
+            explorerBase: "https://basescan.org",
             rpcURLs: ["https://mainnet.base.org", "https://base-rpc.publicnode.com"]
         )
     }

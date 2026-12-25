@@ -10,6 +10,7 @@ import SwiftUI
 struct SwarmSettingsView: View {
     @Environment(SettingsStore.self) private var settings
     @Environment(SwarmNode.self) private var swarm
+    @Environment(WalletNodes.self) private var nodes
 
     @State private var cacheStatus: SwarmCacheStatus?
     @State private var cacheMessage: String?
@@ -80,7 +81,7 @@ struct SwarmSettingsView: View {
             } header: {
                 Text("Sites")
             } footer: {
-                Text("Sites that can use your Swarm node: what they may do without asking, what their manifest declared, and disconnecting them.")
+                Text("Sites that can use your Swarm node: what they may do without asking, and what their manifests list.")
             }
 
             Section {
@@ -122,11 +123,7 @@ struct SwarmSettingsView: View {
             get: { settings.swarmNodeEnabled },
             set: { newValue in
                 settings.swarmNodeEnabled = newValue
-                if newValue {
-                    Task { await SwarmRuntime.enable(swarm: swarm, settings: settings) }
-                } else {
-                    swarm.stop()
-                }
+                nodes.settle()
             }
         )
     }

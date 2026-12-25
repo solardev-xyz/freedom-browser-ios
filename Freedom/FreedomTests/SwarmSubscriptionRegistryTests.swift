@@ -194,21 +194,6 @@ final class SwarmSubscriptionRegistryTests: XCTestCase {
         XCTAssertEqual(registry.activeCount(origin: "https://a.example"), 0)
     }
 
-    func testRevocationNotificationTearsDownOrigin() async throws {
-        let harness = Harness()
-        let registry = harness.makeRegistry()
-        _ = try await registry.subscribe(
-            origin: "https://a.example", owner: owner, kind: "gsoc", key: Self.key,
-            deliver: { _ in }
-        )
-        NotificationCenter.default.post(
-            name: .swarmPermissionRevoked, object: nil,
-            userInfo: ["origin": "https://a.example"]
-        )
-        XCTAssertEqual(registry.activeCount(origin: "https://a.example"), 0)
-        XCTAssertTrue(try XCTUnwrap(harness.handles["gsoc:\(Self.key)"]).cancelled)
-    }
-
     // MARK: - Current SWIP messaging rules
 
     /// SWIP: a genuine repeat (a second "ok") must reach the page.
@@ -298,16 +283,6 @@ final class SwarmSubscriptionRegistryTests: XCTestCase {
         XCTAssertEqual(registry.activeCount(origin: "https://a.example"), 0)
     }
 
-    /// Revoking only the messaging grant tears the origin's subscriptions down.
-    func testRevokingMessagingTearsDownTheOrigin() async throws {
-        let harness = Harness()
-        let registry = harness.makeRegistry()
-        _ = try await registry.subscribe(origin: "https://a.example", owner: owner, kind: "gsoc", key: Self.key, deliver: { _ in })
-        NotificationCenter.default.post(name: .swarmMessagingRevoked, object: nil, userInfo: ["origin": "https://a.example"])
-        XCTAssertEqual(registry.activeCount(origin: "https://a.example"), 0)
-        XCTAssertTrue(try XCTUnwrap(harness.handles["gsoc:\(Self.key)"]).cancelled)
-    }
-
     func testTheHistorySocketAsksAntForTheMailbox() {
         let key = String(repeating: "ab", count: 32)
         XCTAssertEqual(SwarmSubscriptionSocket.url(kind: "pss", key: key, history: true).absoluteString,
@@ -317,5 +292,4 @@ final class SwarmSubscriptionRegistryTests: XCTestCase {
         XCTAssertEqual(SwarmSubscriptionSocket.url(kind: "gsoc", key: key, history: true).absoluteString,
                        "ws://127.0.0.1:1633/gsoc/subscribe/\(key)", "a GSOC has no backlog")
     }
-
 }

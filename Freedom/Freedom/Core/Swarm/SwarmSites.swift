@@ -13,12 +13,20 @@ nonisolated struct SwarmSite: Decodable, Equatable, Identifiable, Sendable {
 
     private struct Granted: Decodable, Equatable, Sendable { let grantedAt: Double? }
 
+    private struct Storage: Decodable, Equatable, Sendable {
+        struct Batch: Decodable, Equatable, Sendable {}
+
+        let grantedAt: Double?
+        let batches: [String: Batch]?
+    }
+
     /// What its permissions are under.
     let origin: String
     private let connectedAt: Double
     private let lastUsed: Double
     private let autoApprove: Rules?
-    private let messaging, storage: Granted?
+    private let messaging: Granted?
+    private let storage: Storage?
     private let act: [String: Granted]?
 
     var id: String { origin }
@@ -29,6 +37,8 @@ nonisolated struct SwarmSite: Decodable, Equatable, Identifiable, Sendable {
     var mayMessage: Bool { messaging != nil }
     /// It knows of the storage, and may ask to add some.
     var mayAskForStorage: Bool { storage?.grantedAt != nil }
+    /// How many batches of storage it has paid for.
+    var paidBatches: Int { storage?.batches?.count ?? 0 }
     /// Whose shares it may open, by their public keys.
     var publishers: [String] { (act ?? [:]).keys.sorted() }
 
@@ -43,6 +53,34 @@ nonisolated struct SwarmSite: Decodable, Equatable, Identifiable, Sendable {
     }
 }
 
+/// What a site's manifest asked for, and what the user said to it.
+nonisolated struct SiteManifest: Decodable, Equatable, Sendable {
+    struct App: Decodable, Equatable, Sendable { let name: String? }
+
+    enum Decision: String, Decodable, Sendable {
+        /// The site has what the manifest lists.
+        case managed
+        /// It asks each time.
+        case individual
+    }
+
+    private struct Said: Decodable, Equatable, Sendable { let decision: Decision }
+    private struct Receipt: Decodable, Equatable, Sendable { let decidedAt: Double; let outcome: Decision }
+
+    let app: App?
+    private let acknowledged: [String: Said]?
+    private let receipts: [Receipt]?
+
+    /// By the names the manifest has for them: `publish`, `feeds`, …
+    var capabilities: [(name: String, decision: Decision)] {
+        (acknowledged ?? [:]).sorted { $0.key < $1.key }.map { ($0.key, $0.value.decision) }
+    }
+
+    var last: (decision: Decision, at: Date)? {
+        receipts?.last.map { ($0.outcome, Date(timeIntervalSince1970: $0.decidedAt / 1000)) }
+    }
+}
+
 /// The sites that may use Swarm, as the engine has them. Pages hear here that
 /// they no longer may, whoever took it back.
 @MainActor
@@ -52,6 +90,7 @@ final class SwarmSites: CoreListener {
     private(set) var all: [SwarmSite] = []
 
     @ObservationIgnored private let grants: SiteGrants<SwarmSite>
+    @ObservationIgnored private let stores: SwarmStores
     @ObservationIgnored private let pages: CorePages
     @ObservationIgnored private let subscriptions: SwarmSubscriptionRegistry
     /// Nil until the engine has said it once.
@@ -59,6 +98,7 @@ final class SwarmSites: CoreListener {
 
     init(runtime: CoreRuntime, pages: CorePages, subscriptions: SwarmSubscriptionRegistry) {
         grants = SiteGrants(runtime: runtime, store: "swarm")
+        stores = SwarmStores(runtime: runtime)
         self.pages = pages
         self.subscriptions = subscriptions
         runtime.add(self)
@@ -122,6 +162,16 @@ final class SwarmSites: CoreListener {
 
     func forget(_ publisher: String, of key: String) async throws {
         try await revoke(key, ["act": .string(publisher)])
+    }
+
+    // MARK: - Its manifest
+
+    /// Nil where it has none, or the user hasn't been asked yet.
+    func manifest(of key: String) async throws -> SiteManifest? { try await stores.manifest(of: key) }
+
+    func askEachTime(for capability: String, of key: String) async throws {
+        try await stores.askEachTime(for: capability, of: key)
+        try await read()
     }
 
     private func revoke(_ key: String, _ what: JSONValue) async throws {

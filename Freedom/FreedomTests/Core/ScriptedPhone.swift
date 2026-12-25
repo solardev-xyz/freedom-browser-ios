@@ -5,6 +5,22 @@ import Synchronization
 import web3
 import XCTest
 
+/// Whether a test may still open an engine. What was asked late would open
+/// one more after the last, which the next test finds running.
+@MainActor
+final class EngineDoor {
+    private(set) var isShut = false
+
+    /// Ends the engine that runs, for good.
+    func shut(_ runtime: CoreRuntime) async -> CoreEnd? {
+        let last = try? await runtime.run().session
+        isShut = true
+        return await last?.close()
+    }
+
+    func check() throws { if isShut { throw CoreEnd.closed } }
+}
+
 /// The real engine with a wallet of the tests' own phrase, on a phone
 /// without a passcode, Gnosis Chain with one server to it, and a Swarm node.
 @MainActor
@@ -50,13 +66,15 @@ final class ScriptedPhone {
     }
 
     private let choice = Choice()
+    private let door = EngineDoor()
     private let folder: URL
     private let stack: ChainStackBundle
 
-    init() async throws {
+    /// With a server, the chain is that one's.
+    init(phrase: String = TestPhrase.words, server: String? = nil) async throws {
         stack = try ChainStackBundle()
         stack.light.isReady = false
-        stack.chainStore.updateRPCURLs(forChainID: 100, ["https://node.example"])
+        stack.chainStore.updateRPCURLs(forChainID: 100, [server ?? "https://node.example"])
         var policy = stack.chainStore.policy(forChainID: 100)
         (policy.readOrder, policy.broadcastOrder) = ([.direct], [.direct])
         stack.chainStore.updatePolicy(forChainID: 100, policy)
@@ -64,7 +82,7 @@ final class ScriptedPhone {
         folder = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appending(path: "phone-\(UUID().uuidString)", directoryHint: .isDirectory)
         let profile = CoreProfile(root: folder, swarmFolder: folder.appending(path: "swarm"), hasOldApp: false)
-        let http = StubHTTP.client { [node] in await node.answer($0, $1) }
+        let http = server == nil ? StubHTTP.client { [node] in await node.answer($0, $1) } : CoreHTTP()
         let shell = CoreShell(settings: stack.settings, myotis: stack.light, prover: ScriptedProver(), http: http)
         let choice = choice
         let pages = CorePages(settings: .init(
@@ -98,8 +116,9 @@ final class ScriptedPhone {
             unsubscribe: { await subscriptions.cancel($0) }
         )
         let handlers = pages.handlers.merging(swarmShell.handlers) { $1 }
-        runtime = CoreRuntime { endpoints, events in
-            try await CoreSession.open(
+        runtime = CoreRuntime { [door] endpoints, events in
+            try door.check()
+            return try await CoreSession.open(
                 profile, appVersion: "test", handlers: shell.handlers(endpoints).merging(handlers) { $1 }, events: events
             )
         }
@@ -130,13 +149,13 @@ final class ScriptedPhone {
             pages: pages, sites: radicleSites, node: repositories, fetches: repositories,
             whyNot: { [repositories] in repositories.whyNot }, whyNoRoom: { [repositories] _ in repositories.whyNoRoom }
         )
-        _ = try await wallet.restore(phrase: TestPhrase.words, withCopy: false)
+        _ = try await wallet.restore(phrase: phrase, withCopy: false)
     }
 
     /// The wallet's key is in the simulator's Keychain until it is deleted.
     func end() async {
         try? await wallet.delete()
-        _ = await (try? runtime.run())?.session.close()
+        _ = await door.shut(runtime)
         gateway.stop()
         try? FileManager.default.removeItem(at: folder)
     }

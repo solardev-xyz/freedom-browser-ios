@@ -1,5 +1,3 @@
-import SwiftData
-import web3
 import WebKit
 import XCTest
 @testable import Freedom
@@ -16,11 +14,14 @@ import XCTest
 ///
 /// The host sends the exact sequence a desktop signing job produces:
 /// eth_requestAccounts → wallet_switchEthereumChain pre-flight →
-/// personal_sign. The test answers with canned values (approval-sheet
-/// routing is WP-R4b) and asserts the host recorded them verbatim —
-/// proving envelopes, encryption, signaling, and transport end to end.
+/// personal_sign. The first test answers with canned values and asserts the
+/// host recorded them verbatim, which proves envelopes, encryption, signaling
+/// and transport end to end. The others have the whole app behind it.
 @MainActor
 final class OpenLVHarnessTests: XCTestCase {
+    /// The phrase that anvil and hardhat give what they have.
+    private let hardhatMnemonic = "test test test test test test test test test test test junk"
+    private let hardhatAccount0 = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
     private static let account = "0x1111111111111111111111111111111111111111"
     private static let signature = "0x" + String(repeating: "ab", count: 65)
 
@@ -73,78 +74,52 @@ final class OpenLVHarnessTests: XCTestCase {
         XCTAssertEqual(response(2)?["result"] as? String, Self.signature)
     }
 
-    /// Same wire, full native pipeline: `OpenLVWalletSession` +
-    /// `WebViewOpenLVEngine` + a real vault, with the approval parking
-    /// resolved programmatically (standing in for the sheets). The
-    /// signature the host records must recover to the vault account —
-    /// exactly the verification desktop's remote signer performs.
-    func testWalletSessionEndToEnd() async throws {
+    /// The user, who agrees to everything the computer asks for.
+    private func agrees(to browser: PairedBrowser) -> Task<Void, Never> {
+        Task {
+            while !Task.isCancelled {
+                switch browser.prompt?.kind {
+                case .connect: browser.prompt?.decide(.approved(["walletIndex": 0]))
+                case nil: break
+                default: browser.prompt?.decide(.approved(["alwaysAllow": false]))
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+    }
+
+    /// The same wire, with the app and its engine at the end of it. Who
+    /// signed is what the desktop checks too.
+    func testThePhoneSigns() async throws {
         guard let base = ProcessInfo.processInfo.environment["OPENLV_HARNESS_URL"] else {
             throw XCTSkip("OPENLV_HARNESS_URL not set — run scripts/openlv-e2e.sh")
         }
-
-        let savedChainID = UserDefaults.standard.integer(forKey: WalletDefaults.activeChainID)
-        let vaultService = "com.freedom.wallet.test.\(UUID().uuidString)"
-        let vault = Vault(crypto: VaultCrypto(service: vaultService, preferred: .deviceBound))
-        try await vault.create(mnemonic: Mnemonic(phrase: hardhatMnemonic))
-
-        let bundle = try ChainStackBundle()
-        let (services, containers) = try makeWalletServices(vault: vault, bundle: bundle)
-        _ = containers // kept alive for the duration of the test
-        let chainStore = bundle.chainStore
-        let session = OpenLVWalletSession(
-            services: services,
-            activeChain: { chainStore.chain(id: Chain.defaultChain.id) ?? Chain.defaultChain }
-        )
-        defer {
-            session.stop()
-            UserDefaults.standard.set(savedChainID, forKey: WalletDefaults.activeChainID)
-            try? VaultCrypto(service: vaultService).wipe()
+        let phone = try await ScriptedPhone(phrase: hardhatMnemonic)
+        let browser = PairedBrowser(runtime: phone.runtime, pages: phone.pages)
+        let user = agrees(to: browser)
+        let state: [String: Any]
+        do {
+            try await browser.start(uri: fetchURI(base: base))
+            state = try await pollUntilDone(base: base, timeout: 90)
         }
-
-        // Stand-in for the approval sheets: approve whatever parks.
-        let approver = Task { @MainActor in
-            while !Task.isCancelled {
-                if session.pendingApproval != nil {
-                    session.resolvePendingApproval(.approved)
-                }
-                try? await Task.sleep(nanoseconds: 50_000_000)
-            }
-        }
-        defer { approver.cancel() }
-
-        let uri = try await fetchURI(base: base)
-        try await session.start(uri: uri)
-
-        let state = try await pollUntilDone(base: base, timeout: 90)
+        user.cancel()
+        browser.stop()
+        await phone.end()
         XCTAssertNil(state["error"] as? String)
 
         let exchanges = state["exchanges"] as? [[String: Any]] ?? []
         XCTAssertEqual(exchanges.map { $0["method"] as? String },
                        ["eth_requestAccounts", "wallet_switchEthereumChain", "personal_sign"])
-
         let accounts = (exchanges.first?["response"] as? [String: Any])?["result"] as? [String]
-        XCTAssertEqual(accounts?.first?.lowercased(), hardhatAccount0)
-
-        // Recover the recorded signature — must be the vault account.
-        let signPayload = exchanges.last?["response"] as? [String: Any]
-        let signatureHex = try XCTUnwrap(signPayload?["result"] as? String)
-        let sigBytes = try XCTUnwrap(signatureHex.web3.hexData)
-        let message = Data("freedom openlv ios harness".utf8)
-        var prefixed = Data("\u{19}Ethereum Signed Message:\n\(message.count)".utf8)
-        prefixed.append(message)
-        let recovered = try KeyUtil.recoverPublicKey(message: prefixed.web3.keccak256, signature: sigBytes)
-        XCTAssertEqual(recovered.lowercased(), hardhatAccount0)
+        XCTAssertEqual(accounts, [hardhatAccount0])
+        let signature = (exchanges.last?["response"] as? [String: Any])?["result"] as? String
+        XCTAssertEqual(try PersonalSignature.signer(of: "freedom openlv ios harness", XCTUnwrap(signature)), hardhatAccount0)
     }
 
-    /// The wallet endpoint builds the ENTIRE transaction itself — nonce
-    /// from its tracker, gas from its oracle, legacy EIP-155 signature,
-    /// broadcast through its own RPC pool. This runs that path against a
-    /// local anvil (chain-id 100, prefunded hardhat accounts) and
-    /// asserts the transaction actually MINES — separating "signed and
-    /// broadcast without error" from "constructed something the chain
-    /// accepts". Needs anvil; scripts/openlv-e2e.sh starts it.
-    func testTransactionBroadcastMinesOnLocalChain() async throws {
+    /// The engine builds, signs and sends the payment. That it is right shows
+    /// in a chain that takes it: a local anvil (chain 100, with accounts that
+    /// have something), which scripts/openlv-e2e.sh starts.
+    func testAPaymentGetsIntoABlock() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let base = env["OPENLV_HARNESS_URL"] else {
             throw XCTSkip("OPENLV_HARNESS_URL not set — run scripts/openlv-e2e.sh")
@@ -152,58 +127,24 @@ final class OpenLVHarnessTests: XCTestCase {
         guard let anvil = env["OPENLV_ANVIL_URL"], !anvil.isEmpty else {
             throw XCTSkip("OPENLV_ANVIL_URL not set — anvil unavailable")
         }
-
-        let savedChainID = UserDefaults.standard.integer(forKey: WalletDefaults.activeChainID)
-        let vaultService = "com.freedom.wallet.test.\(UUID().uuidString)"
-        let vault = Vault(crypto: VaultCrypto(service: vaultService, preferred: .deviceBound))
-        try await vault.create(mnemonic: Mnemonic(phrase: hardhatMnemonic))
-
-        let bundle = try ChainStackBundle()
-        // Point the wallet's Gnosis RPCs at anvil — nonce fetch, gas
-        // price, estimation, and the broadcast all go through this pool.
-        bundle.chainStore.updateRPCURLs(forChainID: Chain.defaultChain.id, [anvil])
-
-        let (services, containers) = try makeWalletServices(vault: vault, bundle: bundle)
-        _ = containers
-        let chainStore = bundle.chainStore
-        let session = OpenLVWalletSession(
-            services: services,
-            activeChain: { chainStore.chain(id: Chain.defaultChain.id) ?? Chain.defaultChain }
-        )
-        defer {
-            session.stop()
-            UserDefaults.standard.set(savedChainID, forKey: WalletDefaults.activeChainID)
-            try? VaultCrypto(service: vaultService).wipe()
-        }
-
-        let approver = Task { @MainActor in
-            while !Task.isCancelled {
-                if session.pendingApproval != nil {
-                    session.resolvePendingApproval(.approved)
-                }
-                try? await Task.sleep(nanoseconds: 50_000_000)
-            }
-        }
-        defer { approver.cancel() }
-
-        let uri = try await fetchURI(base: base, mode: "tx")
-        try await session.start(uri: uri)
-
+        let phone = try await ScriptedPhone(phrase: hardhatMnemonic, server: anvil)
+        let browser = PairedBrowser(runtime: phone.runtime, pages: phone.pages)
+        let user = agrees(to: browser)
+        try await browser.start(uri: fetchURI(base: base, mode: "tx"))
         let state = try await pollUntilDone(base: base, timeout: 90)
+        user.cancel()
+        browser.stop()
+        await phone.end()
         XCTAssertNil(state["error"] as? String)
 
         let exchanges = state["exchanges"] as? [[String: Any]] ?? []
         XCTAssertEqual(exchanges.map { $0["method"] as? String },
                        ["eth_requestAccounts", "wallet_switchEthereumChain", "eth_sendTransaction"])
-
-        let txPayload = exchanges.last?["response"] as? [String: Any]
-        let hash = try XCTUnwrap(txPayload?["result"] as? String,
-                                 "no tx hash — response was \(String(describing: txPayload))")
+        let answer = exchanges.last?["response"] as? [String: Any]
+        let hash = try XCTUnwrap(answer?["result"] as? String, "no hash: \(String(describing: answer))")
         XCTAssertEqual(hash.count, 66)
-
-        // The decisive part: the receipt must exist and be successful.
         let receipt = try await pollReceipt(anvil: anvil, hash: hash, timeout: 30)
-        XCTAssertEqual(receipt["status"] as? String, "0x1", "tx mined but reverted")
+        XCTAssertEqual(receipt["status"] as? String, "0x1", "it's in a block, but failed")
         XCTAssertNotNil(receipt["blockNumber"])
     }
 

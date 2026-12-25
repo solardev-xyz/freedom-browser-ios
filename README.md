@@ -20,11 +20,11 @@ freedom-node-mobile → Mobile.xcframework
 A single combined `Mobile.xcframework` is required because two separately-bound gomobile xcframeworks cannot coexist in one iOS process — each Go runtime tries to claim the same TLS slot at module init and crashes the second one. Kubo and bee live inside one Go binary, sharing one runtime, with the iOS-side `SwarmKit` and `IPFSKit` packages exposing each node's surface independently.
 
 1. On launch the app starts both nodes in parallel — bee (Swarm) on `:1633`, kubo (IPFS) on `:5050`.
-2. Swarm bootnodes are resolved from DNS TXT records (via Cloudflare DoH — see [docs/bootnode-resolution.md](docs/bootnode-resolution.md)), with a shipped fallback list. IPFS uses kubo's autoclient routing (delegated routing + a light DHT client) by default — configurable in Settings.
+2. The Swarm node finds its first peers itself. IPFS uses kubo's autoclient routing (delegated routing + a light DHT client) by default — configurable in Settings.
 3. Three custom `WKURLSchemeHandler`s — `bzz://`, `ipfs://`, `ipns://` — translate every WKWebView request into a call on the respective local HTTP gateway, so relative asset paths, sub-page links, and dynamic `fetch()` calls all resolve correctly.
 4. Origin isolation is preserved per scheme: `bzz://<siteHash>/`, `ipfs://<cid>/`, and `ipns://<name>/` are each their own page origin; cookies, `localStorage`, and service workers stay scoped per site.
 5. Typing an ENS name (bare `vitalik.eth`, `ens://foo.eth`, or `https://foo.eth`) is resolved by [freedom-core](https://github.com/solardev-xyz/freedom-core), as in the desktop browser: with a proof from the embedded light client, or by an **M-of-K consensus** of public Ethereum RPCs at a corroborated block hash. The decoded EIP-1577 contenthash routes to `bzz://`, `ipfs://`, or `ipns://` depending on the codec; disagreements surface an interstitial rather than silently loading attacker-selected content. See [docs/ens-resolution.md](docs/ens-resolution.md).
-6. Both node identities are deterministically derived from the user's BIP-39 mnemonic — the Swarm wallet via BIP-44 secp256k1 at `m/44'/60'/0'/0/1`, the IPFS PeerID via SLIP-0010 Ed25519 at `m/44'/73405'/0'/0'/0'`. Same seed phrase on iOS and desktop Freedom yields the same on-network identities on both platforms.
+6. The wallet's keys, and with them the identities of the Swarm and Radicle nodes, are derived from the recovery phrase by [freedom-core](https://github.com/solardev-xyz/freedom-core), as on desktop. The same phrase gives the same identities on both. No private key or phrase reaches the app's own code, except to be shown or typed. See [docs/freedom-core-migration.md § 15](docs/freedom-core-migration.md#15-what-was-built).
 
 ## Building
 
@@ -45,8 +45,7 @@ On first resolve, SPM downloads `Mobile.xcframework.zip` (~171 MB zipped, 533 MB
 
 - [**architecture.md**](docs/architecture.md) — full end-to-end picture: repo layout, gomobile build pipeline, the gotchas we hit, SwarmKit / IPFSKit design, productization roadmap, operating notes.
 - [**ens-resolution.md**](docs/ens-resolution.md) — name resolution: threat model, what freedom-core does and what the app does, trust levels, settings.
-- [**bootnode-resolution.md**](docs/bootnode-resolution.md) — why DoH is on the startup path, what we ship today, and the migration path to get off the Cloudflare dependency.
-- [**ipfs-identity-golden-vectors.md**](docs/ipfs-identity-golden-vectors.md) — byte-level expected outputs of the BIP-39 → SLIP-0010 → libp2p PrivKey / PeerID chain, captured from desktop Freedom and used to cross-validate the iOS implementation.
+- [**freedom-core-migration.md**](docs/freedom-core-migration.md) — how freedom-core became the app's wallet, signer and judge of what sites may do, and what the app does around it.
 
 ## Status of embedded features
 
@@ -54,7 +53,7 @@ On first resolve, SPM downloads `Mobile.xcframework.zip` (~171 MB zipped, 533 MB
 |---|---|---|
 | Bee node start in ultra-light mode | ✅ | ✅ |
 | Kubo node start in lowpower + autoclient mode | ✅ | ? |
-| Connect to Swarm peers | ✅ | ✅ (via DoH-resolved bootnodes) |
+| Connect to Swarm peers | ✅ | ✅ |
 | Connect to IPFS peers | ✅ | ? |
 | Load a Swarm-hosted SPA | ✅ | ✅ |
 | Load an IPFS-hosted CID / IPNS name | ✅ | ? |
@@ -64,8 +63,7 @@ On first resolve, SPM downloads `Mobile.xcframework.zip` (~171 MB zipped, 533 MB
 | ENS resolution → ipfs / ipns contenthash (EIP-1577 spec-grounded) | ✅ | ? |
 | CCIP-Read (EIP-3668) offchain resolvers | ✅ (setting OFF by default) | ✅ (setting OFF by default) |
 | Multi-tab browsing, history, bookmarks, favicons | ✅ | ✅ |
-| Vault-derived bee identity (BIP-44 secp256k1) | ✅ | ✅ |
-| Vault-derived IPFS identity (SLIP-0010 Ed25519, matches desktop) | ✅ | ? |
+| Swarm and Radicle identities from the recovery phrase | ✅ | ? |
 | Emoji rendering | ⚠️ simulator font gap | ✅ |
 
 ## License

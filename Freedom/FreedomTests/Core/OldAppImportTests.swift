@@ -5,8 +5,7 @@ import web3
 import XCTest
 
 /// The update on a phone that has everything the app kept before the engine
-/// did (freedom-core's design 0021), written by that app's own code. The
-/// real engine has all of it afterwards.
+/// did (freedom-core's design 0021). The real engine has all of it afterwards.
 @MainActor
 final class OldAppImportTests: XCTestCase {
     private var context: ModelContext!
@@ -17,6 +16,7 @@ final class OldAppImportTests: XCTestCase {
     private var runtime: CoreRuntime!
     private var wallet: PhoneWallet!
     private var takeover: OldAppImport!
+    private var door: EngineDoor!
     private let owner = Owner(hasPasscode: false)
     private let site = "https://app.example"
     private let batch = String(repeating: "ab", count: 32), reference = String(repeating: "cd", count: 32)
@@ -37,16 +37,21 @@ final class OldAppImportTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        if let runtime { await (try? runtime.run())?.session.close() }
+        if let runtime { _ = await door.shut(runtime) }
         defaults.removePersistentDomain(forName: folder.lastPathComponent)
         try? FileManager.default.removeItem(at: folder)
         (takeover, wallet, runtime, stores, context, container) = (nil, nil, nil, nil, nil, nil)
     }
 
-    private func start() {
-        let profile = CoreProfile(root: folder.appending(path: "core"), swarmFolder: folder.appending(path: "swarm"), hasOldApp: true)
+    private func start(hasOldApp: Bool = true) {
+        let profile = CoreProfile(
+            root: folder.appending(path: "core"), swarmFolder: folder.appending(path: "swarm"), hasOldApp: hasOldApp
+        )
+        let door = EngineDoor()
+        self.door = door
         runtime = CoreRuntime { _, events in
-            try await CoreSession.open(profile, appVersion: "test", handlers: [:], events: events)
+            try door.check()
+            return try await CoreSession.open(profile, appVersion: "test", handlers: [:], events: events)
         }
         wallet = PhoneWallet(runtime: runtime, owner: owner)
         takeover = OldAppImport(runtime: runtime, wallet: wallet, stores: stores)
@@ -65,11 +70,10 @@ final class OldAppImportTests: XCTestCase {
     // MARK: - A phone with everything
 
     private func fill() throws {
-        let accounts = [
-            UserWallet(index: 0, name: "Main Wallet"), UserWallet(index: 2, name: "Savings"),
-            UserWallet(index: 1, name: "Old one", hidden: true),
-        ]
-        defaults.set(try JSONEncoder().encode(accounts), forKey: WalletDefaults.userWallets)
+        defaults.set(Data("""
+        [{"index":0,"name":"Main Wallet","hidden":false},{"index":2,"name":"Savings","hidden":false},\
+        {"index":1,"name":"Old one","hidden":true}]
+        """.utf8), forKey: WalletDefaults.userWallets)
         defaults.set(2, forKey: WalletDefaults.activeUserWalletIndex)
         defaults.set(100, forKey: WalletDefaults.activeChainID)
 
@@ -80,8 +84,9 @@ final class OldAppImportTests: XCTestCase {
         swarm.messagingGrantedAt = time
         swarm.feedGrantedAt = time
         context.insert(swarm)
-        let claims = SwarmStorageClaimStore(fileURL: folder.appending(path: "swarm-storage-claims.json"))
-        XCTAssertTrue(claims.record(batchId: batch, origin: "app.eth", relay: nil, now: time))
+        try Data("""
+        {"version":1,"claims":{"\(batch)":{"origin":"app.eth","addedAt":"\(time.ISO8601Format())"}}}
+        """.utf8).write(to: folder.appending(path: "swarm-storage-claims.json"))
 
         let identity = SwarmFeedIdentity(origin: "app.eth", identityMode: .beeWallet, grantedAt: time)
         context.insert(identity)
@@ -112,17 +117,15 @@ final class OldAppImportTests: XCTestCase {
         return try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: XCTUnwrap(file)))
     }
 
-    /// The old wallet as the old app's code writes it.
-    private func keep(_ level: VaultSecurityLevel) throws -> (old: Items, radicle: Items) {
+    private func keep(_ level: OldVault) throws -> (old: Items, radicle: Items) {
         let old = Items("com.freedom.wallet"), radicle = Items("freedom.radicle")
         try XCTSkipUnless(old.hadNone && radicle.hadNone, "this simulator has a wallet of its own")
         addTeardownBlock {
             old.removeNew()
             radicle.removeNew()
         }
-        let vault = VaultCrypto(preferred: level, prompter: Passcode())
-        XCTAssertEqual(try vault.store(mnemonic: Mnemonic(phrase: TestPhrase.words)), level)
-        try RadicleIdentityStore.shared.save(TestPhrase.radicleKey)
+        try level.keep(TestPhrase.words)
+        try OldVault.keepRadicle(TestPhrase.radicleKey)
         return (old, radicle)
     }
 
@@ -211,6 +214,55 @@ final class OldAppImportTests: XCTestCase {
     }
     #endif
 
+    /// iCloud can bring the old wallet to a new phone after the first start.
+    /// It is one of the backups then.
+    func testAWalletThatComesLate() async throws {
+        let old = Items("com.freedom.wallet"), keys = Items("baby.freedom.keystore")
+        try XCTSkipUnless(old.hadNone, "this simulator has a wallet of its own")
+        let copies = Items("baby.freedom.wallet-copy")
+        addTeardownBlock {
+            old.removeNew()
+            copies.removeNew()
+        }
+        start(hasOldApp: false)
+        try await settled { $0 == .done }
+        let none = try await wallet.copies()
+        XCTAssertEqual(none.old, [])
+
+        let kept = OldWallet(place: .device, address: TestPhrase.address)
+        try OldVault.deviceBound.keep(TestPhrase.words)
+        let found = try await wallet.copies()
+        XCTAssertEqual(found.onlyOld, [kept])
+        try await takeover.open(kept, withCopy: true)
+        XCTAssertEqual(wallet.state, .unlocked)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(old.new().count, 3, "it goes once a later engine has opened the new one")
+        let both = try await wallet.copies()
+        XCTAssertEqual(both.old, [kept])
+        XCTAssertEqual(both.onlyOld, [], "it is among the copies now")
+        try await runtime.restart()
+        try await wallet.unlock()
+        for _ in 0..<100 where !old.new().isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(old.new().count, 0)
+
+        // The phone was set up from a backup, which has no key.
+        try OldVault.deviceBound.keep(TestPhrase.words)
+        keys.removeNew()
+        try await runtime.restart()
+        do {
+            try await wallet.unlock()
+            XCTFail("there is no key")
+        } catch {
+            XCTAssertTrue(wallet.hasLostItsKey, "\(error)")
+        }
+        try await takeover.open(kept, withCopy: true, recovers: true)
+        XCTAssertEqual(wallet.state, .unlocked)
+
+        try await wallet.delete(kept)
+        XCTAssertEqual(old.new().count, 0)
+        try await wallet.delete()
+    }
+
     /// Where nothing needs a wallet, nobody is asked.
     func testAPhoneThatNeverHadAWallet() async throws {
         try XCTSkipUnless(Items("com.freedom.wallet").hadNone, "this simulator has a wallet of its own")
@@ -260,7 +312,7 @@ final class OldAppImportTests: XCTestCase {
         try Data("[]".utf8).write(to: manifests)
         start()
         func failed(at store: OldStores.Store) -> (OldAppImport.State) -> Bool {
-            { if case .failed(let failure) = $0 { failure.store == store && failure.canSkip } else { false } }
+            { if case .failed(let failure) = $0 { failure.store == store } else { false } }
         }
         try await settled(isIt: failed(at: .swarm))
         takeover.tryAgain()
@@ -273,6 +325,9 @@ final class OldAppImportTests: XCTestCase {
         let status = try await ask("old_app.status")
         XCTAssertEqual(status["taken"]?["swarm"]?["taken"], 0)
         XCTAssertEqual(try note()["claims_lost"], true)
+        // It may read another time, and nothing else has it.
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: claims.path))
         XCTAssertEqual(status["taken"]?["manifests"]?["taken"], 0)
     }
 

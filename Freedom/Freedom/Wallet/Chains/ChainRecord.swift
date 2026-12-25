@@ -21,9 +21,9 @@ final class ChainRecord {
     /// `Chain` materialization rather than blocking inserts. `URL.init`
     /// at read time is the conversion boundary.
     var explorerBase: String
-    /// Whole-second target block time. `Duration.seconds(_:)` reconstructs
-    /// the `Chain.pollInterval` at read time.
-    var pollIntervalSeconds: Int
+    /// Nothing reads it. The app before the engine doesn't start without it,
+    /// should someone go back to it.
+    var pollIntervalSeconds: Int = 3
     /// Mainnet + Gnosis seed at first launch with this flag set; users
     /// can edit their RPC lists but can't delete the record.
     var isBuiltIn: Bool
@@ -61,7 +61,6 @@ final class ChainRecord {
         nativeSymbol: String,
         nativeDecimals: Int,
         explorerBase: String,
-        pollIntervalSeconds: Int,
         isBuiltIn: Bool,
         rpcURLs: [String],
         sortOrder: Int
@@ -72,7 +71,6 @@ final class ChainRecord {
         self.nativeSymbol = nativeSymbol
         self.nativeDecimals = nativeDecimals
         self.explorerBase = explorerBase
-        self.pollIntervalSeconds = pollIntervalSeconds
         self.isBuiltIn = isBuiltIn
         self.rpcURLs = rpcURLs
         self.sortOrder = sortOrder

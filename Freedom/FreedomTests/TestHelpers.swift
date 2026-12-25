@@ -1,6 +1,7 @@
 import CoreKit
 import Foundation
 import MyotisKit
+import RadicleKit
 import SwiftData
 import UIKit
 import web3
@@ -44,7 +45,6 @@ final class FakeChains: ChainAccess {
     /// By method, one after the other. The last one stays.
     var answers: [String: [JSONValue]] = [:]
     var failures: [String: ChainFailure] = [:]
-    var fee: Result<ChainFees, ChainFailure> = .failure(ChainFailure(message: "no fees"))
     var page: Result<ChainDocument, ChainFailure> = .failure(ChainFailure(message: "no page"))
     /// What becomes of a transaction.
     var sending: Result<Bool, ChainFailure> = .success(true)
@@ -72,40 +72,7 @@ final class FakeChains: ChainAccess {
         return ChainAnswer(json: try JSONEncoder().encode(answer), source: .quorum, isVerified: true)
     }
 
-    func fees(chainID _: Int) async throws -> ChainFees { try fee.get() }
     func document(of _: OnchainAppRef) async throws -> ChainDocument { try page.get() }
-}
-
-/// Standard hardhat / anvil test mnemonic. Account 0 derives to
-/// `0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266`. Used across the wallet
-/// + bridge test suite; centralized so vector lookups against external
-/// docs match a single source.
-let hardhatMnemonic = "test test test test test test test test test test test junk"
-
-/// Address `hardhatMnemonic` derives at m/44'/60'/0'/0/0 — lowercase, as
-/// `KeyUtil.recoverPublicKey` returns it.
-let hardhatAccount0 = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
-
-/// One-stop `WalletServices` over a `ChainStackBundle` for wallet-endpoint
-/// tests: in-memory permission + auto-approve stores. The containers are
-/// returned so callers can keep them alive for the test's duration.
-@MainActor
-func makeWalletServices(
-    vault: Vault,
-    bundle: ChainStackBundle
-) throws -> (services: WalletServices, containers: [ModelContainer]) {
-    let permissionContainer = try inMemoryContainer(for: DappPermission.self)
-    let autoApproveContainer = try inMemoryContainer(for: AutoApproveRule.self)
-    let services = WalletServices(
-        vault: vault,
-        rpc: bundle.rpc,
-        chainStore: bundle.chainStore,
-        permissionStore: PermissionStore(context: permissionContainer.mainContext),
-        autoApproveStore: AutoApproveStore(context: autoApproveContainer.mainContext),
-        transactionService: TransactionService(vault: vault, rpc: bundle.rpc),
-        nameResolver: nameResolver(bundle)
-    )
-    return (services, [permissionContainer, autoApproveContainer])
 }
 
 /// A resolver for tests that look up no name.
@@ -117,24 +84,38 @@ func nameResolver(_ bundle: ChainStackBundle) -> NameResolver {
     )
 }
 
-actor ActorCallTracker {
-    private(set) var value: Int = 0
-    func increment() { value += 1 }
-}
-
-/// Stubs for `VaultCrypto`'s biometric gate. Real `LAContext` would hang
-/// waiting for simulator-user interaction; these drive deterministic
-/// success / "can't gate" paths.
-struct AlwaysAllowPrompter: BiometricPrompter {
-    func canPrompt() -> Bool { true }
-    func prompt(reason: String) async throws {}
-}
-
-struct NeverPrompter: BiometricPrompter {
-    func canPrompt() -> Bool { false }
-    func prompt(reason: String) async throws {
-        throw CancellationError()
+extension CoreRuntime {
+    /// The real engine, on files of the test's own.
+    convenience init(shell: CoreShell, root: URL) {
+        let profile = CoreProfile(root: root, swarmFolder: root.appending(path: "swarm"), hasOldApp: false)
+        self.init { endpoints, events in
+            try await CoreSession.open(profile, appVersion: "test", handlers: shell.handlers(endpoints), events: events)
+        }
     }
+}
+
+/// What a tab needs, with no engine and no node behind it.
+@MainActor
+func pageServices(_ bundle: ChainStackBundle) -> PageServices {
+    let runtime = CoreRuntime { _, _ in throw CoreEnd.failed }
+    let pages = CorePages(settings: .init(networks: { [] }, selected: { 100 }, select: { _ in }, settle: {}))
+    pages.use(runtime)
+    let subscriptions = SwarmSubscriptionRegistry()
+    let node = RadicleNode()
+    return PageServices(
+        pages: pages,
+        swarm: SwarmPages(
+            runtime: runtime, pages: pages, sites: SwarmSites(runtime: runtime, pages: pages, subscriptions: subscriptions),
+            wallet: PhoneWallet(runtime: runtime), parents: SwarmParents(), subscriptions: subscriptions,
+            readManifest: { _ in (404, Data()) }, setUp: { _ in }
+        ),
+        radicle: RadiclePages(
+            pages: pages, sites: RadicleSites(runtime: runtime, pages: pages), node: node,
+            fetches: RadicleSeedTracker(node: node), whyNot: { "node-stopped" }, whyNoRoom: { _ in nil }
+        ),
+        chains: bundle.chains, chainStore: bundle.chainStore,
+        repositories: RadicleRepositories(node: node) { "node-stopped" }
+    )
 }
 
 extension Data {

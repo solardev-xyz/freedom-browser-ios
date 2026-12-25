@@ -115,32 +115,6 @@ final class CoreChain: ChainAccess, CoreListener {
         return ChainAnswer(json: reply["result"] ?? Data("null".utf8), source: source, isVerified: isVerified)
     }
 
-    /// What the engine takes for the base fee can be a server's gas price less
-    /// its tip, and so as wrong as that price. The latest block has the one
-    /// that counts.
-    func fees(chainID: Int) async throws -> ChainFees {
-        let latest = ReadParams(ChainAsk(chainID: chainID, method: "eth_getBlockByNumber", params: ["latest", false]))
-        for _ in 0..<2 {
-            async let answer = try? reply(to: "chain.request", latest, chainID, within: deadline).0
-            let (quote, endpoints) = try await reply(
-                to: "chain.fee_quote", ChainParams(chain_id: chainID), chainID, within: deadline
-            )
-            func amount(_ name: String) -> BigUInt? { (try? quote.read(name) as String).flatMap { BigUInt($0) } }
-            func generation(_ reply: CoreMembers) -> Int? { try? reply.read("generation") }
-            guard let price = amount("effectiveGasPrice") else { throw ChainFailure.unreadable }
-            let block = await answer
-            // A price and a block from different settings are no pair, and
-            // waiting for the block may have taken long.
-            if let block, generation(block) != generation(quote) { continue }
-            guard let told, told.run.endpoints === endpoints else { continue }
-            try await told.telling.settle(by: .now + deadline) { due(for: told) }
-            guard endpoints.isCurrent(generation(quote) ?? 0, ofChain: chainID) else { continue }
-            let baseFee = (try? block?.read("result", as: FeeBlock.self))?.baseFeePerGas.flatMap(Hex.bigUInt)
-            return ChainFees(gasPrice: price, baseFee: baseFee ?? amount("baseFee"))
-        }
-        throw ChainFailure.unsettled
-    }
-
     /// What a payment should pay for gas now, as the engine works it out.
     func quote(chainID: Int) async throws -> GasFees {
         let (quote, _) = try await reply(to: "chain.fee_quote", ChainParams(chain_id: chainID), chainID, within: deadline)
@@ -359,8 +333,6 @@ nonisolated private struct SendParams: Encodable, Sendable {
 
 /// `sent`, or `uncertain`. Anything else is an error.
 nonisolated private struct Sent: Decodable, Sendable { let source, outcome: String }
-
-nonisolated private struct FeeBlock: Decodable, Sendable { let baseFeePerGas: String? }
 
 nonisolated private struct DocumentParams: Encodable, Sendable {
     let chain_id: Int

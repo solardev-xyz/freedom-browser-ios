@@ -1,6 +1,6 @@
 # Ant chain transport through Freedom (iOS)
 
-Port of desktop's `docs/ant-chain-bridge.md` / `ant-chain-bridge.js` (PR #419). Desktop runs `antd` as a process and hands it a loopback URL; iOS embeds `ant-ffi`, and ant v0.5.45 added a host callback for exactly that case (`ant_set_chain_transport`, ant #77). Freedom installs the callback, so the node's Gnosis reads and broadcasts go the same way as the wallet's (`docs/chain-data.md`) instead of to the single pinned RPC in `BeeBootConfig`.
+Port of desktop's `docs/ant-chain-bridge.md` / `ant-chain-bridge.js` (PR #419). Desktop runs `antd` as a process and hands it a loopback URL; iOS embeds `ant-ffi`, and ant v0.5.45 added a host callback for exactly that case (`ant_set_chain_transport`, ant #77). Freedom installs the callback, so the node's Gnosis reads and broadcasts go the same way as the wallet's (`docs/chain-data.md`) instead of to one pinned RPC.
 
 ## Routing and authority
 
@@ -74,7 +74,7 @@ A lost transaction is therefore never written off because of its age: a second p
 
 ## Lifecycle and threading
 
-`SwarmNode.chainTransport` is set once in `FreedomApp` and installed right after `ant_init`, before the chequebook step and `ant_start_gateway` (the gateway captures its chain wiring at start). The callback runs on ant's blocking pool, possibly concurrently, and blocks that thread on a main-actor task; `SwarmNode` calls into ant only from detached tasks, so neither side waits on the other. `ant_shutdown` drains in-flight callbacks before returning, and the retained context is released after it.
+`SwarmNode.chainTransport` is set once in `AppCore` and installed right after the engine has made the node (`freedom_core_start_swarm` calls back for it), before `ant_start_gateway` (the gateway captures its chain wiring at start). The callback runs on ant's blocking pool, possibly concurrently, and blocks that thread on a main-actor task; `SwarmNode` calls into ant only from detached tasks, so neither side waits on the other. `ant_shutdown` drains in-flight callbacks before returning, and the retained context is released after it.
 
 Since ant v0.5.51 (#98) `ant_start_gateway` runs antd's startup chain block itself in the background — persisted-batch verification, owned-batch rediscovery, chequebook adoption — so `SwarmNode.start` no longer calls `ant_deploy_chequebook` or `ant_storage_discover`. The app always passes the Gnosis RPC (no ultra-light mode), so this runs on every launch through the bridge: one `eth_blockNumber` and two xBZZ log scans filtered by the node address.
 

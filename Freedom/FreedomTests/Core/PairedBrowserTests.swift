@@ -65,6 +65,18 @@ final class PairedBrowserTests: XCTestCase {
         return await answer
     }
 
+    func testTheLinkInWhatWasScanned() {
+        for (text, link) in [
+            (" openlv://abc@1?p=mqtt ", "openlv://abc@1?p=mqtt"),
+            // Behind the page the code leads to, and that page's "Open in Freedom".
+            ("https://freedom.example.eth.limo/#openlv://abc@1?h=x&s=wss%3A%2F%2Fbroker%2Fmqtt", "openlv://abc@1?h=x&s=wss://broker/mqtt"),
+            ("freedom://openlv#openlv%3A%2F%2Fabc%401%3Fp%3Dmqtt", "openlv://abc@1?p=mqtt"),
+            ("https://example.com/#not-a-session", nil), ("hello", nil),
+        ] {
+            XCTAssertEqual(PairedBrowser.link(in: text), link, text)
+        }
+    }
+
     /// Each question of its own, and nothing of it stays.
     func testTheComputerConnectsAndHasThingsSigned() async throws {
         try await phone.wallet.addAccount(named: "Savings")

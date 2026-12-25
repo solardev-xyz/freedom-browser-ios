@@ -1,157 +1,127 @@
 import SwiftUI
 
-/// One site's Swarm access, as a list section: since when it is
-/// connected, the auto-approvals it holds (each one can be switched off,
-/// SWIP §"Auto-Approve": "The user MUST be able to revoke auto-approve at
-/// any time"), what its manifest declared and the user's answer per
-/// capability (desktop's "Declared by app"), and Disconnect, which
-/// revokes the connection, every tier grant and auto-approval and sends
-/// `disconnect` to the site's open pages. Publisher identities and feed
-/// records stay, so reconnecting finds them again.
+/// One site's Swarm access, as a list section: since when it is connected,
+/// what it may do without asking (each of which can be taken back), what its
+/// manifest lists, and Disconnect. Its identity and its feeds stay, so
+/// connecting again finds them.
 ///
-/// The same rows appear in Settings → Swarm → Connected sites (one
-/// section per site, headed by the site) and in the page's own sheet
-/// (headed "Swarm", after the site's browser permissions).
+/// The same rows appear in Settings → Swarm → Connected sites (one section
+/// per site, headed by the site) and in the page's own sheet (headed
+/// "Swarm", after the site's browser permissions).
 @MainActor
 struct SwarmSiteSection: View {
     enum Placement { case connectedSites, pageSheet }
 
-    let origin: String
+    let site: SwarmSite
     var placement: Placement = .connectedSites
 
-    @Environment(SwarmPermissionStore.self) private var permissionStore
-    @Environment(SwarmManifestStore.self) private var manifestStore
-    @Environment(SwarmStorageClaimStore.self) private var storageClaims
-
-    /// True when `origin` is connected or holds a manifest record: the
-    /// section has something to show.
-    static func hasContent(
-        origin: String, permissionStore: SwarmPermissionStore, manifestStore: SwarmManifestStore
-    ) -> Bool {
-        // Flags are SwiftData fetches, not observed: read the revision so
-        // a view calling this re-renders on any change.
-        _ = permissionStore.revision
-        return permissionStore.isConnected(origin) || manifestStore.record(for: origin) != nil
-    }
+    @Environment(SwarmSites.self) private var sites
+    @State private var manifest: SiteManifest?
+    @State private var failure: String?
 
     var body: some View {
-        let _ = permissionStore.revision
-        let record = manifestStore.record(for: origin)
-        let connected = permissionStore.isConnected(origin)
         Section {
-            if let since = permissionStore.connectedAt(origin) {
-                LabeledContent("Connected since", value: since.formatted(date: .abbreviated, time: .omitted))
-            } else {
-                LabeledContent("Connected", value: "No")
+            LabeledContent("Connected since", value: site.connected.formatted(date: .abbreviated, time: .omitted))
+            ForEach(SwarmSite.Rule.allCases.filter(site.has), id: \.self) { rule in
+                allowed(Self.title(of: rule)) { try await sites.stop(rule, of: site.origin) }
             }
-            if connected {
-                toggle("Publish without asking", isOn: permissionStore.isAutoApprovePublish(origin: origin)) {
-                    permissionStore.setAutoApprovePublish(origin: origin, enabled: $0)
-                }
-                if permissionStore.hasFeedGrant(origin) {
-                    toggle("Write feeds without asking", isOn: permissionStore.isAutoApproveFeeds(origin: origin)) {
-                        permissionStore.setAutoApproveFeeds(origin: origin, enabled: $0)
-                    }
-                    toggle("Sign without asking", isOn: permissionStore.isAutoApproveSigning(origin: origin)) {
-                        permissionStore.setAutoApproveSigning(origin: origin, enabled: $0)
-                    }
-                }
-                if permissionStore.hasMessagingGrant(origin) {
-                    toggle("Send messages without asking",
-                           isOn: permissionStore.isAutoApproveMessaging(origin: origin)) {
-                        permissionStore.setAutoApproveMessaging(origin: origin, enabled: $0)
-                    }
-                }
-                if permissionStore.hasStorageGrant(origin) {
-                    // Off revokes the storage grant (desktop's per-site
-                    // "Storage access" switch); the site asks again.
-                    toggle("Storage access", isOn: true) { on in
-                        if !on { permissionStore.revokeStorage(origin: origin) }
-                    }
-                    toggle("Sign in and update storage without asking",
-                           isOn: permissionStore.isAutoApproveStorage(origin: origin)) {
-                        permissionStore.setAutoApproveStorage(origin: origin, enabled: $0)
-                    }
-                }
+            if site.mayMessage {
+                allowed("Send and get messages") { try await sites.stopMessages(site.origin) }
             }
-            let added = storageClaims.count(of: origin)
-            if added > 0 {
-                LabeledContent("Storage it paid for", value: added == 1 ? "1 batch" : "\(added) batches")
+            if site.mayAskForStorage {
+                allowed("Know of your storage") { try await sites.stopStorage(site.origin) }
             }
-            if let record {
-                ForEach(record.acknowledgedCapabilities, id: \.capability) { entry in
-                    declaredRow(capability: entry.capability, managed: entry.acknowledgement.decision == .managed)
-                }
+            ForEach(site.publishers, id: \.self) { publisher in
+                allowed("Open what \(publisher.shortenedHex()) shares") { try await sites.forget(publisher, of: site.origin) }
             }
-            Button("Disconnect", role: .destructive) {
-                if connected {
-                    // A user revoke also forgets the manifest record
-                    // (`SwarmManifestStore.detachManaged`).
-                    permissionStore.revoke(origin: origin)
-                } else {
-                    manifestStore.disconnect(origin: origin)
-                }
+            if site.paidBatches > 0 {
+                LabeledContent("Storage it paid for", value: site.paidBatches == 1 ? "1 batch" : "\(site.paidBatches) batches")
             }
+            ForEach(manifest?.capabilities ?? [], id: \.name) { capability in
+                listed(capability.name, isManaged: capability.decision == .managed)
+            }
+            if let failure { Text(failure).font(.caption).foregroundStyle(.red) }
+            Button("Disconnect", role: .destructive) { act { try await sites.disconnect(site.origin) } }
         } header: {
-            header(appName: record?.app?.name)
+            header
         } footer: {
-            footer(record: record)
+            footer
         }
+        .task(id: site) { manifest = try? await sites.manifest(of: site.origin) }
     }
 
-    @ViewBuilder
-    private func header(appName: String?) -> some View {
+    @ViewBuilder private var header: some View {
+        let name = manifest?.app?.name
         switch placement {
         case .connectedSites:
             VStack(alignment: .leading, spacing: 2) {
-                Text(appName ?? origin)
-                if appName != nil {
-                    Text(origin).font(.caption2).textCase(nil)
-                }
+                Text(name ?? site.origin)
+                if name != nil { Text(site.origin).font(.caption2).textCase(nil) }
             }
         case .pageSheet:
             // The sheet is already about this page: name the app only
             // when its manifest gives one.
-            Text(appName.map { "Swarm · \($0)" } ?? "Swarm")
+            Text(name.map { "Swarm · \($0)" } ?? "Swarm")
         }
     }
 
-    @ViewBuilder
-    private func footer(record: SwarmManifestRecord?) -> some View {
-        let decision = record?.receipts.last.map {
-            "Last manifest decision: \($0.outcome == .managed ? "allow all" : "ask each time") · \($0.decidedAt.formatted(date: .abbreviated, time: .shortened))"
-        }
-        switch placement {
-        case .connectedSites:
-            if let decision { Text(decision) }
-        case .pageSheet:
-            VStack(alignment: .leading, spacing: 6) {
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if placement == .pageSheet {
                 Text("Disconnecting stops this site from using your Swarm node. Its feeds and identity stay, so connecting again finds them.")
-                if let decision { Text(decision) }
+            }
+            if let last = manifest?.last {
+                Text("Last manifest decision: \(last.decision == .managed ? "allow all" : "ask each time") · \(last.at.formatted(date: .abbreviated, time: .shortened))")
             }
         }
     }
 
-    private func declaredRow(capability: SwarmManifestCapability, managed: Bool) -> some View {
+    private static func title(of rule: SwarmSite.Rule) -> String {
+        switch rule {
+        case .publish: "Publish without asking"
+        case .feeds: "Write feeds without asking"
+        case .signing: "Sign without asking"
+        case .messaging: "Send messages without asking"
+        case .storage: "Sign in and update storage without asking"
+        }
+    }
+
+    /// Switched off, the site has to ask again.
+    private func allowed(_ title: String, stop: @escaping () async throws -> Void) -> some View {
+        Toggle(title, isOn: Binding(get: { true }, set: { if !$0 { act(stop) } }))
+    }
+
+    private func listed(_ capability: String, isManaged: Bool) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text(capability.label)
-                Text(managed ? "Allowed by the app's manifest" : "Individual approvals")
+                Text(Self.title(of: capability))
+                Text(isManaged ? "Allowed by the app's manifest" : "Individual approvals")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            if managed {
-                Button("Ask each time") {
-                    manifestStore.useIndividual(origin: origin, capability: capability)
-                }
-                .font(.caption)
-                .buttonStyle(.bordered)
+            if isManaged {
+                Button("Ask each time") { act { try await sites.askEachTime(for: capability, of: site.origin) } }
+                    .font(.caption)
+                    .buttonStyle(.bordered)
             }
         }
     }
 
-    private func toggle(_ title: String, isOn: Bool, set: @escaping (Bool) -> Void) -> some View {
-        Toggle(title, isOn: Binding(get: { isOn }, set: set))
+    /// The engine's words for them, which it says only while it asks.
+    private static func title(of capability: String) -> String {
+        switch capability {
+        case "publish": "Publish content"
+        case "feeds": "Manage feeds"
+        case "signing": "Sign Swarm content"
+        case "messaging": "Send and receive messages"
+        case "storage": "Provide storage"
+        default: capability
+        }
+    }
+
+    private func act(_ body: @escaping () async throws -> Void) {
+        failure = nil
+        Task { do { try await body() } catch { failure = WalletFailure.text(error) } }
     }
 }

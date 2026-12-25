@@ -24,9 +24,7 @@ final class TabStore {
     @ObservationIgnored private let faviconStore: FaviconStore
     @ObservationIgnored private let ensResolver: any ENSResolving
     @ObservationIgnored private let settings: SettingsStore
-    @ObservationIgnored private let wallet: WalletServices
-    @ObservationIgnored private let swarm: SwarmServices
-    @ObservationIgnored private let radicle: RadicleServices
+    @ObservationIgnored private let services: PageServices
     @ObservationIgnored private let adblock: AdblockService
     @ObservationIgnored private let ipfs: IPFSNode
     @ObservationIgnored private var liveTabs: [UUID: BrowserTab] = [:]
@@ -37,9 +35,7 @@ final class TabStore {
         faviconStore: FaviconStore,
         ensResolver: any ENSResolving,
         settings: SettingsStore,
-        wallet: WalletServices,
-        swarm: SwarmServices,
-        radicle: RadicleServices,
+        services: PageServices,
         adblock: AdblockService,
         ipfs: IPFSNode
     ) {
@@ -48,9 +44,7 @@ final class TabStore {
         self.faviconStore = faviconStore
         self.ensResolver = ensResolver
         self.settings = settings
-        self.wallet = wallet
-        self.swarm = swarm
-        self.radicle = radicle
+        self.services = services
         self.adblock = adblock
         self.ipfs = ipfs
         reloadRecords()
@@ -139,14 +133,9 @@ final class TabStore {
         // Cancel any in-flight ENS resolution or page load before dropping
         // the reference — otherwise the Task retains the tab + webview past
         // removal here and may call webView.load(...) on a detached view.
-        // `resolvePendingApproval(.denied)` un-parks any CheckedContinuation
-        // the bridge is waiting on, so closing a tab mid-approval doesn't
-        // leak the awaiting task.
         liveTabs[id]?.stop()
         liveTabs[id]?.cancelDialog()
-        liveTabs[id]?.teardownSwarmSubscriptions()
-        liveTabs[id]?.resolvePendingApproval(.denied)
-        liveTabs[id]?.resolvePendingSwarmApproval(.denied)
+        liveTabs[id]?.bridge?.left()
         let closing = liveTabs[id]
         liveTabs.removeValue(forKey: id)
         if let record = record(for: id) {
@@ -214,9 +203,7 @@ final class TabStore {
             isPrivate: record(for: id)?.isPrivate ?? false,
             ensResolver: ensResolver,
             settings: settings,
-            wallet: wallet,
-            swarm: swarm,
-            radicle: radicle,
+            services: services,
             adblock: adblock,
             ipfs: ipfs
         )
@@ -248,9 +235,7 @@ final class TabStore {
             popupConfiguration: configuration,
             ensResolver: ensResolver,
             settings: settings,
-            wallet: wallet,
-            swarm: swarm,
-            radicle: radicle,
+            services: services,
             adblock: adblock,
             ipfs: ipfs
         )

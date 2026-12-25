@@ -36,11 +36,9 @@ final class OldAppImport: CoreListener {
     }
 
     struct Failure: Equatable {
-        /// Nil where it is none of them.
+        /// The user can go on without it. Nil where it is none of them.
         let store: OldStores.Store?
         let why: String
-        /// The user can go on without what doesn't read.
-        var canSkip: Bool { store != nil }
     }
 
     private(set) var state = State.unknown
@@ -65,21 +63,27 @@ final class OldAppImport: CoreListener {
 
     // MARK: - The engine
 
-    func began(_ run: CoreRuntime.Run) { proceed() }
+    func began(_ run: CoreRuntime.Run) {
+        hasJustMoved = false
+        proceed()
+    }
+
     func ended(_: CoreEnd) {}
 
     func heard(_ event: CoreEvent) {
         guard event.name == "vault.unlocked" else { return }
-        if state == .done { cleanUpWallet() } else { proceed() }
+        if state != .done { proceed() } else if !hasJustMoved { cleanUpWallet() }
     }
 
     // MARK: - What the user can do
 
-    /// Makes a wallet of the old app the engine's own. iOS asks for a face.
-    func open(_ old: OldWallet, withCopy: Bool) async throws {
+    /// Makes a wallet of the old app the engine's own, also one that iCloud
+    /// has brought after the rest was done. iOS asks for a face.
+    func open(_ old: OldWallet, withCopy: Bool, recovers: Bool = false) async throws {
         try await hold {
+            hasJustMoved = true
             stores.defaults.set(withCopy, forKey: Self.copyWanted)
-            _ = try await wallet.takeOver(old, withCopy: withCopy)
+            _ = try await wallet.takeOver(old, withCopy: withCopy, recovers: recovers)
         }
     }
 
@@ -121,6 +125,9 @@ final class OldAppImport: CoreListener {
     }
 
     @ObservationIgnored private var isHeld = false
+    /// A wallet of the old app was opened in the engine that runs. The old
+    /// one goes only once a later engine has opened the new one.
+    @ObservationIgnored private var hasJustMoved = false
 
     private func proceed() {
         guard !isHeld else { return }
@@ -208,7 +215,7 @@ final class OldAppImport: CoreListener {
     }
 
     private func failed(_ store: OldStores.Store?, _ error: Error) {
-        state = .failed(Failure(store: store, why: (error as? CoreError)?.message ?? error.localizedDescription))
+        state = .failed(Failure(store: store, why: WalletFailure.text(error) ?? "It was stopped."))
     }
 
     // MARK: - Afterwards
@@ -220,6 +227,7 @@ final class OldAppImport: CoreListener {
         for (name, answer) in status.taken where answer.left?.isEmpty == true {
             if let store = OldStores.Store(rawValue: name) { try? stores.remove(store) }
         }
+        OldKeychain.removeSwarmPassword()
     }
 
     /// Whether the user wanted a copy of the wallet that was taken over.

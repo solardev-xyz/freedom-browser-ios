@@ -146,6 +146,10 @@ nonisolated final class ScriptedSwarm: Sendable {
     // MARK: - A node in good order
 
     static let batch = String(repeating: "a1", count: 32)
+    private static let stamp = """
+    {"batchID":"\(batch)","utilization":0,"usable":true,"label":"freedom","depth":22,"amount":"100000000000",\
+    "bucketDepth":16,"blockNumber":1000,"immutableFlag":true,"exists":true,"batchTTL":864000}
+    """
     static let reference = String(repeating: "c2", count: 32)
     /// The curve's own point, so of the key 1.
     static let publicKey = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
@@ -155,10 +159,9 @@ nonisolated final class ScriptedSwarm: Sendable {
     static let node: Serve = { exchange in
         switch (exchange.method, exchange.path) {
         case ("GET", "/stamps"):
-            try await exchange.answer(200, ["Content-Type": "application/json"], """
-            {"stamps":[{"batchID":"\(batch)","utilization":0,"usable":true,"label":"freedom","depth":22,\
-            "amount":"100000000000","bucketDepth":16,"blockNumber":1000,"immutableFlag":true,"exists":true,"batchTTL":864000}]}
-            """)
+            try await exchange.answer(200, ["Content-Type": "application/json"], #"{"stamps":[\#(stamp)]}"#)
+        case ("GET", "/stamps/\(batch)"):
+            try await exchange.answer(200, ["Content-Type": "application/json"], stamp)
         case ("GET", "/addresses"):
             try await exchange.answer(200, ["Content-Type": "application/json"], """
             {"overlay":"\(String(repeating: "0a", count: 32))","underlay":[],"ethereum":"\(owner)",\

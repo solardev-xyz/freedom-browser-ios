@@ -5,10 +5,11 @@ import SwiftUI
 /// a single home for the byte/time/icon mappings keeps the list and
 /// detail surfaces in lockstep when copy is tweaked.
 enum SwarmPublishHistoryFormatting {
-    static func kindIcon(_ kind: SwarmPublishKind) -> Image {
+    static func kindIcon(_ kind: SwarmPublished.Kind) -> Image {
         switch kind {
         case .data: Image(systemName: "doc.text")
-        case .files: Image(systemName: "folder")
+        case .file: Image(systemName: "doc")
+        case .files, .directory: Image(systemName: "folder")
         case .feedCreate: Image(systemName: "plus.bubble")
         case .feedUpdate: Image(systemName: "arrow.triangle.2.circlepath")
         case .feedEntry: Image(systemName: "list.bullet")
@@ -19,9 +20,11 @@ enum SwarmPublishHistoryFormatting {
 
     /// Title fallback when the dapp didn't supply a name. Worded so it
     /// reads naturally in place of a filename: "Data", not "PublishData".
-    static func kindLabel(_ kind: SwarmPublishKind) -> String {
+    static func kindLabel(_ kind: SwarmPublished.Kind) -> String {
         switch kind {
         case .data: "Data"
+        case .file: "File"
+        case .directory: "Folder"
         case .files: "Files"
         case .feedCreate: "Feed created"
         case .feedUpdate: "Feed update"
@@ -35,7 +38,7 @@ enum SwarmPublishHistoryFormatting {
     /// *that* chunk's address, not a feed root manifest. Calling it
     /// "Reference" uniformly would mislead users opening the bzz URL
     /// expecting a browsable manifest.
-    static func referenceLabel(_ kind: SwarmPublishKind) -> String {
+    static func referenceLabel(_ kind: SwarmPublished.Kind) -> String {
         switch kind {
         case .feedEntry, .soc: "SOC address"
         case .chunk: "Chunk address"
@@ -63,7 +66,7 @@ enum SwarmPublishHistoryFormatting {
 /// settled-success, red for settled-failure.
 @MainActor
 struct SwarmPublishHistoryStatusBadge: View {
-    let status: SwarmPublishHistoryStatus
+    let status: SwarmPublished.Status
 
     var body: some View {
         Text(label)

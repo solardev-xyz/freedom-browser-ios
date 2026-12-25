@@ -104,7 +104,7 @@ private struct UnlockStrip: View {
         } catch {
             failure = wallet.hasLostItsKey
                 ? "The wallet's key isn't on this phone any more. Open your wallet to bring it back."
-                : error.localizedDescription
+                : WalletFailure.text(error)
         }
         isUnlocking = false
     }
@@ -160,7 +160,7 @@ struct PromptText: View {
 /// word, and in an address that reads as a part of it.
 struct ExactText: UIViewRepresentable {
     let text: String
-    var style = UIFont.TextStyle.footnote
+    var style = UIFont.TextStyle.caption1
     var isCode = true
     var color = UIColor.label
     var maxHeight = CGFloat.greatestFiniteMagnitude

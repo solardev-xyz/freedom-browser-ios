@@ -91,7 +91,6 @@ final class ChainStoreTests: XCTestCase {
             nativeSymbol: "POL",
             nativeDecimals: 18,
             explorerBase: "https://polygonscan.com",
-            pollIntervalSeconds: 2,
             rpcURLs: ["https://polygon-rpc.com"]
         )
         let chain = try XCTUnwrap(store.chain(id: 137))
@@ -107,7 +106,6 @@ final class ChainStoreTests: XCTestCase {
             nativeSymbol: "BAD",
             nativeDecimals: 18,
             explorerBase: "https://example.com",
-            pollIntervalSeconds: 1,
             rpcURLs: ["https://rpc.example"]
         )) { error in
             guard case ChainStore.AddChainError.duplicateID(let id) = error else {
@@ -125,7 +123,6 @@ final class ChainStoreTests: XCTestCase {
             nativeSymbol: "POL",
             nativeDecimals: 18,
             explorerBase: "https://polygonscan.com",
-            pollIntervalSeconds: 2,
             rpcURLs: ["https://polygon-rpc.com"]
         )
         store.deleteChain(id: 137)

@@ -42,6 +42,7 @@ nonisolated final class Gate: @unchecked Sendable {
 /// An engine that does what a test says. It answers `core.hello` by itself.
 /// What the app sends is read in its order.
 nonisolated final class ScriptedEngine: CoreLink, @unchecked Sendable {
+    let number: UInt64 = 0
     private let lock = NSCondition()
     private var frames: [CoreFrame] = []
     private var events: (@Sendable (CoreLinkEvent) -> Void)?

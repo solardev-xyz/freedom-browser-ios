@@ -165,7 +165,7 @@ struct SendPrompt: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if fee == nil {
-                    PromptNote("The network fee isn't known, so this can't be sent now. Try again later.",
+                    PromptNote("This can't be sent: the network fee couldn't be worked out. Often there isn't enough \(symbol) in the wallet, or the transaction would fail.",
                                systemImage: "exclamationmark.circle")
                 } else {
                     SlideToApprove(title: asksForFee ? "Slide to send anyway" : "Slide to approve", action: approve)

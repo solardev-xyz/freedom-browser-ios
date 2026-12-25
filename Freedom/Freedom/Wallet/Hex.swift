@@ -7,10 +7,6 @@ import web3
 /// radix: 16` dance and the address-shape check that would otherwise
 /// scatter across every dapp-param decoder and form input.
 enum Hex {
-    enum Error: Swift.Error {
-        case invalidHex(field: String, value: String)
-    }
-
     static func bigUInt(_ s: String) -> BigUInt? {
         BigUInt(stripped(s), radix: 16)
     }
@@ -27,24 +23,6 @@ enum Hex {
         s.count == 42
             && (s.hasPrefix("0x") || s.hasPrefix("0X"))
             && s.dropFirst(2).allSatisfy(\.isHexDigit)
-    }
-
-    /// Reads a `0x`-prefixed BigUInt from a JSON-RPC param dict's slot.
-    /// `nil` for missing (caller decides default), throws for malformed.
-    static func optionalBigUInt(_ value: Any?, field: String) throws -> BigUInt? {
-        guard let raw = value as? String else { return nil }
-        guard let parsed = bigUInt(raw) else {
-            throw Error.invalidHex(field: field, value: raw)
-        }
-        return parsed
-    }
-
-    static func optionalInt(_ value: Any?, field: String) throws -> Int? {
-        guard let raw = value as? String else { return nil }
-        guard let parsed = int(raw) else {
-            throw Error.invalidHex(field: field, value: raw)
-        }
-        return parsed
     }
 
     /// Strip a `0x` or `0X` prefix; returns the input unchanged if absent.

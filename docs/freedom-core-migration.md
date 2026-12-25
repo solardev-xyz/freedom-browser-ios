@@ -520,6 +520,7 @@ Where the plan above left something open, or turned out differently. The core's 
 
 - **A copy in iCloud Keychain is never deleted automatically.** Deleting the wallet leaves it. Deleting the copy is a question of its own, because it affects every device.
 - **The app asks for Face ID by itself** where iOS wouldn't: before a wallet is restored from a copy, before a copy or a discarded wallet is deleted, and where the wallet's key opens without a prompt although the phone has a passcode by now. It never starts a prompt while it is in the background.
+- **An old wallet that iCloud brings late is offered among the backups.** On a new phone, what the app before the engine kept in iCloud Keychain can arrive after the first start. It can be opened from there, also for a wallet whose key is lost, and it can be deleted there, with a question of its own. The one on the device goes by itself, but only once a later start has opened the new wallet.
 - **After an answer that never came,** the app reads the state again and shows what is there, instead of guessing.
 
 ### Page requests
@@ -559,7 +560,24 @@ Its dispatcher stays in Swift until desktop's is in the core. The permissions ar
 - **Pages don't see the node's own error texts,** which can name folders on the phone.
 - **Kept from today's app:** the 500 MB limit, checked before the user is asked, and the answer `integration-disabled` when the node is switched off.
 
-### Later, with the switch
+### The two nodes
 
-- Starting the two nodes with keys from the engine (F5), the wiring, the changed screens, and deleting what is replaced.
+- **The engine starts them** with the wallet's keys, which it keeps: they neither pass through Swift nor lie in a file any more. Only an identity a node has made for itself is still in the node's own folder. Both start with the app, also while the wallet is locked. After an update they wait until the wallet has been opened once.
+- **An identity with something on it is never put out of reach unasked.** Where the Swarm node has money, a chequebook or storage under an identity of its own, or can't say, it keeps that identity until the user agrees to the wallet's. The user can also stay with it. The same goes for a Radicle identity of another wallet.
+- **Deleting a wallet stops both nodes first** and starts them again with their own identities.
+- **A node's own address isn't shown.** Only the wallet's node can be paid to: any other identity goes once there is a wallet, and so would the money. Today's app offers it to be copied.
+- **Node modes and the identity file are gone.** The app has no "light" mode to switch on, no password for a key file, and no restart after a wallet is made that could throw the node's old state away.
+
+### The switch
+
+- **Deleted:** the vault, key derivation and signers, the router and the bridges, the permission stores and their "always allow" rules, the nonce tracker and gas oracle, the payment and upload histories, the feed, chunk, messaging, storage and manifest code of `window.swarm`, and their tests. Of the old models only what the import reads is left, in `Core/Wallet/OldModels/`.
+- **The key of a site** comes from the engine alone (`CorePageKey`). The app has no parser of its own any more, so the two can't disagree.
+- **Settings only take rules back.** They are made in a question. A site that has only answered a manifest and isn't connected is no longer listed.
+- **"Poll Interval" is gone** from "Add chain". Only the old payment tracker used it. Its column stays in the stored model: without it, the app before the engine wouldn't start on this data any more.
+- **Going back to the app before the engine** works, tried on the simulator: it starts, and has its own wallet if that was in iCloud Keychain. What the new version has made since isn't there.
+- **Still there:** web3.swift, for hashes, addresses and token balances. Nothing signs with it. Replacing those few functions would drop it, and secp256k1 and SwiftNIO with it.
+
+### Later
+
 - Endpoints' chain IDs and address checks for gateways (section 10).
+- web3.swift (above).

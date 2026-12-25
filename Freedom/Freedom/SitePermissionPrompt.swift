@@ -124,17 +124,8 @@ struct SitePermissionContext {
 
     @MainActor var entries: [SitePermissionEntry] { store.entries(origin: origin) }
 
-    /// The page's Swarm key when it is connected or holds a manifest
-    /// record, i.e. when its sheet has a Swarm section to show.
-    @MainActor func swarmOriginWithAccess(
-        permissionStore: SwarmPermissionStore, manifestStore: SwarmManifestStore
-    ) -> String? {
-        guard let swarmOrigin,
-              SwarmSiteSection.hasContent(
-                origin: swarmOrigin, permissionStore: permissionStore, manifestStore: manifestStore
-              ) else { return nil }
-        return swarmOrigin
-    }
+    /// What the page may do with Swarm, if it is connected.
+    @MainActor func swarmSite(in sites: SwarmSites) -> SwarmSite? { sites.all.first { $0.origin == swarmOrigin } }
 }
 
 /// Address-bar indicator for a site with remembered or embargoed

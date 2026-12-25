@@ -71,6 +71,8 @@ public enum CoreStartError: Error, Sendable, Equatable {
 
 /// The engine as a session sees it. Tests put a scripted one in its place.
 protocol CoreLink: Sendable {
+    /// What the engine is called in the C functions beside this.
+    var number: UInt64 { get }
     /// Sends one frame. Waits while the engine has much unread, so never on
     /// the main thread. A frame for an engine that has ended goes nowhere:
     /// its end is reported anyway.
@@ -88,7 +90,7 @@ enum CoreLinkEvent: Sendable {
 /// One run of freedom-core's engine, through its C functions
 /// (`freedom_core.h`).
 struct CoreEngine: CoreLink {
-    private let number: UInt64
+    let number: UInt64
 
     /// `events` is called on the engine's threads, frames in order;
     /// `log` with one JSON line at a time.

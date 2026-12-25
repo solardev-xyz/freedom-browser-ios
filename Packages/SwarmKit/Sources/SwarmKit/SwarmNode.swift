@@ -1,81 +1,28 @@
+import CoreKit
 import Foundation
 import Observation
 import FreedomMobile
 
-/// `SwarmNode` is now a thin Swift facade over the Rust **Ant** node
-/// (`ant-ffi`), replacing the previous gomobile bee-lite backing. The
-/// public type names — `SwarmNode`, `SwarmStatus`, `SwarmConfig`,
-/// `SwarmFile` — are preserved so the app's blast radius stays small.
+/// `SwarmNode` is a thin Swift facade over the Rust **Ant** node (`ant-ffi`).
 ///
-/// Ant boots its own libp2p Swarm node (`ant_init`) and then serves a
-/// **bee-compatible HTTP gateway in-process** on `127.0.0.1:1633`
-/// (`ant_start_gateway`) — so the app's existing bee-HTTP layer
-/// (`BeeAPIClient`, `BzzSchemeHandler`, feeds, stamps) talks to it
-/// unchanged. There is no separate `antd` process.
-///
-/// What is NOT preserved from the bee era:
-/// - `SwarmConfig.password` / `.bootnodes` / `.mainnet` / `.networkID`
-///   are kept for source compatibility but ignored: Ant manages its own
-///   persistent identity (`identity.json`) and mainnet bootstrap. Only
-///   `rpcEndpoint` is consulted, as the light-vs-ultra-light signal.
+/// freedom-core's engine starts it (`freedom_core_start_swarm`), with the
+/// wallet's key where there is a wallet. It then serves a **bee-compatible
+/// HTTP gateway in-process** on `127.0.0.1:1633`, which the app's bee-HTTP
+/// layer (`BeeAPIClient`, `BzzSchemeHandler`, stamps) talks to. There is no
+/// separate `antd` process.
 public enum SwarmStatus: String, Sendable {
     case idle, starting, running, stopping, stopped, failed
 }
 
-public struct SwarmFile: Sendable {
-    public let name: String
-    public let data: Data
-}
-
-public enum SwarmError: LocalizedError {
-    case notRunning
-    case notFound
-    case startFailed(String)
-    case identitySeedFailed(String)
-
-    public var errorDescription: String? {
-        switch self {
-        case .notRunning: "Swarm node is not running"
-        case .notFound: "content not found on Swarm"
-        case .startFailed(let message): "Swarm node failed to start: \(message)"
-        case .identitySeedFailed(let message): "Couldn't seed Swarm identity: \(message)"
-        }
-    }
-}
-
 public struct SwarmConfig: Sendable {
     public var dataDir: URL
-    public var password: String
-    public var rpcEndpoint: String?       // nil → no chain access (Freedom always passes one)
-    public var bootnodes: String          // pipe-delimited list of multiaddrs
-    public var mainnet: Bool
-    public var networkID: Int64
+    /// Ant's Gnosis RPC, which makes it build a chain client. The chain
+    /// transport answers first. Nil: no chain access.
+    public var rpcEndpoint: String?
 
-    // Retained for source compatibility with the bee-era config builder.
-    // Ant uses its own built-in mainnet bootstrap + `peers.json`, so
-    // these are no longer consulted by `start(_:)`.
-    public static let defaultBootnodes: [String] = [
-        "/ip4/135.181.84.53/tcp/1634/p2p/QmTxX73q8dDiVbmXU7GqMNwG3gWmjSFECuMoCsTW4xp6CK",
-        "/ip4/139.84.229.70/tcp/1634/p2p/QmRa6rSrUWJ7s68MNmV94bo2KAa9pYcp6YbFLMHZ3r7n2M",
-        "/ip4/159.223.6.181/tcp/1634/p2p/QmP9b7MxjyEfrJrch5jUThmuFaGzvUPpWEJewCpx5Ln6i8",
-        "/ip4/170.64.184.25/tcp/1634/p2p/Qmeh2e7U2FWrSooyrjWjnNKGceJWbRxLLx8Ppy5CimzsGH",
-        "/ip4/172.104.43.205/tcp/1634/p2p/QmeovveLJmgyfjiA9mJnvFTawHyisuJMCYicJffdWdxNmr",
-    ]
-
-    public init(
-        dataDir: URL,
-        password: String,
-        rpcEndpoint: String? = nil,
-        bootnodes: String = Self.defaultBootnodes.joined(separator: "|"),
-        mainnet: Bool = true,
-        networkID: Int64 = 1
-    ) {
+    public init(dataDir: URL, rpcEndpoint: String?) {
         self.dataDir = dataDir
-        self.password = password
         self.rpcEndpoint = rpcEndpoint
-        self.bootnodes = bootnodes
-        self.mainnet = mainnet
-        self.networkID = networkID
     }
 }
 
@@ -174,16 +121,25 @@ public final class SwarmNode {
     /// reach it with no base-URL change.
     public static let gatewayAuthority = "127.0.0.1:1633"
 
-    /// Opaque `AntHandle*` from `ant_init`, freed by `ant_shutdown`.
-    private var node: OpaquePointer?
+    /// Ant while it runs, and what it calls of the app's.
+    private final class Running: Sendable {
+        nonisolated(unsafe) let handle: OpaquePointer
+        let transport: ChainTransportBox?
+        /// Whoever is in one of its functions. It ends only after them.
+        let uses = DispatchGroup()
+
+        init(_ handle: OpaquePointer, _ transport: ChainTransportBox?) {
+            (self.handle, self.transport) = (handle, transport)
+        }
+    }
+
+    private var running: Running?
+    /// Starts and ends the node, one after the other.
+    private static let lifecycle = DispatchQueue(label: "com.browser.Freedom.swarm", qos: .userInitiated)
     private var pollTask: Task<Void, Never>?
-    /// Bumped on every lifecycle transition so a slow `ant_init` /
-    /// `ant_start_gateway` that completes after `stop()` tears itself
-    /// down instead of publishing a live node nobody can stop.
-    private var lifecycleGeneration = 0
-    /// Last config handed to `start(_:)`, retained so `resume()` can
-    /// rebind the gateway with the same light-mode / RPC settings after a
-    /// suspension reaped its loopback listener.
+    /// Last config handed to `start`, retained so `resume()` can rebind the
+    /// gateway with the same RPC after a suspension reaped its loopback
+    /// listener.
     private var lastConfig: SwarmConfig?
 
     /// Host-provided Gnosis JSON-RPC transport (ant's `ant_set_chain_transport`,
@@ -193,12 +149,9 @@ public final class SwarmNode {
     /// response body back, or `nil` for "can't serve" (ant then falls
     /// back to `SwarmConfig.rpcEndpoint`). Called on ant's blocking pool,
     /// possibly concurrently, never on the main thread; blocking inside
-    /// it is expected. Set before `start(_:)` — the gateway captures its
+    /// it is expected. Set before `start` — the gateway captures its
     /// chain wiring at start.
     public var chainTransport: (@Sendable (String) -> String?)?
-    /// The retained callback context for the installed transport, kept
-    /// until `ant_shutdown` has drained every in-flight callback.
-    private var chainTransportBox: Unmanaged<ChainTransportBox>?
     /// Gnosis RPC handed to the `ant_storage_*` calls as their fallback
     /// transport (the installed chain transport answers first). Needed
     /// in every mode: storage can be bought while the node still browses
@@ -211,12 +164,12 @@ public final class SwarmNode {
     /// run), and a wallet scan span the transport can't serve in a few
     /// windows. Ant reports the latter as `walletScan.state = confirming`
     /// and re-confirms it in the background through the transport (ant
-    /// v0.5.59 #143). Set before `start(_:)`; nil leaves it unset.
+    /// v0.5.59 #143). Set before `start`; nil leaves it unset.
     public var unverifiedLogsRPC: String?
     /// Bee's swap-enable: pay peers with SWAP cheques from the chequebook
     /// for downloads and uploads past the free tier (ant v0.5.57). ant
-    /// defaults it on and does not persist it, so it is applied after
-    /// every `ant_init`; `setSwapEnabled` changes it on a running node.
+    /// defaults it on and does not persist it, so it is applied at every
+    /// start; `setSwapEnabled` changes it on a running node.
     public private(set) var swapEnabled: Bool = true
     /// The disk chunk cache's cap, handed to `ant_init_with_config` at
     /// every start (ant doesn't persist it). Nil leaves ant's default.
@@ -243,222 +196,139 @@ public final class SwarmNode {
             .appendingPathComponent("swarm", isDirectory: true)
     }
 
-    /// Seed Ant's `identity.json` so the next `start(_:)` adopts
-    /// `signingKey` (the user's vault-derived Swarm secp256k1 secret)
-    /// instead of generating a random identity. Overwrites any existing
-    /// file. Call while the node is stopped, before `start(_:)`.
-    ///
-    /// The overlay address Ant derives is
-    /// `keccak256(ethAddress ‖ networkID_le ‖ overlay_nonce)`. We write a
-    /// **32-zero `overlay_nonce`** to match desktop `antd`'s
-    /// `keys/swarm.key` injection branch (which also uses a zero nonce) —
-    /// the eth address (same `m/44'/60'/0'/0/1` key) and networkID (1)
-    /// already match, so the overlay comes out **byte-identical** to
-    /// desktop for the same wallet. `libp2p_keypair` is omitted so Ant
-    /// derives it deterministically from the signing key.
-    public nonisolated static func writeInjectedIdentity(
-        signingKey: Data,
-        dataDir: URL = SwarmNode.defaultDataDir()
-    ) throws {
-        guard signingKey.count == 32 else {
-            throw SwarmError.identitySeedFailed(
-                "signing key must be 32 bytes, got \(signingKey.count)"
-            )
+    // MARK: - Start and stop
+
+    /// What the app sets on a node before anyone else has it.
+    private final class Setup {
+        private let config: SwarmConfig
+        private let transport: ChainTransportBox?
+        private let unverifiedLogs: String?
+        private let swap: Bool
+        private(set) var lines: [String] = []
+        private(set) var wallet = ""
+
+        init(_ config: SwarmConfig, _ transport: ChainTransportBox?, unverifiedLogs: String?, swap: Bool) {
+            (self.config, self.transport) = (config, transport)
+            (self.unverifiedLogs, self.swap) = (unverifiedLogs, swap)
         }
-        struct IdentityFile: Encodable {
-            let signing_key: String
-            let overlay_nonce: String
+
+        /// `freedom_core_start_swarm`'s callback, on the thread that starts
+        /// the node.
+        static let callback: @convention(c) (UnsafeMutableRawPointer?, OpaquePointer?) -> Bool = { context, handle in
+            guard let context, let handle else { return false }
+            return Unmanaged<Setup>.fromOpaque(context).takeUnretainedValue().run(on: handle)
         }
-        let identity = IdentityFile(
-            signing_key: signingKey.map { String(format: "%02x", $0) }.joined(),
-            overlay_nonce: String(repeating: "0", count: 64) // 32 zero bytes
-        )
-        do {
-            try FileManager.default.createDirectory(
-                at: dataDir, withIntermediateDirectories: true
-            )
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(identity)
-                .write(to: dataDir.appendingPathComponent("identity.json"))
-        } catch let error as SwarmError {
-            throw error
-        } catch {
-            throw SwarmError.identitySeedFailed(error.localizedDescription)
-        }
-    }
 
-    /// Fetch a `/bzz/<ref>` document through the in-process gateway.
-    /// Preserved for source compatibility; the app's content paths go
-    /// through `BeeAPIClient` / `BzzSchemeHandler` directly.
-    public func download(hash: String) async throws -> SwarmFile {
-        guard node != nil else { throw SwarmError.notRunning }
-        guard let url = URL(string: "http://\(Self.gatewayAuthority)/bzz/\(hash)") else {
-            throw SwarmError.notFound
-        }
-        let (data, response) = try await URLSession.shared.data(from: url)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw SwarmError.notFound
-        }
-        return SwarmFile(name: hash, data: data)
-    }
-
-    public func start(_ config: SwarmConfig) {
-        guard node == nil else { return }
-        lastConfig = config
-        lifecycleGeneration += 1
-        let myGeneration = lifecycleGeneration
-        let lightMode = config.rpcEndpoint != nil
-        status = .starting
-        append("starting ant node (\(lightMode ? "light" : "ultra-light"))…")
-
-        try? FileManager.default.createDirectory(at: config.dataDir, withIntermediateDirectories: true)
-        append("dataDir: \(config.dataDir.path)")
-
-        let dataDirPath = config.dataDir.path
-        // Gnosis RPC for the on-chain /wallet · /stamps · /chequebook
-        // gateway surfaces. Present only in light mode; nil → those
-        // endpoints stay bee zero-stubs (ultra-light browsing).
-        let gnosisRpc = config.rpcEndpoint
-        let transport = chainTransport
-        let unverifiedLogs = unverifiedLogsRPC
-        let swap = swapEnabled
-        let initConfig = Self.initConfigJSON(cacheCapacityBytes: cacheCapacityBytes)
-
-        Task.detached(priority: .userInitiated) { [weak self] in
-            // Boot the node.
-            var initErr: UnsafeMutablePointer<CChar>?
-            let handle = dataDirPath.withCString { dir in
-                initConfig.withCString { ant_init_with_config(dir, $0, &initErr) }
-            }
-            guard let handle else {
-                let message = Self.takeError(initErr)
-                await MainActor.run { self?.failStart(message, generation: myGeneration) }
-                return
-            }
-
-            // Verified chain reads: install the host transport before
-            // anything builds a chain client (the chequebook step below,
-            // the gateway) so ant's Gnosis requests go through the app's
-            // chain data instead of one pinned URL.
-            var transportBox: Unmanaged<ChainTransportBox>?
+        /// False where the gateway doesn't start: a node without it is none.
+        private func run(on handle: OpaquePointer) -> Bool {
+            // Before anything builds a chain client, so that Ant's Gnosis
+            // requests go through the app's chain data.
             if let transport {
-                let box = Unmanaged.passRetained(ChainTransportBox(transport))
-                let rc = ant_set_chain_transport(handle, chainTransportCallback, box.toOpaque())
-                if rc == ANT_CHAIN_TRANSPORT_OK {
-                    transportBox = box
-                    await MainActor.run { self?.append("chain transport: routed through the app's chain data") }
-                } else {
-                    box.release()
-                    await MainActor.run { self?.append("chain transport not installed (rc=\(rc)); using the pinned RPC") }
-                }
+                let rc = ant_set_chain_transport(
+                    handle, chainTransportCallback, Unmanaged.passUnretained(transport).toOpaque()
+                )
+                lines.append(
+                    rc == ANT_CHAIN_TRANSPORT_OK
+                        ? "chain transport: routed through the app's chain data"
+                        : "chain transport not installed (rc=\(rc)); using the pinned RPC"
+                )
             }
-
-            // Per-init switches ant does not persist.
-            let swapRC = ant_set_swap_enabled(handle, swap, nil)
-            var logsLine: String?
+            // Ant persists neither of these.
+            let rc = ant_set_swap_enabled(handle, swap, nil)
+            lines.append("swap: \(swap ? "on" : "off")\(rc == 0 ? "" : " (not applied, rc=\(rc))")")
             if let unverifiedLogs {
-                var logsErr: UnsafeMutablePointer<CChar>?
-                let rc = unverifiedLogs.withCString { ant_set_unverified_logs_rpc(handle, $0, &logsErr) }
-                logsLine = rc == 0 ? "unverified wallet-scan source: \(unverifiedLogs)" : "unverified wallet-scan source not set (rc=\(rc), \(Self.takeError(logsErr)))"
+                var error: UnsafeMutablePointer<CChar>?
+                let rc = ant_set_unverified_logs_rpc(handle, unverifiedLogs, &error)
+                lines.append(
+                    rc == 0 ? "unverified wallet-scan source: \(unverifiedLogs)"
+                        : "unverified wallet-scan source not set (rc=\(rc), \(takeError(error)))"
+                )
             }
-            await MainActor.run {
-                self?.append("swap: \(swap ? "on" : "off")\(swapRC == 0 ? "" : " (not applied, rc=\(swapRC))")")
-                if let logsLine { self?.append(logsLine) }
+            if let why = startGateway(handle, config) {
+                lines.append("start failed: \(why)")
+                return false
             }
-
-            // Serve the bee-compatible HTTP gateway in-process. Pass the
-            // Gnosis RPC through so light mode gets live wallet/postage.
-            var gwErr: UnsafeMutablePointer<CChar>?
-            let served = Self.gatewayAuthority.withCString { addrPtr in
-                if let gnosisRpc {
-                    return gnosisRpc.withCString { rpcPtr in
-                        ant_start_gateway(handle, addrPtr, lightMode, rpcPtr, &gwErr)
-                    }
-                }
-                return ant_start_gateway(handle, addrPtr, lightMode, nil, &gwErr)
-            }
-            guard served else {
-                let message = Self.takeError(gwErr)
-                ant_shutdown(handle)
-                await MainActor.run { self?.failStart(message, generation: myGeneration) }
-                return
-            }
-
-            let wallet = Self.readWalletAddress(handle)
-
-            _ = await MainActor.run { () -> Bool in
-                guard let self else {
-                    // Owner released mid-start — don't leak a live node.
-                    Self.tearDown(handle, transportBox)
-                    return false
-                }
-                guard self.lifecycleGeneration == myGeneration else {
-                    // `stop()` (or another start) ran while we warmed up.
-                    Self.tearDown(handle, transportBox)
-                    self.append("start cancelled — discarding warmed-up node")
-                    return false
-                }
-                self.node = handle
-                self.chainTransportBox = transportBox
-                self.walletAddress = wallet
-                self.status = .running
-                self.append("node running · gateway http://\(Self.gatewayAuthority) · wallet \(wallet)")
-                self.startPolling()
-                return true
-            }
-
+            wallet = readWalletAddress(handle)
+            return true
         }
     }
 
-    /// Stop + shut down a node off the main actor. `ant_shutdown` (and a
-    /// gateway stop) drain in-flight chain-transport callbacks, and those
-    /// callbacks wait on the main actor — tearing down *on* it would
-    /// deadlock the drain.
-    private nonisolated static func tearDown(_ handle: OpaquePointer, _ box: Unmanaged<ChainTransportBox>?) {
-        Task.detached(priority: .userInitiated) {
-            ant_stop_gateway(handle)
-            ant_shutdown(handle)
-            box?.release()
-        }
-    }
-
-    /// `{"registered":[...ids], "status": {...}}` → the ids.
-    nonisolated static func registeredBatchIDs(_ json: String) -> [String] {
-        guard let data = json.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
-        return object["registered"] as? [String] ?? []
-    }
-
-    public func stop() {
-        // Invalidate any in-flight start.
-        lifecycleGeneration += 1
-        guard let handle = node else {
-            if status == .starting {
-                status = .stopped
-                append("stopped before startup completed")
+    /// Starts the node. The engine says whose identity it has; with `own` it
+    /// is the one in the node's folder, whatever the engine says.
+    @discardableResult
+    public func start(_ config: SwarmConfig, session: CoreSession, own: Bool = false) async -> CoreNodeStart {
+        guard running == nil, status != .starting, status != .stopping else { return .failed }
+        lastConfig = config
+        status = .starting
+        append("starting ant node, dataDir: \(config.dataDir.path)")
+        let transport = chainTransport.map(ChainTransportBox.init)
+        let (logs, swap) = (unverifiedLogsRPC, swapEnabled)
+        let ant = Self.initConfigJSON(cacheCapacityBytes: cacheCapacityBytes)
+        let engine = session.engine
+        let (start, node, wallet, lines) = await Self.inTurn { () -> (CoreNodeStart, Running?, String, [String]) in
+            try? FileManager.default.createDirectory(at: config.dataDir, withIntermediateDirectories: true)
+            let setup = Setup(config, transport, unverifiedLogs: logs, swap: swap)
+            var handle: OpaquePointer?
+            var error: UnsafeMutablePointer<CChar>?
+            let start = withExtendedLifetime(setup) {
+                CoreNodeStart(freedom_core_start_swarm(
+                    engine, config.dataDir.path, ant, own, Setup.callback,
+                    Unmanaged.passUnretained(setup).toOpaque(), &handle, &error
+                ))
             }
-            return
+            var lines = setup.lines
+            if let error { lines.append("start failed: \(takeError(error))") }
+            return (start, handle.map { Running($0, transport) }, setup.wallet, lines)
         }
+        lines.forEach(append)
+        guard let node else {
+            status = start == .failed ? .failed : .stopped
+            append("not started: \(start)")
+            return start
+        }
+        running = node
+        walletAddress = wallet
+        status = .running
+        append("node running · gateway http://\(Self.gatewayAuthority) · \(start == .own ? "own identity" : "wallet") \(wallet)")
+        startPolling()
+        return start
+    }
+
+    /// Ends it, after whatever it is still at, such as a purchase. Nothing of
+    /// it runs any more afterwards.
+    public func stop() async {
+        guard let node = running else { return }
         status = .stopping
         append("shutting down…")
         pollTask?.cancel()
         pollTask = nil
-        node = nil
-        let box = chainTransportBox
-        chainTransportBox = nil
-        Task.detached(priority: .userInitiated) { [weak self] in
-            ant_stop_gateway(handle)
-            // `ant_shutdown` drains every in-flight transport callback
-            // before returning, so the context is safe to release after it.
-            ant_shutdown(handle)
-            box?.release()
-            await MainActor.run {
-                guard let self else { return }
-                self.status = .stopped
-                self.peerCount = 0
-                self.walletScan = nil
-                self.append("stopped")
+        running = nil
+        await Self.inTurn {
+            node.uses.wait()
+            // Ant waits for the calls it has in the chain transport.
+            withExtendedLifetime(node) { freedom_core_stop_swarm() }
+        }
+        status = .stopped
+        walletAddress = ""
+        peerCount = 0
+        walletScan = nil
+        append("stopped")
+    }
+
+    private nonisolated static func inTurn<Result: Sendable>(_ work: @escaping @Sendable () -> Result) async -> Result {
+        await withCheckedContinuation { done in lifecycle.async { done.resume(returning: work()) } }
+    }
+
+    /// Calls one of Ant's functions, which can take minutes, off the main
+    /// actor. Nil while the node doesn't run.
+    private func use<Result: Sendable>(_ call: @escaping @Sendable (OpaquePointer) -> Result) async -> Result? {
+        guard let node = running else { return nil }
+        node.uses.enter()
+        return await withCheckedContinuation { done in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = call(node.handle)
+                node.uses.leave()
+                done.resume(returning: result)
             }
         }
     }
@@ -476,19 +346,21 @@ public final class SwarmNode {
     /// swarm only. Safe to call on every foreground; no-op unless the
     /// node is running.
     public func resume() async {
-        guard status == .running, let handle = node else { return }
-        var err: UnsafeMutablePointer<CChar>?
-        let rc = ant_resume(handle, &err)
-        if rc == 0 {
-            append("resume: swarm redial kicked")
-        } else {
-            append("resume: ant_resume rc=\(rc) (\(Self.takeError(err)))")
+        guard status == .running else { return }
+        let line = await use { handle -> String in
+            var error: UnsafeMutablePointer<CChar>?
+            let rc = ant_resume(handle, &error)
+            return rc == 0 ? "resume: swarm redial kicked" : "resume: ant_resume rc=\(rc) (\(takeError(error)))"
         }
-        if await !Self.gatewayHealthy() {
-            // The node can vanish between the health check and here if a
-            // stop()/restart raced; re-read rather than reuse `handle`.
-            if let live = node { rebindGateway(live) }
+        if let line { append(line) }
+        guard await !Self.gatewayHealthy(), let config = lastConfig else { return }
+        // Its loopback listener was reaped during the suspension. Stopping
+        // the gateway clears the dead one, so that it can bind again.
+        let why = await use { handle -> String? in
+            ant_stop_gateway(handle)
+            return startGateway(handle, config)
         }
+        if let why { append(why.map { "resume: gateway rebind failed (\($0))" } ?? "resume: gateway rebound") }
     }
 
     // MARK: - Storage plans (ant_storage_*)
@@ -569,15 +441,15 @@ public final class SwarmNode {
     private func storageCall(
         _ call: @escaping @Sendable (OpaquePointer, UnsafePointer<CChar>, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> UnsafeMutablePointer<CChar>?
     ) async throws -> String {
-        guard let handle = node else { throw StorageError.notRunning }
         let rpc = storageRPC
-        return try await Task.detached(priority: .userInitiated) { () throws -> String in
-            var err: UnsafeMutablePointer<CChar>?
-            let result: UnsafeMutablePointer<CChar>? = rpc.withCString { call(handle, $0, &err) }
-            guard let result else { throw StorageError.failed(Self.takeError(err)) }
+        let answer = await use { handle -> Result<String, StorageError> in
+            var error: UnsafeMutablePointer<CChar>?
+            guard let result = call(handle, rpc, &error) else { return .failure(.failed(takeError(error))) }
             defer { ant_free_string(result) }
-            return String(cString: result)
-        }.value
+            return .success(String(cString: result))
+        }
+        guard let answer else { throw StorageError.notRunning }
+        return try answer.get()
     }
 
     // MARK: - Internals
@@ -594,41 +466,11 @@ public final class SwarmNode {
         return (response as? HTTPURLResponse)?.statusCode == 200
     }
 
-    /// Rebind the in-process gateway after its loopback listener was
-    /// reaped during suspension: `ant_stop_gateway` clears the dead serve
-    /// task so `ant_start_gateway` can re-bind (and reload the persisted
-    /// chequebook into the ChainContext). Reuses the last `start(_:)`
-    /// config for light-mode / RPC.
-    private func rebindGateway(_ handle: OpaquePointer) {
-        let lightMode = lastConfig?.rpcEndpoint != nil
-        let rpc = lastConfig?.rpcEndpoint
-        // Off the main actor: a gateway handler mid chain-read holds a
-        // transport callback that waits on the main actor (see `tearDown`).
-        Task.detached(priority: .userInitiated) { [weak self] in
-            ant_stop_gateway(handle)
-            var err: UnsafeMutablePointer<CChar>?
-            let served = Self.gatewayAuthority.withCString { addrPtr in
-                if let rpc {
-                    return rpc.withCString { ant_start_gateway(handle, addrPtr, lightMode, $0, &err) }
-                }
-                return ant_start_gateway(handle, addrPtr, lightMode, nil, &err)
-            }
-            let line = served ? "resume: gateway rebound" : "resume: gateway rebind failed (\(Self.takeError(err)))"
-            await MainActor.run { self?.append(line) }
-        }
-    }
-
-    private func failStart(_ message: String, generation: Int) {
-        guard lifecycleGeneration == generation else { return }
-        status = .failed
-        append("start failed: \(message)")
-    }
-
     private func startPolling() {
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self, let handle = self.node else { break }
-                let count = ant_peer_count(handle)
+                guard let self, let node = self.running else { break }
+                let count = ant_peer_count(node.handle)
                 self.peerCount = count < 0 ? 0 : Int(count)
                 // Outer nil: /health unreadable, keep the last value.
                 if let scan = await Self.readWalletScan(), scan != self.walletScan {
@@ -650,16 +492,15 @@ public final class SwarmNode {
 
     /// The cache's figures; nil while the node isn't running.
     public func cacheStatus() async -> SwarmCacheStatus? {
-        guard let handle = node else { return nil }
-        return await Task.detached { () -> SwarmCacheStatus? in
+        await use { handle -> SwarmCacheStatus? in
             var err: UnsafeMutablePointer<CChar>?
             guard let ptr = ant_cache_status(handle, &err) else {
-                _ = Self.takeError(err)
+                _ = takeError(err)
                 return nil
             }
             defer { ant_free_string(ptr) }
             return try? JSONDecoder().decode(SwarmCacheStatus.self, from: Data(String(cString: ptr).utf8))
-        }.value
+        } ?? nil
     }
 
     /// Set the cap now (evicting the oldest unpinned chunks down to it)
@@ -669,12 +510,12 @@ public final class SwarmNode {
     @discardableResult
     public func setCacheCapacity(_ bytes: UInt64) async -> String? {
         cacheCapacityBytes = bytes
-        guard let handle = node else { return nil }
-        let line = await Task.detached { () -> String? in
+        let line = await use { handle -> String? in
             var err: UnsafeMutablePointer<CChar>?
             let rc = ant_cache_set_capacity(handle, bytes, &err)
-            return rc == 0 ? nil : "rc=\(rc): \(Self.takeError(err))"
-        }.value
+            return rc == 0 ? nil : "rc=\(rc): \(takeError(err))"
+        }
+        guard let line else { return nil }
         append(line.map { "cache cap not fully applied (\($0))" } ?? "cache cap: \(bytes) bytes")
         return line
     }
@@ -694,18 +535,18 @@ public final class SwarmNode {
     /// Remove every unpinned chunk and give the space back to the OS
     /// where ant can. Pinned and published content stays.
     public func clearCache() async throws -> SwarmCacheClearResult {
-        guard let handle = node else { throw CacheError.notRunning }
-        let outcome = await Task.detached { () -> Result<SwarmCacheClearResult, CacheError> in
+        let outcome = await use { handle -> Result<SwarmCacheClearResult, CacheError> in
             var err: UnsafeMutablePointer<CChar>?
             guard let ptr = ant_cache_clear(handle, &err) else {
-                return .failure(.failed(Self.takeError(err)))
+                return .failure(.failed(takeError(err)))
             }
             defer { ant_free_string(ptr) }
             guard let result = try? JSONDecoder().decode(SwarmCacheClearResult.self, from: Data(String(cString: ptr).utf8)) else {
                 return .failure(.failed("Unexpected answer from the Swarm node"))
             }
             return .success(result)
-        }.value
+        }
+        guard let outcome else { throw CacheError.notRunning }
         let result = try outcome.get()
         append("cache cleared: \(result.freedBytes) bytes freed, file \(result.fileBytesBefore) → \(result.fileBytesAfter) bytes")
         return result
@@ -714,12 +555,13 @@ public final class SwarmNode {
     /// Switch SWAP payments on the running node, and for every later start.
     public func setSwapEnabled(_ enabled: Bool) {
         swapEnabled = enabled
-        guard let handle = node else { return }
-        Task.detached { [weak self] in
-            var err: UnsafeMutablePointer<CChar>?
-            let rc = ant_set_swap_enabled(handle, enabled, &err)
-            let line = rc == 0 ? "swap: \(enabled ? "on" : "off")" : "swap switch failed (rc=\(rc), \(Self.takeError(err)))"
-            await MainActor.run { self?.append(line) }
+        Task {
+            let line = await use { handle -> String in
+                var err: UnsafeMutablePointer<CChar>?
+                let rc = ant_set_swap_enabled(handle, enabled, &err)
+                return rc == 0 ? "swap: \(enabled ? "on" : "off")" : "swap switch failed (rc=\(rc), \(takeError(err)))"
+            }
+            if let line { append(line) }
         }
     }
 
@@ -737,29 +579,6 @@ public final class SwarmNode {
         return .some(health.walletScan)
     }
 
-    /// Read the node's Ethereum address from `ant_account_info`'s JSON
-    /// (`{"eth_address","overlay","peer_id","agent"}`). Off-main; returns
-    /// "" if the node can't report it.
-    private nonisolated static func readWalletAddress(_ handle: OpaquePointer) -> String {
-        var err: UnsafeMutablePointer<CChar>?
-        guard let ptr = ant_account_info(handle, &err) else {
-            _ = takeError(err)
-            return ""
-        }
-        defer { ant_free_string(ptr) }
-        let json = Data(String(cString: ptr).utf8)
-        struct Account: Decodable { let eth_address: String }
-        return (try? JSONDecoder().decode(Account.self, from: json))?.eth_address ?? ""
-    }
-
-    /// Copy + free an `out_err` C string written by the ant FFI.
-    private nonisolated static func takeError(_ err: UnsafeMutablePointer<CChar>?) -> String {
-        guard let err else { return "unknown error" }
-        let message = String(cString: err)
-        ant_free_string(err)
-        return message
-    }
-
     private func append(_ line: String) {
         let ts = Date().formatted(date: .omitted, time: .standard)
         log.append("\(ts)  \(line)")
@@ -767,6 +586,35 @@ public final class SwarmNode {
     }
 }
 
+// MARK: - Ant's functions
+
+/// Serves the bee-compatible gateway. Nil, or why it doesn't start.
+private func startGateway(_ handle: OpaquePointer, _ config: SwarmConfig) -> String? {
+    var error: UnsafeMutablePointer<CChar>?
+    let serves = ant_start_gateway(
+        handle, SwarmNode.gatewayAuthority, config.rpcEndpoint != nil, config.rpcEndpoint, &error
+    )
+    return serves ? nil : takeError(error)
+}
+
+/// The node's Ethereum address; "" if it can't say.
+private func readWalletAddress(_ handle: OpaquePointer) -> String {
+    var error: UnsafeMutablePointer<CChar>?
+    guard let info = ant_account_info(handle, &error) else {
+        _ = takeError(error)
+        return ""
+    }
+    defer { ant_free_string(info) }
+    struct Account: Decodable { let eth_address: String }
+    return (try? JSONDecoder().decode(Account.self, from: Data(String(cString: info).utf8)))?.eth_address ?? ""
+}
+
+/// Copies and frees an error message of Ant's.
+private func takeError(_ error: UnsafeMutablePointer<CChar>?) -> String {
+    guard let error else { return "unknown error" }
+    defer { ant_free_string(error) }
+    return String(cString: error)
+}
 
 // MARK: - Chain transport plumbing
 

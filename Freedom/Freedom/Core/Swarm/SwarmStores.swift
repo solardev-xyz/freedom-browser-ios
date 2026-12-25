@@ -98,6 +98,16 @@ struct SwarmStores {
     }
 
     nonisolated private struct Decided: Decodable { let allowed: Bool? }
+
+    func manifest(of key: String) async throws -> SiteManifest? {
+        try await ask("manifest", "get", ["origin": .init(key)])
+    }
+
+    func askEachTime(for capability: String, of key: String) async throws {
+        let _: Ignored = try await ask(
+            "manifest", "use-individual", ["origin": .init(key), "capability": .init(capability)]
+        )
+    }
 }
 
 /// An answer nobody reads.

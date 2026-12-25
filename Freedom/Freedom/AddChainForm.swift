@@ -42,7 +42,6 @@ struct AddChainForm: View {
     @State private var explorerURLText: String
     @State private var rpcURLs: [String]
     @State private var newRPCText: String = ""
-    @State private var pollIntervalText: String = "12"
     @State private var submitError: String?
 
     init(prefill: Prefill? = nil) {
@@ -71,13 +70,6 @@ struct AddChainForm: View {
         return d
     }
 
-    /// Same range `TransactionService.awaitConfirmation` will tolerate
-    /// for poll cadence — 1s through 10 minutes covers every real chain.
-    private var pollIntervalSeconds: Int? {
-        guard let s = Int(pollIntervalText), (1...600).contains(s) else { return nil }
-        return s
-    }
-
     private var canSubmit: Bool {
         chainID != nil
             && displayName.trimmedNonEmpty
@@ -86,7 +78,6 @@ struct AddChainForm: View {
             && nativeDecimals != nil
             && isValidWebURL(explorerURLText)
             && !rpcURLs.isEmpty
-            && pollIntervalSeconds != nil
     }
 
     // MARK: - Body
@@ -96,7 +87,6 @@ struct AddChainForm: View {
             Section("Chain") {
                 formField("Chain ID", placeholder: "137", text: $chainIDText, keyboard: .numberPad)
                 formField("Display Name", placeholder: "Polygon", text: $displayName)
-                formField("Poll Interval (s)", placeholder: "12", text: $pollIntervalText, keyboard: .numberPad)
             }
             Section("Native Asset") {
                 formField("Name", placeholder: "Polygon", text: $nativeName)
@@ -172,9 +162,7 @@ struct AddChainForm: View {
     }
 
     private func submit() {
-        guard let id = chainID,
-              let decimals = nativeDecimals,
-              let poll = pollIntervalSeconds else { return }
+        guard let id = chainID, let decimals = nativeDecimals else { return }
         do {
             try chainStore.addChain(
                 id: id,
@@ -183,7 +171,6 @@ struct AddChainForm: View {
                 nativeSymbol: nativeSymbol.trimmingCharacters(in: .whitespaces),
                 nativeDecimals: decimals,
                 explorerBase: explorerURLText.trimmingCharacters(in: .whitespacesAndNewlines),
-                pollIntervalSeconds: poll,
                 rpcURLs: rpcURLs
             )
             // Trim every Add Chain step from the top of the settings

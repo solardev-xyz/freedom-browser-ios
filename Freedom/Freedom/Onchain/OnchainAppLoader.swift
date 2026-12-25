@@ -88,13 +88,3 @@ final class OnchainApprovals {
         index.insert(key)
     }
 }
-
-/// The chain an onchain-app tab is pinned to. Shared between the tab and
-/// its `RPCRouter` so every EIP-1193 read, gas estimate and signature
-/// for the app happens on the chain in its origin, whatever the wallet's
-/// global active chain is.
-@MainActor
-final class OnchainChainPin {
-    var chainID: Int?
-    init() {}
-}

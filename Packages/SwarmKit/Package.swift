@@ -42,7 +42,7 @@ let package = Package(
         ),
         .target(
             name: "SwarmKit",
-            dependencies: ["FreedomMobile"],
+            dependencies: ["FreedomMobile", "CoreKit"],
             linkerSettings: [
                 // Ant's libp2p/TLS stack pulls these Apple frameworks.
                 // The combined modulemap also declares them, but list
@@ -84,7 +84,7 @@ let package = Package(
         // a load-time checksum failure by design.
         .target(
             name: "RadicleKit",
-            dependencies: ["FreedomMobile"],
+            dependencies: ["FreedomMobile", "CoreKit"],
             linkerSettings: [
                 .linkedFramework("Security"),
                 .linkedFramework("SystemConfiguration"),

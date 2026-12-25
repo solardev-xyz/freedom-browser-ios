@@ -23,7 +23,7 @@ enum RadicleStorage {
     static func storedRepos(home: String = RadicleNode.defaultHome()) -> [String] {
         let storage = URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent("storage", isDirectory: true)
         let names = (try? FileManager.default.contentsOfDirectory(atPath: storage.path)) ?? []
-        return names.compactMap { RadicleBridge.validateAndNormalizeRid($0) }.sorted()
+        return names.compactMap { RadicleID.repository($0) }.sorted()
     }
 
     /// Bytes on disk under `url` (allocated size), 0 when it's missing.
@@ -50,7 +50,7 @@ enum RadicleStorage {
     /// (`remove_dir_all` of the repository's directory). Call it after
     /// unseeding, so the node doesn't fetch it again.
     static func removeCopy(rid: String, home: String = RadicleNode.defaultHome()) async -> Bool {
-        guard let rid = RadicleBridge.validateAndNormalizeRid(rid) else { return false }
+        guard let rid = RadicleID.repository(rid) else { return false }
         let url = directory(rid: rid, home: home)
         return await Task.detached(priority: .utility) {
             guard FileManager.default.fileExists(atPath: url.path) else { return true }

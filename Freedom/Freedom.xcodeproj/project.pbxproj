@@ -9,9 +9,7 @@
 /* Begin PBXBuildFile section */
 		170726AC2F96CD3900CCFF45 /* SwarmKit in Frameworks */ = {isa = PBXBuildFile; productRef = 170726AB2F96CD3900CCFF45 /* SwarmKit */; };
 		17C0118710000000000000A1 /* Colibri in Frameworks */ = {isa = PBXBuildFile; productRef = 17C0118710000000000000A2 /* Colibri */; };
-		17CFC0872F9EAD0B00A6E66C /* CryptoSwift in Frameworks */ = {isa = PBXBuildFile; productRef = 17CFC0862F9EAD0B00A6E66C /* CryptoSwift */; };
 		17E52F300000000000000003 /* web3.swift in Frameworks */ = {isa = PBXBuildFile; productRef = 17E52F200000000000000002 /* web3.swift */; };
-		17E52F80000000000000000A /* secp256k1 in Frameworks */ = {isa = PBXBuildFile; productRef = 17E52F90000000000000000B /* secp256k1 */; };
 		17E52FA0000000000000000C /* BigInt in Frameworks */ = {isa = PBXBuildFile; productRef = 17E52FB0000000000000000D /* BigInt */; };
 		17F5F0F0000000000000F503 /* IPFSKit in Frameworks */ = {isa = PBXBuildFile; productRef = 17F5F0F0000000000000F502 /* IPFSKit */; };
 		17F5F0F0000000000000F505 /* MyotisKit in Frameworks */ = {isa = PBXBuildFile; productRef = 17F5F0F0000000000000F504 /* MyotisKit */; };
@@ -72,9 +70,7 @@
 				17F5F0F0000000000000F507 /* RadicleKit in Frameworks */,
 				17C0118710000000000000A1 /* Colibri in Frameworks */,
 				17E52F300000000000000003 /* web3.swift in Frameworks */,
-				17E52F80000000000000000A /* secp256k1 in Frameworks */,
 				17E52FA0000000000000000C /* BigInt in Frameworks */,
-				17CFC0872F9EAD0B00A6E66C /* CryptoSwift in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -133,9 +129,7 @@
 				17F5F0F0000000000000F506 /* RadicleKit */,
 				17C0118710000000000000A2 /* Colibri */,
 				17E52F200000000000000002 /* web3.swift */,
-				17E52F90000000000000000B /* secp256k1 */,
 				17E52FB0000000000000000D /* BigInt */,
-				17CFC0862F9EAD0B00A6E66C /* CryptoSwift */,
 			);
 			productName = Freedom;
 			productReference = 1707269C2F96CCE500CCFF45 /* Freedom.app */;
@@ -192,9 +186,7 @@
 				170726AA2F96CD3900CCFF45 /* XCLocalSwiftPackageReference "../Packages/SwarmKit" */,
 				17C0118710000000000000A4 /* XCRemoteSwiftPackageReference "colibri-stateless-swift" */,
 				17E52F100000000000000001 /* XCRemoteSwiftPackageReference "web3" */,
-				17E52F400000000000000004 /* XCRemoteSwiftPackageReference "secp256k1" */,
 				17E52FC0000000000000000E /* XCRemoteSwiftPackageReference "BigInt" */,
-				17CFC0852F9EAD0B00A6E66C /* XCRemoteSwiftPackageReference "CryptoSwift" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 1707269D2F96CCE500CCFF45 /* Products */;
@@ -545,28 +537,12 @@
 				version = 3.2.5;
 			};
 		};
-		17CFC0852F9EAD0B00A6E66C /* XCRemoteSwiftPackageReference "CryptoSwift" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/krzyzanowskim/CryptoSwift";
-			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 1.10.0;
-			};
-		};
 		17E52F100000000000000001 /* XCRemoteSwiftPackageReference "web3" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/argentlabs/web3.swift";
 			requirement = {
 				kind = revision;
 				revision = a7b1b9411186c82feae8be1d7c364bc4c74c2fb0;
-			};
-		};
-		17E52F400000000000000004 /* XCRemoteSwiftPackageReference "secp256k1" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/GigaBitcoin/secp256k1.swift";
-			requirement = {
-				kind = exactVersion;
-				version = 0.19.0;
 			};
 		};
 		17E52FC0000000000000000E /* XCRemoteSwiftPackageReference "BigInt" */ = {
@@ -589,20 +565,10 @@
 			package = 17C0118710000000000000A4 /* XCRemoteSwiftPackageReference "colibri-stateless-swift" */;
 			productName = Colibri;
 		};
-		17CFC0862F9EAD0B00A6E66C /* CryptoSwift */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 17CFC0852F9EAD0B00A6E66C /* XCRemoteSwiftPackageReference "CryptoSwift" */;
-			productName = CryptoSwift;
-		};
 		17E52F200000000000000002 /* web3.swift */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 17E52F100000000000000001 /* XCRemoteSwiftPackageReference "web3" */;
 			productName = web3.swift;
-		};
-		17E52F90000000000000000B /* secp256k1 */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 17E52F400000000000000004 /* XCRemoteSwiftPackageReference "secp256k1" */;
-			productName = secp256k1;
 		};
 		17E52FB0000000000000000D /* BigInt */ = {
 			isa = XCSwiftPackageProductDependency;

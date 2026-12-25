@@ -4,8 +4,8 @@ import web3
 
 @MainActor
 struct SendFlowView: View {
-    @Environment(Vault.self) private var vault
-    @Environment(TransactionService.self) private var txService
+    @Environment(PhoneWallet.self) private var wallet
+    @Environment(Payments.self) private var payments
     @Environment(NameResolver.self) private var nameResolver
     @Environment(WalletBalanceStore.self) private var balances
 
@@ -44,17 +44,8 @@ struct SendFlowView: View {
     private enum QuoteState: Equatable {
         case idle
         case loading
-        case ready(TransactionService.Quote)
+        case ready(PaymentDraft)
         case failed(String)
-
-        static func == (lhs: QuoteState, rhs: QuoteState) -> Bool {
-            switch (lhs, rhs) {
-            case (.idle, .idle), (.loading, .loading): return true
-            case (.failed(let a), .failed(let b)): return a == b
-            case (.ready, .ready): return true
-            default: return false
-            }
-        }
     }
 
     private var validatedAmount: BigUInt? {
@@ -77,16 +68,16 @@ struct SendFlowView: View {
         let recipient: EthereumAddress
         let recipientName: AddressName
         let amount: BigUInt
-        let quote: TransactionService.Quote
+        let draft: PaymentDraft
     }
 
     private var reviewInputs: ReviewInputs? {
         guard let recipient = resolvedRecipient,
               let amount = validatedAmount,
-              case .ready(let quote) = quoteState else { return nil }
+              case .ready(let draft) = quoteState else { return nil }
         return ReviewInputs(
             recipient: recipient, recipientName: resolvedENSName,
-            amount: amount, quote: quote
+            amount: amount, draft: draft
         )
     }
 
@@ -104,7 +95,7 @@ struct SendFlowView: View {
         .onChange(of: amountInput) { _, _ in scheduleQuote() }
         .onChange(of: asset) { _, _ in onAssetChanged() }
         .onChange(of: chain.id) { _, _ in onChainChanged() }
-        .task(id: asset) { await refreshBalance() }
+        .task(id: "\(asset.id) \(wallet.activeAccount?.address ?? "")") { await refreshBalance() }
         // `onChange` doesn't fire for prefilled values.
         .onAppear {
             if !recipientInput.isEmpty, recipientState == .idle { scheduleResolution() }
@@ -217,14 +208,14 @@ struct SendFlowView: View {
     }
 
     /// For native: leave room for the gas fee (estimate not always
-    /// available, so fall back to balance and let prepare/insufficient-
-    /// funds catch it). For ERC-20: gas is paid in native, so the full
+    /// available, so fall back to the balance; the next estimate says that
+    /// it is too much). For ERC-20: gas is paid in native, so the full
     /// token balance is sendable.
     private func fillMax() {
         guard let balance else { return }
         let maxValue: BigUInt
-        if asset.isNative, case .ready(let quote) = quoteState {
-            maxValue = balance > quote.maxFeeWei ? balance - quote.maxFeeWei : 0
+        if asset.isNative, case .ready(let draft) = quoteState {
+            maxValue = balance > draft.maxFee ? balance - draft.maxFee : 0
         } else {
             maxValue = balance
         }
@@ -244,9 +235,9 @@ struct SendFlowView: View {
                     Text("Estimating…").foregroundStyle(.secondary)
                 }
             }
-        case .ready(let quote):
+        case .ready(let draft):
             Section("Estimated fee") {
-                Text(BalanceFormatter.format(wei: quote.maxFeeWei, symbol: chain.nativeSymbol))
+                Text(BalanceFormatter.format(wei: draft.maxFee, symbol: chain.nativeSymbol))
                     .font(.system(.body, design: .monospaced))
             }
         case .failed(let message):
@@ -267,9 +258,8 @@ struct SendFlowView: View {
                         recipient: inputs.recipient,
                         recipientName: inputs.recipientName,
                         amount: inputs.amount,
-                        quote: inputs.quote,
-                        chain: chain,
-                        token: asset
+                        draft: inputs.draft,
+                        chain: chain
                     )
                 }
             } else {
@@ -396,37 +386,31 @@ struct SendFlowView: View {
     }
 
     private func refreshQuote(recipient: EthereumAddress, amount: BigUInt) async {
-        guard let fromHex = try? vault.signingKey(at: vault.activeWalletPath).ethereumAddress else {
-            quoteState = .failed("Wallet locked — reopen to retry.")
-            return
+        guard let account = wallet.activeAccount else {
+            return quoteState = .failed("Your wallet can't be read right now.")
         }
-        let chainID = chain.id
-        let txParams: (to: EthereumAddress, value: BigUInt, data: Data)
+        // An estimate belongs to the chain it was made on; a switch meanwhile
+        // must not surface it under the new chain.
+        let chain = chain, asset = asset
+        var isStale: Bool { Task.isCancelled || self.chain.id != chain.id || self.asset != asset }
         do {
-            txParams = try TransactionService.buildSend(token: asset, recipient: recipient, amount: amount)
+            let draft = try await payments.draft(amount, of: asset, to: recipient, from: account)
+            let native = TokenRegistry.native(for: chain)
+            let held = await balances.refresh(holder: account.address, chain: chain)?[native]
+            if isStale { return }
+            // Unknown isn't too little: the network says so then.
+            quoteState = if let held, held < draft.value + draft.maxFee { tooLittle } else { .ready(draft) }
+        } catch let failure as ChainFailure where failure.isInsufficientFunds {
+            if !isStale { quoteState = tooLittle }
+        } catch let failure as ChainFailure where failure.code == 3 {
+            if !isStale { quoteState = .failed("The network wouldn't take this payment. Check the amount and the recipient.") }
         } catch {
-            quoteState = .failed("Couldn't encode token transfer.")
-            return
+            if !isStale { quoteState = .failed("Couldn't estimate fee. Check connection.") }
         }
-        do {
-            let newQuote = try await txService.prepare(
-                from: EthereumAddress(fromHex),
-                to: txParams.to,
-                valueWei: txParams.value,
-                data: txParams.data,
-                on: chain
-            )
-            // A gas estimate belongs to the chain it was made on; a switch
-            // mid-estimate must not surface it under the new chain.
-            if Task.isCancelled || chain.id != chainID { return }
-            quoteState = .ready(newQuote)
-        } catch TransactionService.Error.insufficientBalance {
-            if Task.isCancelled || chain.id != chainID { return }
-            quoteState = .failed("Not enough \(chain.nativeSymbol) to cover the amount plus the network fee.")
-        } catch {
-            if Task.isCancelled || chain.id != chainID { return }
-            quoteState = .failed("Couldn't estimate fee. Check connection.")
-        }
+    }
+
+    private var tooLittle: QuoteState {
+        .failed("Not enough \(chain.nativeSymbol) to cover the amount plus the network fee.")
     }
 
     /// Decimals may differ between the old and new asset, so a "10.5"
@@ -443,7 +427,7 @@ struct SendFlowView: View {
 
     /// The cached balance shows at once; the store refreshes it silently.
     private func refreshBalance() async {
-        guard let derived = try? vault.signingKey(at: vault.activeWalletPath).ethereumAddress else {
+        guard let derived = wallet.activeAccount?.address else {
             balance = nil
             return
         }

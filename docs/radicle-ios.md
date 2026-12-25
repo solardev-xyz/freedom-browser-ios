@@ -17,7 +17,7 @@ serve those refs.
 | Embedded node facade | `solardev-xyz/libradicle` (`uniffi/` crate) | 31 sync JSON-string functions mirroring the desktop napi addon |
 | Merged staticlib | `solardev-xyz/freedom-mobile-ffi` branch `radicle`, release v0.9.0 | 4th member behind default-on `radicle` feature; Android excludes it |
 | Swift kit | `Packages/SwarmKit` → `RadicleKit` | `Generated/libradicle_uniffi.swift` is bindgen output — regenerate on every framework bump |
-| Provider (writes) | `Freedom/Radicle/Bridge/` | `window.radicle`, 14 methods, 3 consent tiers — desktop `docs/radicle-provider-api.md` v0.2, payload-identical |
+| Provider (writes) | `Freedom/Core/Radicle/`, `Freedom/Core/Pages/PageBridge.swift` | `window.radicle`, 14 methods; every write is shown before it is published. The permissions are freedom-core's ([freedom-core-migration.md § 15](freedom-core-migration.md#15-what-was-built)) |
 | Reads | `Freedom/Radicle/RadSchemeHandler.swift` | `fetch('rad:<rid>/…')`, port of desktop `radicle-api-protocol.js` `serveRepoApi` — **provider and scheme handler must ship together** (canopy infers both from `isFreedomBrowser`) |
 | Node UI | node-menu row + `RadicleNodeSheet` | identity, peers, seeded repos, seed-by-RID |
 
@@ -26,9 +26,11 @@ heartwood → libradicle (re-pin rev ×3 Cargo.tomls) → freedom-mobile-ffi →
 rebuild xcframework (`scripts/build-xcframework.sh`) → copy regenerated
 Swift into `RadicleKit/Generated/` → new release + Package.swift checksum.
 
-## Identity (2026-10-03)
+## Identity
 
-The node's key is derived from the wallet's recovery phrase at SLIP-0010 `m/44'/73404'/0'/0'/0'` (`RadicleIdentityKey`, desktop `PATHS.RADICLE`), so the same phrase gives the same DID on desktop and iOS. The 32-byte secret is kept in the Keychain (`RadicleIdentityStore`, device-only) because the node boots at launch while the vault is locked, and handed to libradicle v0.8.0's `start_with_key` in memory — no key file is written. `RadicleIdentityCoordinator.checkAndHeal` runs on vault and node state changes: a created/imported phrase stores the key and restarts the node under it; a wiped vault deletes it and restarts the node on its own generated key. The switch is silent (pre-release). Golden vectors in `docs/ipfs-identity-golden-vectors.md` (`RadicleIdentityKeyTests`).
+freedom-core derives the node's key from the wallet's recovery phrase at SLIP-0010 `m/44'/73404'/0'/0'/0'`, as on desktop, so the same phrase gives the same DID on both. It keeps the key, and starts the node with it (`freedom_core_start_radicle`), also while the wallet is locked. Swift never sees it. Without a wallet the node has a key of its own.
+
+An identity that the app before the engine kept, and that isn't the wallet's, stays until the user agrees to the wallet's (`WalletNodes.useWalletForRadicle`).
 
 ## Hard-won integration constraints (do not regress)
 
@@ -82,11 +84,6 @@ independents-first seed book, 6-way concurrent dials, readiness target
 4, device-local promotion from node.db history. On-device result: 0→11
 peers in seconds (previously ~10 minutes to 1). connect_seeds now
 returns per-seed failure diagnostics for future debugging.
-
-**5. Revocation UI.** Radicle grants can only be dropped by the dApp
-itself (`radicle_disconnect`); no chrome-side "manage connected sites"
-surface yet. The disconnect event plumbing already exists
-(`.radiclePermissionRevoked`).
 
 **Deliberate v1 exclusions** (parity with the desktop spec): no repo
 creation / `importRepo` on the phone (needs in-process `git push` — same

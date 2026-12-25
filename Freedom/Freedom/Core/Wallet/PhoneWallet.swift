@@ -104,6 +104,9 @@ final class PhoneWallet: CoreListener {
 
     private func readAgain() { Task { try? await read() } }
 
+    /// Whether there is anything a key could ask the user for.
+    var hasPasscode: Bool { owner.hasPasscode }
+
     /// Asks for all there is to show. Whoever comes meanwhile waits for one
     /// that begins after this.
     func read() async throws {
@@ -180,6 +183,14 @@ final class PhoneWallet: CoreListener {
         try await make("vault.create", Making(words: 24, policy: policy, copy: withCopy))
     }
 
+    /// The main account's address under a phrase. Nothing of it is kept.
+    func address(ofPhrase phrase: String) async throws -> String {
+        let seen: Seen = try await runtime.ask(
+            "keys.preview_import", Seeing(mnemonic_b64: Data(phrase.utf8).base64EncodedString()), deadline: .immediate
+        )
+        return seen.address
+    }
+
     func restore(phrase: String, withCopy: Bool) async throws -> Made {
         try await make("vault.import", Making(
             mnemonic_b64: Data(phrase.utf8).base64EncodedString(), policy: policy, copy: withCopy
@@ -206,10 +217,13 @@ final class PhoneWallet: CoreListener {
     }
 
     /// The wallet of the app before the engine. See `OldAppImport`.
-    func takeOver(_ old: OldWallet, withCopy: Bool) async throws -> Made {
+    /// `recovers`: it is the one here, after `hasLostItsKey`.
+    func takeOver(_ old: OldWallet, withCopy: Bool, recovers: Bool = false) async throws -> Made {
         // One that is in the iCloud Keychain is guarded there too.
         let policy = old.place == .icloud ? "user_presence" : policy
-        return try await make("vault.import", Making(from_old: old, policy: policy, copy: withCopy))
+        return try await make(recovers ? "vault.recover" : "vault.import", Making(
+            fingerprint: recovers ? fingerprint : nil, from_old: old, policy: policy, copy: withCopy
+        ))
     }
 
     private func make(_ method: String, _ making: Making) async throws -> Made {
@@ -264,12 +278,22 @@ final class PhoneWallet: CoreListener {
 
     struct Copies {
         var copies: [WalletCopy] = []
+        /// What the app before the engine left in the Keychain. iCloud may
+        /// bring it at any time. Until the import is done it is that one's.
+        var old: [OldWallet] = []
         /// How many there are that this version can't read.
         var unread = 0
+
+        /// Those of the old ones that aren't among the copies too.
+        var onlyOld: [OldWallet] { old.filter { old in !copies.contains { $0.address == old.address } } }
     }
 
     func copies() async throws -> Copies {
         var found = Copies()
+        if try await runtime.run().oldApp == .done {
+            let left: OldOnes = try await runtime.ask("old_wallet.list")
+            (found.old, found.unread) = (left.wallets, left.failed.count)
+        }
         var after: Listed.Last?
         repeat {
             let page: Listed = try await runtime.ask("wallet_copy.list", After(after: after))
@@ -291,6 +315,13 @@ final class PhoneWallet: CoreListener {
     func delete(_ copy: WalletCopy) async throws {
         if owner.hasPasscode { try await owner.confirm("Delete the backup") }
         let _: Done = try await runtime.ask("wallet_copy.delete", CopyName(copy, address: copy.address))
+    }
+
+    /// One in the iCloud Keychain is the wallet of each phone that still has
+    /// the app before the engine.
+    func delete(_ old: OldWallet) async throws {
+        if owner.hasPasscode { try await owner.confirm("Delete the old wallet") }
+        let _: CoreSession.Nothing = try await runtime.ask("old_wallet.delete", old)
     }
 
     // MARK: - Accounts
@@ -411,6 +442,8 @@ nonisolated private struct Opened: Decodable {
     let durable: Bool?
 }
 
+nonisolated private struct Seeing: Encodable { let mnemonic_b64: String }
+nonisolated private struct Seen: Decodable { let address: String }
 nonisolated private struct Done: Decodable { let durable: Bool? }
 
 nonisolated private struct Making: Encodable {
@@ -451,6 +484,11 @@ nonisolated private struct Listed: Decodable {
     let copies: [WalletCopy]
     let failed: [Failed]
     let next: Last?
+}
+
+nonisolated private struct OldOnes: Decodable {
+    let wallets: [OldWallet]
+    let failed: [Listed.Failed]
 }
 
 nonisolated private struct After: Encodable { let after: Listed.Last? }

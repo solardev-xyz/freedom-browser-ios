@@ -45,13 +45,13 @@ final class RadSchemeHandler: NSObject, WKURLSchemeHandler {
         "Access-Control-Max-Age": "600",
     ]
 
-    private let services: RadicleServices
+    private let repositories: RadicleRepositories
     /// Live scheme tasks; `stop(_:)` removes, and every response checks
     /// membership first — WebKit hard-crashes on replies to a stopped task.
     private var liveTasks: Set<ObjectIdentifier> = []
 
-    init(services: RadicleServices) {
-        self.services = services
+    init(_ repositories: RadicleRepositories) {
+        self.repositories = repositories
         super.init()
     }
 
@@ -174,8 +174,8 @@ final class RadSchemeHandler: NSObject, WKURLSchemeHandler {
     // MARK: - Serving
 
     private func serve(urlString: String) async -> (Int, Any) {
-        if let reason = services.nodeFailureReason() {
-            if reason == RadicleBridge.ErrorPayload.Reason.integrationDisabled {
+        if let reason = repositories.whyNot() {
+            if reason == "integration-disabled" {
                 return (403, ["error": "Radicle integration is disabled"])
             }
             return (503, ["error": "Radicle node is not ready"])
@@ -186,7 +186,7 @@ final class RadSchemeHandler: NSObject, WKURLSchemeHandler {
 
         // Public-repo gate: this surface is unconsented, so private
         // repos are invisible through it (desktop parity).
-        let infoResult = await call(services.node.repoInfoJSON(rid: parsed.rid))
+        let infoResult = await call(repositories.node.repoInfoJSON(rid: parsed.rid))
         guard case .ok(let info) = infoResult else {
             return infoResult.errorResponse
         }
@@ -197,7 +197,7 @@ final class RadSchemeHandler: NSObject, WKURLSchemeHandler {
 
         let section = parsed.segments.first
         let revision = parsed.segments.count > 1 ? parsed.segments[1] : nil
-        let node = services.node
+        let node = repositories.node
         let rid = parsed.rid
 
         switch section {
@@ -281,7 +281,7 @@ final class RadSchemeHandler: NSObject, WKURLSchemeHandler {
     private func buildRepoMeta(rid: String, info: Any) async -> (Int, Any) {
         let flat = info as? [String: Any] ?? [:]
         var seeding = 0
-        if case .ok(let seedersObj) = await call(services.node.seedersJSON(rid: rid)),
+        if case .ok(let seedersObj) = await call(repositories.node.seedersJSON(rid: rid)),
            let count = (seedersObj as? [String: Any])?["seeding"] as? Int {
             seeding = count
         }
@@ -315,14 +315,14 @@ final class RadSchemeHandler: NSObject, WKURLSchemeHandler {
     /// First readme blob at the repository root for the revision, shaped
     /// like a blob response plus `path`; 404 when none exists.
     private func readme(rid: String, revision: String) async -> (Int, Any) {
-        let treeResult = await call(services.node.treeAtJSON(rid: rid, revision: revision, path: ""))
+        let treeResult = await call(repositories.node.treeAtJSON(rid: rid, revision: revision, path: ""))
         guard case .ok(let tree) = treeResult else { return treeResult.errorResponse }
         let entries = (tree as? [String: Any])?["entries"] as? [[String: Any]] ?? []
         let blobNames = Set(entries.filter { $0["kind"] as? String == "blob" }
             .compactMap { $0["name"] as? String })
         for candidate in Self.readmeCandidates where blobNames.contains(candidate) {
             let blobResult = await call(
-                services.node.blobAtJSON(rid: rid, revision: revision, path: candidate)
+                repositories.node.blobAtJSON(rid: rid, revision: revision, path: candidate)
             )
             guard case .ok(let blob) = blobResult else { return blobResult.errorResponse }
             var shaped = blob as? [String: Any] ?? [:]

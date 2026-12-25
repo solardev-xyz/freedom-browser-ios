@@ -1,14 +1,13 @@
 import SwiftUI
 
-/// Reads via the store's observable `entries` array so a `record()`
-/// from the bridge propagates to a visible list without manual refresh.
+/// What was uploaded, by sites and by the user.
 @MainActor
 struct SwarmPublishHistoryView: View {
-    @Environment(SwarmPublishHistoryStore.self) private var store
+    @Environment(SwarmPublisher.self) private var publisher
     @State private var showClearConfirmation = false
 
     var body: some View {
-        let entries = store.entries
+        let entries = publisher.history
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 if entries.isEmpty {
@@ -39,11 +38,12 @@ struct SwarmPublishHistoryView: View {
         ) {
             // Destructive — deleting the record won't unpin the data
             // from Swarm, but the user loses their local pointer to it.
-            Button("Clear all", role: .destructive) { store.clearAll() }
+            Button("Clear all", role: .destructive) { Task { try? await publisher.forgetAll() } }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Removes the local list. Data already published to Swarm stays on the network.")
         }
+        .task { await publisher.watch() }
     }
 
     private var emptyState: some View {
@@ -60,7 +60,7 @@ struct SwarmPublishHistoryView: View {
         .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
-    private func list(_ entries: [SwarmPublishHistoryRecord]) -> some View {
+    private func list(_ entries: [SwarmPublished]) -> some View {
         VStack(spacing: 12) {
             ForEach(entries) { entry in
                 NavigationLink {
@@ -76,7 +76,7 @@ struct SwarmPublishHistoryView: View {
 
 @MainActor
 struct SwarmPublishHistoryCard: View {
-    let entry: SwarmPublishHistoryRecord
+    let entry: SwarmPublished
 
     var body: some View {
         HStack {
@@ -88,9 +88,11 @@ struct SwarmPublishHistoryCard: View {
                     .font(.callout).fontWeight(.medium)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text(SwarmPublishHistoryFormatting.relativeTime(entry.startedAt))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if let started = entry.started {
+                    Text(SwarmPublishHistoryFormatting.relativeTime(started))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             Spacer()
             SwarmPublishHistoryStatusBadge(status: entry.status)

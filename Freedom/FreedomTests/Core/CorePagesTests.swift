@@ -67,7 +67,7 @@ final class CorePagesTests: XCTestCase {
 
         try await wallet.addAccount(named: "Savings")
         tab.asked = { prompt in
-            XCTAssertEqual(prompt.site, .page(OriginIdentity.from(string: "https://app.example")!))
+            XCTAssertEqual(prompt.site, .page(OriginIdentity(key: "https://app.example", scheme: .https)))
             guard case .connect(let view) = prompt.kind else { return XCTFail("\(prompt.kind)") }
             XCTAssertEqual(view.accounts.map(\.name), ["Main Wallet", "Savings"])
             XCTAssertEqual(view.accounts.map(\.address), [TestPhrase.address, TestPhrase.second])

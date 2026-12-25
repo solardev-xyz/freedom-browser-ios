@@ -1,10 +1,48 @@
 import SwiftUI
 import UIKit
 
-/// Displays the 24-word mnemonic in a numbered grid. Reached only via
-/// `Vault.revealMnemonic()` which forces a fresh biometric prompt — we
-/// don't cache the words on Vault, so landing here means the user just
-/// re-authenticated explicitly for this view.
+/// The recovery phrase on its way to the screen that shows it. iOS asks for
+/// a face each time.
+@MainActor
+@Observable
+final class PhraseReveal {
+    fileprivate(set) var words: [String]?
+    private(set) var failure: String?
+
+    func show(_ wallet: PhoneWallet) async {
+        failure = nil
+        do {
+            words = try await wallet.phrase()
+            if let main = wallet.accounts.first { PhraseReminder.settle(main.address) }
+        } catch {
+            failure = WalletFailure.text(error)
+        }
+    }
+}
+
+extension View {
+    func revealsPhrase(_ reveal: PhraseReveal) -> some View {
+        navigationDestination(item: Binding(get: { reveal.words }, set: { reveal.words = $0 })) {
+            RecoveryPhraseView(words: $0)
+        }
+    }
+}
+
+/// Whether the user still has to hear once that the phrase is worth writing
+/// down. A wallet is known by its main account's address.
+enum PhraseReminder {
+    static let key = "phraseReminderSettledFor"
+
+    static func settle(_ address: String) {
+        UserDefaults.standard.set(address.lowercased(), forKey: key)
+    }
+
+    static func isDue(for address: String, settled: String) -> Bool { settled != address.lowercased() }
+}
+
+/// Displays the recovery phrase in a numbered grid. Reached only via
+/// `PhraseReveal`, so landing here means that the user has just shown who
+/// they are.
 @MainActor
 struct RecoveryPhraseView: View {
     let words: [String]
@@ -60,7 +98,7 @@ struct RecoveryPhraseView: View {
 
     private var warning: some View {
         Label {
-            Text("Anyone with these 24 words can access your wallet. Don't share them. Don't photograph them. Write them down offline.")
+            Text("Anyone with these \(words.count) words can access your wallet. Don't share them. Don't photograph them. Write them down offline.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

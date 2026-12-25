@@ -33,12 +33,23 @@ final class PhoneWalletTests: XCTestCase {
         return CoreProfile(root: folder, swarmFolder: folder.appending(path: "swarm"), hasOldApp: hasOldApp)
     }
 
-    /// The wallet over a real engine on `profile`.
+    /// The wallet over a real engine on `profile`. The one before has to be
+    /// `end`ed.
     private func wallet(_ profile: CoreProfile, _ owner: Owner) -> (wallet: PhoneWallet, runtime: CoreRuntime) {
+        let door = EngineDoor()
         let runtime = CoreRuntime { _, events in
-            try await CoreSession.open(profile, appVersion: "test", handlers: [:], events: events)
+            try door.check()
+            return try await CoreSession.open(profile, appVersion: "test", handlers: [:], events: events)
         }
+        self.door = door
         return (PhoneWallet(runtime: runtime, owner: owner), runtime)
+    }
+
+    private var door = EngineDoor()
+
+    private func end(_ runtime: CoreRuntime) async {
+        let end = await door.shut(runtime)
+        XCTAssertEqual(end, .closed)
     }
 
     /// Made with a copy, opened in a later run, deleted, made anew out of
@@ -52,6 +63,9 @@ final class PhoneWalletTests: XCTestCase {
         XCTAssertEqual(wallet.state, .unknown)
         try await wallet.read()
         XCTAssertEqual(wallet.state, .none)
+        // A copy of it that someone has made by hand would be this one's.
+        for copy in try await wallet.copies().copies where copy.address == Self.address { try await wallet.delete(copy) }
+        let confirmed = owner.confirmed.count
         let made = try await wallet.restore(phrase: Self.phrase, withCopy: true)
         XCTAssertEqual(made.address, Self.address)
         let copy = try XCTUnwrap(made.copy)
@@ -89,7 +103,7 @@ final class PhoneWalletTests: XCTestCase {
         await wallet.lock()
         XCTAssertEqual(wallet.state, .locked)
         XCTAssertEqual(wallet.accounts.map(\.address), [Self.address], "it shows while the wallet is locked")
-        await session.close()
+        await end(runtime)
 
         (wallet, runtime) = self.wallet(profile, owner)
         try await wallet.read()
@@ -130,10 +144,11 @@ final class PhoneWalletTests: XCTestCase {
         XCTAssertEqual(copies.new().count, 1)
         try await wallet.delete()
         try await isGone(keys)
-        let end = await session.close()
-        XCTAssertEqual(end, .closed)
+        await end(runtime)
         // The app confirms by itself what no key of the wallet's guards.
-        XCTAssertEqual(owner.confirmed, owner.hasPasscode ? ["Restore your wallet", "Delete the backup"] : [])
+        XCTAssertEqual(
+            Array(owner.confirmed.dropFirst(confirmed)), owner.hasPasscode ? ["Restore your wallet", "Delete the backup"] : []
+        )
     }
 
     /// The list as the user arranges it.
@@ -167,7 +182,7 @@ final class PhoneWalletTests: XCTestCase {
         XCTAssertEqual(wallet.accounts.last?.index, 4)
         XCTAssertEqual(wallet.accounts.first?.name, "Everyday")
         try await wallet.delete()
-        try await runtime.run().session.close()
+        await end(runtime)
     }
 
     /// iOS lets the app go on after a long while: the wallet is locked.
@@ -184,7 +199,7 @@ final class PhoneWalletTests: XCTestCase {
         XCTAssertEqual(wallet.state, .locked)
         runtime.returned()
         try await wallet.delete()
-        try await runtime.run().session.close()
+        await end(runtime)
     }
 
     private func ask(_ core: CoreSession, _ method: String, _ params: [String: JSONValue] = [:]) async throws -> JSONValue {

@@ -34,6 +34,18 @@ final class PairedBrowser: PageHost {
 
     var isActive: Bool { status == .connecting || status == .connected }
 
+    /// The `openlv://` link in what the user scanned or pasted, or in a link
+    /// that opened the app: it can be the link itself, or sit behind the `#`
+    /// of the page the code leads to.
+    static func link(in text: String) -> String? {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.lowercased().hasPrefix("openlv://") { return text }
+        guard let hash = text.firstIndex(of: "#") else { return nil }
+        let fragment = String(text[text.index(after: hash)...])
+        let link = fragment.removingPercentEncoding ?? fragment
+        return link.lowercased().hasPrefix("openlv://") ? link : nil
+    }
+
     /// The computer makes a code for each thing it wants, so the last one
     /// scanned is the one that counts.
     func start(uri: String) async throws {

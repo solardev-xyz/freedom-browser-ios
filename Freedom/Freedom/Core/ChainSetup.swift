@@ -17,6 +17,9 @@ nonisolated struct ChainSetup: Equatable, Sendable {
     /// The light client serves it, and the user lets it.
     let hasLightClient: Bool
 
+    /// Whether there is anyone to ask about it.
+    var hasSource: Bool { hasLightClient || prover != nil || !servers.isEmpty }
+
     @MainActor
     static func all(in chains: ChainStore, _ settings: SettingsStore) -> [ChainSetup] {
         chains.allChains().map { chain in

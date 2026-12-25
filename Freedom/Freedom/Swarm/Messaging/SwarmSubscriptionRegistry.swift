@@ -21,13 +21,12 @@ import Foundation
 ///   lurker-pool exhaustion arrives from the socket as
 ///   `nodeSubscriptionLimit` and maps to a retryable 4900.
 /// - **Teardown**: per-owner (the page's document went away), per-origin
-///   (connection or messaging grant revoked — observed here so revocation
-///   works even with no bridge alive), and per-subscription
+///   (connection or messaging grant revoked), and per-subscription
 ///   (`swarm_unsubscribe`).
 /// - **No payload dedup**: the SWIP forbids suppressing a message because
 ///   its payload equals an earlier one's (a second "ok" is a message).
 ///
-/// One instance per app session, injected via `SwarmServices`.
+/// One instance per app session.
 @MainActor
 final class SwarmSubscriptionRegistry {
     typealias Connect = @MainActor (_ kind: String, _ key: String, _ history: Bool) -> any SwarmSubscriptionHandle
@@ -87,26 +86,15 @@ final class SwarmSubscriptionRegistry {
     private let maxSubscriptionsPerOrigin: Int
     private var subscriptions: [String: Subscription] = [:]
     private var pipelines: [String: Pipeline] = [:]
-    private var observers: [any NSObjectProtocol] = []
 
     init(
         connect: @escaping Connect = { kind, key, history in
             SwarmSubscriptionSocket(kind: kind, key: key, history: history)
         },
-        maxSubscriptionsPerOrigin: Int = SwarmCapabilities.Limits.defaults.maxSubscriptions
+        maxSubscriptionsPerOrigin: Int = 32
     ) {
         self.connect = connect
         self.maxSubscriptionsPerOrigin = maxSubscriptionsPerOrigin
-        // SWIP §"Revocation": on disconnect, or when only the messaging
-        // grant is revoked, the origin's subscriptions go.
-        for name in [Notification.Name.swarmPermissionRevoked, .swarmMessagingRevoked] {
-            observers.append(NotificationCenter.default.addObserver(
-                forName: name, object: nil, queue: .main
-            ) { [weak self] notification in
-                guard let origin = notification.userInfo?["origin"] as? String else { return }
-                MainActor.assumeIsolated { self?.cancelByOrigin(origin) }
-            })
-        }
     }
 
     /// Opens (or joins) the pipeline for `(kind, key)` and registers a
