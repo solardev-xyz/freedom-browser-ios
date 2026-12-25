@@ -168,7 +168,9 @@ final class WalletNodes: CoreListener {
             isHeld = false
             settle()
         }
-        return try await body()
+        let result = try await body()
+        forgetAgreements()
+        return result
     }
 
     // MARK: - What the user decides
@@ -198,23 +200,30 @@ final class WalletNodes: CoreListener {
         settle()
     }
 
+    /// Without a wallet the node may get something again, after the user said
+    /// that what it had can be out of reach.
+    private func forgetAgreements() { defaults.removeObject(forKey: Self.agreed) }
+
     // MARK: - How
 
     private func settleOnce() async {
         let isSwarmOn = settings.swarmNodeEnabled && !isHeld, isRadicleOn = settings.radicleNodeEnabled && !isHeld
         if !isSwarmOn {
-            (swarmWait, ownSwarm, swarmAddress) = (nil, nil, nil)
+            (swarmWait, swarmAddress) = (nil, nil)
+            stopLooking()
             await swarm.stop()
         }
         if !isRadicleOn {
             (radicleWait, oldRadicle, isRadicleTheWallets) = (nil, nil, false)
             await radicle.shutdown()
         }
-        guard isSwarmOn || isRadicleOn else { return }
+        // Also with both off: that the wallet is gone may not have been heard.
+        guard isSwarmOn || isRadicleOn || defaults.object(forKey: Self.agreed) != nil else { return }
         defer { if swarmWait == .later || radicleWait == .later { tryAgain() } }
         do {
             let session = try await runtime.run().session
             let who: Identities = try await runtime.ask("nodes.identities")
+            if who.swarm.from == .own { forgetAgreements() }
             async let swarm: Void = isSwarmOn ? settle(who.swarm, session) : ()
             async let radicle: Void = isRadicleOn ? settle(who.radicle, session) : ()
             _ = await (swarm, radicle)
@@ -222,6 +231,8 @@ final class WalletNodes: CoreListener {
             log.error("nobody says whose the nodes are: \(error.localizedDescription, privacy: .public)")
             if isSwarmOn, swarm.status != .running { swarmWait = .later }
             if isRadicleOn, radicle.status != .running { radicleWait = .later }
+            // One that runs may have to be another's by now.
+            tryAgain()
         }
     }
 
@@ -259,25 +270,32 @@ final class WalletNodes: CoreListener {
             isSwarmSwitching = false
             swarmStart = start
             swarmWait = Self.wait(after: start)
-            guard start.runs else { return ownSwarm = nil }
+            guard start.runs else { return stopLooking() }
         }
         swarmWait = nil
         let isWallets = who.address?.isSame(as: swarm.walletAddress) == true
         swarmAddress = isWallets ? swarm.walletAddress : nil
-        if isAsked, !isWallets, let wallet = who.address { lookInto(wallet) } else { ownSwarm = nil }
+        if isAsked, !isWallets, let wallet = who.address { lookInto(wallet) } else { stopLooking() }
     }
 
-    @ObservationIgnored private var looking: Task<Void, Never>?
+    @ObservationIgnored private var looking: (wallet: String, task: Task<Void, Never>)?
+
+    private func stopLooking() {
+        looking?.task.cancel()
+        (looking, ownSwarm) = (nil, nil)
+    }
 
     /// Whether the node has anything that the wallet's wouldn't. If it has
     /// nothing, nobody needs to be asked.
     private func lookInto(_ wallet: String) {
-        guard looking == nil, ownSwarm?.wallet != wallet || ownSwarm?.holdings == nil else { return }
-        looking = Task { [weak self, patience, look] in
-            defer { self?.looking = nil }
+        guard looking?.wallet != wallet, ownSwarm?.wallet != wallet || ownSwarm?.holdings == nil else { return }
+        stopLooking()
+        looking = (wallet, Task { [weak self, patience, look] in
+            // Whoever stops it has let go of it.
+            defer { if !Task.isCancelled { self?.looking = nil } }
             for turn in 1... {
                 let holdings = await look()
-                guard let self, let own = ownAddress(beside: wallet) else { return }
+                guard !Task.isCancelled, let self, let own = ownAddress(beside: wallet) else { return }
                 if let holdings, holdings.isNothing { return agree(to: wallet) }
                 // A node that has just started can't tell for a while.
                 if holdings != nil || turn >= 20 {
@@ -286,7 +304,7 @@ final class WalletNodes: CoreListener {
                 if holdings != nil { return }
                 try? await Task.sleep(for: turn < 20 ? patience : patience * 10)
             }
-        }
+        })
     }
 
     /// The node's own address, while it still runs under it.

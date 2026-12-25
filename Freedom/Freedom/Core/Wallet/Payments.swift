@@ -92,7 +92,8 @@ final class Payments: CoreListener {
         ]])).value()
         guard let limit = Hex.bigUInt(gas), limit > 0 else { throw ChainFailure.unreadable }
         return PaymentDraft(
-            account: account, chainID: token.chainID, to: to.toChecksumAddress(), value: value, data: data,
+            account: account, recipient: recipient.toChecksumAddress(), amount: amount,
+            chainID: token.chainID, to: to.toChecksumAddress(), value: value, data: data,
             // What it takes can grow until it is in a block.
             gasLimit: limit * 120 / 100, fees: try await fees, token: token
         )
@@ -113,8 +114,8 @@ final class Payments: CoreListener {
     }
 
     /// The user has agreed to it. Throws `UnusualFee` where they have to
-    /// agree to the fee by itself, and a `PaymentFailure` if it didn't go
-    /// out.
+    /// agree to the fee by itself, a `PaymentFailure` if it didn't go out, and
+    /// `PaymentLost` if nobody can say.
     func send(_ draft: PaymentDraft, feeIsAgreed: Bool) async throws -> SentPayment {
         if wallet.state != .unlocked { try await wallet.unlock() }
         let issued = try await confirm(draft, feeIsAgreed: feeIsAgreed)
@@ -193,10 +194,11 @@ final class Payments: CoreListener {
             answer = .success(try await Task { [runtime] in
                 try await runtime.ask(method, params, as: caller, deadline: .send)
             }.value)
-        } catch let error as CoreError {
+        } catch let error as CoreError where error.code != CoreError.stateUnknown {
             answer = .failure(PaymentFailure(error) ?? error)
         } catch {
-            answer = .failure(error)
+            // It had the user's yes, and didn't get to say what it did with it.
+            answer = .failure(PaymentLost())
         }
         try? await read()
         return try answer.get()

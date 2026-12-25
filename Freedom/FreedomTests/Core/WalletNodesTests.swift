@@ -135,6 +135,11 @@ final class WalletNodesTests: XCTestCase {
         (swarm.wallets, radicle.next) = (Self.wallet.lowercased(), "did:key:wallet")
     }
 
+    private func hasNoWallet() {
+        (engine.swarm, engine.radicle) = (#"{"from":"own"}"#, #"{"from":"own"}"#)
+        (swarm.wallets, radicle.next) = (nil, "did:key:own")
+    }
+
     /// Ant's folder has an identity that isn't the wallet's.
     private func hasOwnSwarm() throws {
         try Data("{}".utf8).write(to: folder.appending(path: "identity.json"))
@@ -176,8 +181,7 @@ final class WalletNodesTests: XCTestCase {
             XCTAssertEqual([swarm.status == .stopped, radicle.status == .stopped], [true, true])
             await nodes.settled()
             XCTAssertEqual(swarm.status, .stopped, "nor does it start meanwhile")
-            (engine.swarm, engine.radicle) = (#"{"from":"own"}"#, #"{"from":"own"}"#)
-            (swarm.wallets, radicle.next) = (nil, "did:key:own")
+            hasNoWallet()
             return true
         }
         XCTAssertTrue(deleted)
@@ -214,6 +218,18 @@ final class WalletNodesTests: XCTestCase {
         swarm.refusal = nil
         try await until("it runs") { nodes.swarmAddress != nil }
         XCTAssertNil(nodes.swarmWait)
+    }
+
+    /// It can't say for a moment, just when the wallet comes.
+    func testLaterWhileTheyRun() async throws {
+        await nodes.settled()
+        hasWallet()
+        engine.fails = true
+        await nodes.settled()
+        XCTAssertEqual([nodes.swarmWait, nodes.radicleWait], [nil, nil], "they run")
+        XCTAssertEqual(swarm.walletAddress, Self.own)
+        engine.fails = false
+        try await until("they are the wallet's") { nodes.swarmAddress != nil && nodes.isRadicleTheWallets }
     }
 
     func testTheSwitches() async {
@@ -277,6 +293,75 @@ final class WalletNodesTests: XCTestCase {
         try await until("it is the wallet's") { nodes.swarmAddress != nil }
         XCTAssertEqual(swarm.log, ["own", "stop", "wallet"])
         XCTAssertNil(nodes.ownSwarm)
+    }
+
+    /// The same wallet comes back, and the node got something in between.
+    func testWhatItGetsWithoutAWalletIsAskedAbout() async throws {
+        try hasOwnSwarm()
+        hasWallet()
+        holdings.now = WalletNodes.Holdings()
+        await nodes.settled()
+        try await until("it is the wallet's") { nodes.swarmAddress != nil }
+        hasNoWallet()
+        await nodes.settled()
+        XCTAssertEqual(swarm.walletAddress, Self.own)
+        holdings.now = WalletNodes.Holdings(xdai: 5, xbzz: 0, hasChequebook: false, batches: 1)
+        hasWallet()
+        await nodes.settled()
+        try await until("the user is asked") { nodes.ownSwarm != nil }
+        XCTAssertEqual(swarm.walletAddress, Self.own)
+    }
+
+    /// The node was off all the while.
+    func testWhatItGetsWhileItIsOffIsAskedAbout() async throws {
+        try hasOwnSwarm()
+        settings.radicleNodeEnabled = false
+        // The engine's word that it is gone may be lost, and so may the next.
+        for (isGone, isHeard) in [(false, true), (true, false), (true, true)] {
+            hasWallet()
+            settings.swarmNodeEnabled = true
+            holdings.now = WalletNodes.Holdings()
+            await nodes.settled()
+            try await until("it is the wallet's") { nodes.swarmAddress != nil }
+            settings.swarmNodeEnabled = false
+            await nodes.settled()
+            struct Failed: Error {}
+            do {
+                try await nodes.whileStopped {
+                    if isGone { hasNoWallet() }
+                    engine.fails = isGone && isHeard
+                    if !isGone || !isHeard { throw Failed() }
+                }
+            } catch is Failed {}
+            await nodes.settled()
+            holdings.now = WalletNodes.Holdings(xdai: 5, xbzz: 0, hasChequebook: false, batches: 1)
+            hasWallet()
+            engine.fails = false
+            settings.swarmNodeEnabled = true
+            await nodes.settled()
+            if isGone {
+                try await until("the user is asked") { nodes.ownSwarm != nil }
+                XCTAssertEqual(swarm.walletAddress, Self.own)
+                hasNoWallet()
+                await nodes.settled()
+            } else {
+                XCTAssertNotNil(nodes.swarmAddress, "the wallet never went, and the user had agreed")
+            }
+        }
+    }
+
+    func testNobodyIsAskedAboutAWalletThatIsGone() async throws {
+        try hasOwnSwarm()
+        hasWallet()
+        await nodes.settled()
+        try await until("the user is asked") { nodes.ownSwarm != nil }
+        hasNoWallet()
+        await nodes.settled()
+        XCTAssertNil(nodes.ownSwarm)
+        holdings.now = WalletNodes.Holdings(xdai: 0, xbzz: 7, hasChequebook: false, batches: 0)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(nodes.ownSwarm)
+        XCTAssertEqual(swarm.log, ["own"], "it was its own all along")
     }
 
     /// It never says what it has, as without a way to the chain.

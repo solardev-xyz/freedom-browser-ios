@@ -155,6 +155,34 @@ final class SwarmPublisherTests: XCTestCase {
         XCTAssertEqual(words, "No usable postage batch is available. Check your stamps before publishing.")
     }
 
+    /// The rest isn't published as if it were all.
+    func testAFolderThatCannotBeReadWhole() async throws {
+        try write("index.html", Data("<h1>hi</h1>".utf8))
+        try write("assets/main.txt", Data("main".utf8))
+        let assets = folder.appending(path: "assets").path
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: assets)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: assets) }
+        let state = try await publish(.folder(folder))
+        XCTAssertEqual(state, .failed("Could not read “assets”."))
+        XCTAssertEqual(taken.now.count, 0)
+        XCTAssertEqual(publisher.history, [])
+    }
+
+    /// Something still writes to it: what was read is no whole file.
+    func testAFileThatGrows() async throws {
+        try write("log.txt", Data("abc".utf8))
+        let log = folder.appending(path: "log.txt")
+        phone.gateway.answers { [taken] exchange in
+            if exchange.path == "/stamps" { try Data("abcdef".utf8).write(to: log) }
+            guard exchange.method == "POST" else { return try await ScriptedSwarm.node(exchange) }
+            taken.now.append((exchange.target, exchange.headers, try await exchange.body()))
+            try await exchange.answer(201, ["Content-Type": "application/json"], #"{"reference":"\#(ScriptedSwarm.reference)"}"#)
+        }
+        let state = try await publish(.file(log))
+        XCTAssertEqual(state, .failed(#"Could not read "log.txt" (EIO)"#))
+        XCTAssertEqual(publisher.history.map(\.status), [.failed])
+    }
+
     /// The node has it and passes it on: that is shown, and can be left.
     func testHowFarItIs() async throws {
         passedOn.now = 1

@@ -64,21 +64,11 @@ struct SendFlowView: View {
         return .none
     }
 
-    private struct ReviewInputs {
-        let recipient: EthereumAddress
-        let recipientName: AddressName
-        let amount: BigUInt
-        let draft: PaymentDraft
-    }
-
-    private var reviewInputs: ReviewInputs? {
-        guard let recipient = resolvedRecipient,
-              let amount = validatedAmount,
-              case .ready(let draft) = quoteState else { return nil }
-        return ReviewInputs(
-            recipient: recipient, recipientName: resolvedENSName,
-            amount: amount, draft: draft
-        )
+    /// What the form says now, and no other.
+    private var draft: PaymentDraft? {
+        guard case .ready(let draft) = quoteState, draft.amount == validatedAmount,
+              draft.recipient == resolvedRecipient?.toChecksumAddress() else { return nil }
+        return draft
     }
 
     var body: some View {
@@ -252,16 +242,8 @@ struct SendFlowView: View {
 
     @ViewBuilder private var reviewSection: some View {
         Section {
-            if let inputs = reviewInputs {
-                NavigationLink("Review") {
-                    SendReviewView(
-                        recipient: inputs.recipient,
-                        recipientName: inputs.recipientName,
-                        amount: inputs.amount,
-                        draft: inputs.draft,
-                        chain: chain
-                    )
-                }
+            if let draft {
+                NavigationLink("Review") { SendReviewView(recipientName: resolvedENSName, draft: draft, chain: chain) }
             } else {
                 Text("Review")
                     .foregroundStyle(.secondary)
@@ -325,7 +307,7 @@ struct SendFlowView: View {
                 reverseInFlight: false,
                 note: Self.note(on: resolved, chain: chain)
             )
-            await refreshQuoteIfReady()
+            scheduleQuote(after: .zero)
         } catch {
             if Task.isCancelled || chain.id != chainID { return }
             recipientState = .resolveFailed(message: ENSErrorFormatting.describe(error))
@@ -352,16 +334,6 @@ struct SendFlowView: View {
         scheduleResolution()
     }
 
-    private func refreshQuoteIfReady() async {
-        quoteTask?.cancel()
-        guard let recipient = resolvedRecipient, let amount = validatedAmount else {
-            quoteState = .idle
-            return
-        }
-        quoteState = .loading
-        await refreshQuote(recipient: recipient, amount: amount)
-    }
-
     /// Name-shaped only — resolution decides whether the name actually
     /// has an address record. Any dot-separated candidate qualifies
     /// (ENSv2: DNS-imported names, emoji labels, subdomains); `.wei` /
@@ -371,7 +343,7 @@ struct SendFlowView: View {
         NameSystem.isPotentialEnsName(s)
     }
 
-    private func scheduleQuote() {
+    private func scheduleQuote(after pause: Duration = .milliseconds(400)) {
         quoteTask?.cancel()
         guard let recipient = resolvedRecipient, let amount = validatedAmount else {
             quoteState = .idle
@@ -379,7 +351,7 @@ struct SendFlowView: View {
         }
         quoteState = .loading
         quoteTask = Task {
-            try? await Task.sleep(for: .milliseconds(400))
+            try? await Task.sleep(for: pause)
             if Task.isCancelled { return }
             await refreshQuote(recipient: recipient, amount: amount)
         }

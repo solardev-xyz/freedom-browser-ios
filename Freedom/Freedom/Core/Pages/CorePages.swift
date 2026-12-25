@@ -77,6 +77,7 @@ nonisolated struct PageRefusal: Error, Equatable {
     init(_ code: Int, _ message: String, reason: String) { self.init(code, message, ["reason": .string(reason)]) }
 
     static let invalid = PageRefusal(-32602, "Invalid parameters")
+    static let tooMuch = PageRefusal(-32005, "Limit exceeded")
     static let late = PageRefusal(-32603, "Request timed out")
     static let noAddress = PageRefusal(4100, "This page has no address to connect from yet", reason: "no_address")
     static let disconnected = PageRefusal(

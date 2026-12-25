@@ -34,11 +34,16 @@ struct OldStores {
         OldKeychain.mayHaveAny || Store.allCases.contains(where: mayHave)
     }
 
-    /// Whether some of it needs the wallet it was for. A wallet that isn't
-    /// in the Keychain may still be on its way there then.
-    func needWallet() throws -> Bool {
-        try accounts().count > 1 || count(DappPermission.self) > 0 || count(SwarmFeedRecord.self) > 0
-            || count(SwarmFeedIdentity.self) > 0
+    /// Whether some of it needs the wallet it was for, as what doesn't read
+    /// may. A wallet that isn't in the Keychain may still be on its way there
+    /// then.
+    var needWallet: Bool {
+        do {
+            return try accounts().count > 1 || count(DappPermission.self) > 0 || count(SwarmFeedRecord.self) > 0
+                || count(SwarmFeedIdentity.self) > 0
+        } catch {
+            return true
+        }
     }
 
     private func mayHave(_ store: Store) -> Bool {
@@ -64,7 +69,10 @@ struct OldStores {
         switch store {
         case .accounts: try accounts()
         case .dapp: try dapp()
-        case .swarm: try swarmSites() + claims()
+        case .swarm:
+            try swarmSites() + {
+                do { return try claims() } catch { throw ClaimsUnreadable(error: error) }
+            }()
         case .manifests: try manifests()
         case .feeds: try feeds()
         case .radicle: try radicle()
@@ -133,6 +141,11 @@ struct OldStores {
         }
     }
 
+    struct ClaimsUnreadable: LocalizedError {
+        let error: any Error
+        var errorDescription: String? { WalletFailure.text(error) }
+    }
+
     /// For a file of claims that doesn't read. The engine then says of every
     /// batch that another site may be using it.
     func swarmWithoutClaims() throws -> [JSONValue] { try swarmSites() }
@@ -144,10 +157,20 @@ struct OldStores {
         return file.records.sorted { $0.key < $1.key }.map { ["origin": .string($0), "record": $1] }
     }
 
+    /// What goes with a store, and is in another one's rows: which feeds a
+    /// site may write is with its connection.
+    func notInRows(of store: Store) throws -> [JSONValue] {
+        store == .swarm ? try mayWriteFeeds().map { .string($0) } : []
+    }
+
+    private func mayWriteFeeds() throws -> Set<String> {
+        Set(try all(SwarmPermission.self).filter { $0.feedGrantedAt != nil }.map(\.origin))
+    }
+
     private func feeds() throws -> [JSONValue] {
         // That a site has a key is no permission: it outlives one that was
         // taken back.
-        let mayWrite = Set(try all(SwarmPermission.self).filter { $0.feedGrantedAt != nil }.map(\.origin))
+        let mayWrite = try mayWriteFeeds()
         let sites = try all(SwarmFeedIdentity.self).map { site -> JSONValue in
             ["site": [
                 "origin": .string(site.origin), "key": .init(Self.key(of: site)),
@@ -227,8 +250,9 @@ struct OldStores {
             defaults.removeObject(forKey: WalletDefaults.activeUserWalletIndex)
         case .dapp: try context.delete(model: DappPermission.self)
         case .swarm:
-            try context.delete(model: SwarmPermission.self)
+            // If this fails, both are still there for another try.
             if exists(claimsFile) { try FileManager.default.removeItem(at: claimsFile) }
+            try context.delete(model: SwarmPermission.self)
         case .manifests: if exists(manifestsFile) { try FileManager.default.removeItem(at: manifestsFile) }
         case .feeds:
             try context.delete(model: SwarmFeedRecord.self)

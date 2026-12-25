@@ -568,6 +568,12 @@ Its dispatcher stays in Swift until desktop's is in the core. The permissions ar
 - **A node's own address isn't shown.** Only the wallet's node can be paid to: any other identity goes once there is a wallet, and so would the money. Today's app offers it to be copied.
 - **Node modes and the identity file are gone.** The app has no "light" mode to switch on, no password for a key file, and no restart after a wallet is made that could throw the node's old state away.
 
+### Payments
+
+- **A payment that waits is called one, not "sent".** What became of it stands below. If the engine ends before it has said how a payment went, the app says "Maybe sent" and offers no second try: the next engine finds the payment if it was signed.
+- **The review shows the payment that will be signed,** and not what the form says by then.
+- **"Remove from activity" is gone** (section 10): only the whole list can be cleared, and a payment that isn't final comes back into it.
+
 ### The switch
 
 - **Deleted:** the vault, key derivation and signers, the router and the bridges, the permission stores and their "always allow" rules, the nonce tracker and gas oracle, the payment and upload histories, the feed, chunk, messaging, storage and manifest code of `window.swarm`, and their tests. Of the old models only what the import reads is left, in `Core/Wallet/OldModels/`.

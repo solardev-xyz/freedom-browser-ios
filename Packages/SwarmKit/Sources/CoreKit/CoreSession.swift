@@ -24,9 +24,12 @@ public struct CoreDeadline: Sendable {
     public static func session(_ milliseconds: Int) -> CoreDeadline {
         CoreDeadline(seconds: (milliseconds + 999) / 1000)
     }
-    /// An upload, however long it takes: a minute after the engine last had
-    /// anything to do with the app.
+    /// An upload, however long it takes: a minute after it last got on. It
+    /// does with what the engine asks for it, and with each piece of its
+    /// bytes. For a whole answer of the node's the engine waits 5 minutes
+    /// (freedom-core design 0015, Deadlines and cancel).
     public static let progress = CoreDeadline(seconds: 60, isProgress: true)
+    fileprivate static let wholeAnswer = CoreDeadline(seconds: 5 * 60)
 
     private let seconds: Int
     fileprivate let waitsForPrompts: Bool
@@ -74,11 +77,17 @@ public actor CoreSession {
         let deadline: CoreDeadline
         /// Whether a result has a body behind it.
         let hasBody: Bool
+        /// The request it belongs to: itself, or the one that the engine
+        /// asked something for, which this is about.
+        let upload: UInt64
+        /// What the engine asked, if this is a body for that.
+        let asked: UInt64?
     }
 
     /// A body the app is sending.
     private struct Sending {
         let task: Task<Void, Never>?
+        let upload: UInt64?
         /// Bytes sent that the engine hasn't let go of.
         var outstanding = 0
         /// Waits for it to let go of some.
@@ -92,13 +101,20 @@ public actor CoreSession {
         /// Nil until it is over.
         var end: Result<Void, CoreStreamError>?
         var reader: CheckedContinuation<Data?, Error>?
-        var expires = 0
+        let upload: UInt64
+        let asked: UInt64?
+        var expires: Int
     }
 
     /// One of the engine's requests that the app is at.
     struct Served {
         let task: Task<Void, Never>
         let isPrompt: Bool
+        /// The app's request it is for.
+        let upload: UInt64?
+        /// Until when that request waits for this, once the node has all it
+        /// needs for an answer.
+        var isWaitedForUntil = 0
     }
 
     /// Requests waiting for an answer, as on desktop.
@@ -241,14 +257,15 @@ public actor CoreSession {
         try await ask(method, params, caller, deadline, begun) { try $0.value() }
     }
 
-    /// The same, for an answer with a body behind it.
+    /// The same, for an answer with a body behind it, which the app needs to
+    /// do the engine's request `asked`.
     public nonisolated func body<Head: Decodable & Sendable>(
         _ method: String,
         _ params: some Encodable & Sendable,
-        as caller: CoreCaller = .shell,
-        deadline: CoreDeadline
+        for asked: UInt64,
+        as caller: CoreCaller = .shell
     ) async throws -> (head: Head, body: CoreBody) {
-        let (id, outcome) = try await exchange(method, params, caller, deadline, hasBody: true)
+        let (id, outcome) = try await exchange(method, params, caller, .progress, bodyFor: asked)
         if case .error(let error) = outcome { throw error }
         let body = CoreBody(self, id)
         return (try outcome.value(), body)
@@ -281,7 +298,7 @@ public actor CoreSession {
 
     private func exchange(
         _ method: String, _ params: some Encodable & Sendable, _ caller: CoreCaller, _ deadline: CoreDeadline,
-        hasBody: Bool = false, begun: (@Sendable (UInt64) -> Void)? = nil
+        bodyFor asked: UInt64? = nil, begun: (@Sendable (UInt64) -> Void)? = nil
     ) async throws -> (id: UInt64, outcome: CoreOutcome) {
         switch state {
         case .running: break
@@ -302,7 +319,8 @@ public actor CoreSession {
         let outcome = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { reply in
                 pending[id] = Pending(
-                    reply: reply, expires: ticks + deadline.patience, deadline: deadline, hasBody: hasBody
+                    reply: reply, expires: ticks + deadline.patience, deadline: deadline, hasBody: asked != nil,
+                    upload: asked.flatMap { serving[$0]?.upload } ?? id, asked: asked
                 )
                 outbox.append(CoreFrame.message, message, request: id)
                 write()
@@ -323,7 +341,28 @@ public actor CoreSession {
             request.reply.resume(throwing: CancellationError())
         } else {
             post(CoreFrame.message, CoreMessage.cancel(id))
+            gotOn(request.upload)
         }
+    }
+
+    /// An upload got on, and with it all that belongs to it.
+    private func gotOn(_ upload: UInt64?) {
+        guard let upload else { return }
+        let expires = ticks + CoreDeadline.progress.patience
+        for (id, request) in pending where request.upload == upload && request.deadline.isProgress {
+            pending[id]!.expires = max(request.expires, expires)
+        }
+        for (id, body) in receiving where body.upload == upload { receiving[id]!.expires = max(body.expires, expires) }
+    }
+
+    /// The node has all it needs for an answer to what the engine asked.
+    private func awaitsAnswer(to asked: UInt64) {
+        serving[asked]?.isWaitedForUntil = ticks + CoreDeadline.wholeAnswer.patience
+    }
+
+    private func isOverdue(_ id: UInt64, _ request: Pending) -> Bool {
+        guard request.expires <= ticks else { return false }
+        return !request.deadline.isProgress || !serving.values.contains { $0.upload == id && $0.isWaitedForUntil > ticks }
     }
 
     // MARK: - Writing
@@ -376,9 +415,6 @@ public actor CoreSession {
 
     private func take(_ kind: UInt8, _ payload: Data) throws {
         guard payload.count <= CoreFrame.maxPayload else { throw CoreMalformed() }
-        for (id, request) in pending where request.deadline.isProgress {
-            pending[id]?.expires = ticks + request.deadline.patience
-        }
         switch kind {
         case CoreFrame.message:
             try take(message: payload)
@@ -425,8 +461,12 @@ public actor CoreSession {
         case .cancel(let id):
             if let served = serving[id] {
                 served.task.cancel()
+                gotOn(served.upload)
             } else if sending[id] != nil {
                 abort(id, .cancelled)
+            } else if outbox.withdraw(piecesOf: id) {
+                // All of it was sent, but its end hasn't left.
+                post(abort: id, .cancelled)
             } else if outbox.withdraw(reply: id) {
                 post(CoreFrame.message, CoreMessage.refusal(id, .cancelled))
             }
@@ -437,7 +477,10 @@ public actor CoreSession {
 
     private func answer(_ id: UInt64, _ outcome: CoreOutcome) throws {
         guard let request = pending.removeValue(forKey: id) else { throw CoreMalformed() }
-        if request.hasBody, case .result = outcome { receiving[id] = Receiving() }
+        if request.hasBody, case .result = outcome {
+            receiving[id] = Receiving(upload: request.upload, asked: request.asked, expires: request.expires)
+            gotOn(request.upload)
+        }
         request.reply.resume(returning: outcome)
     }
 
@@ -450,6 +493,8 @@ public actor CoreSession {
             if kind != CoreFrame.data { retired.remove(id) }
             return
         }
+        gotOn(receiving[id]!.upload)
+        if kind != CoreFrame.data, let asked = receiving[id]!.asked { awaitsAnswer(to: asked) }
         switch kind {
         case CoreFrame.data:
             guard (1...CoreFrame.maxData).contains(rest.count),
@@ -477,7 +522,10 @@ public actor CoreSession {
             throw error
         case _ where !body.held.isEmpty:
             receiving[id]!.held = Data()
-            if body.end == nil { post(CoreFrame.streamCredit, CoreFrame.stream(id, UInt32(body.held.count).bytes)) }
+            if body.end == nil {
+                post(CoreFrame.streamCredit, CoreFrame.stream(id, UInt32(body.held.count).bytes))
+                gotOn(body.upload)
+            }
             return body.held
         case .success:
             receiving[id] = nil
@@ -493,8 +541,6 @@ public actor CoreSession {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { reader in
                 receiving[id]!.reader = reader
-                receiving[id]!.expires = ticks + CoreDeadline.progress.patience
-                watch()
             }
         } onCancel: {
             Task { await self.retire(body: id) }
@@ -522,7 +568,10 @@ public actor CoreSession {
             guard await self?.served(id, reply, body) == true, let body else { return }
             await self?.send(body, id)
         }
-        serving[id] = Served(task: task, isPrompt: request.method == "approval.request")
+        let upload = request.parent
+        serving[id] = Served(task: task, isPrompt: request.method == "approval.request", upload: upload)
+        gotOn(upload)
+        if request.method == "shell.swarm_api" { awaitsAnswer(to: id) }
     }
 
     private nonisolated static func reply(
@@ -553,12 +602,13 @@ public actor CoreSession {
     /// Says whether `body` may follow.
     private func served(_ id: UInt64, _ reply: Data, _ body: CoreStreamedReply?) -> Bool {
         guard let served = serving.removeValue(forKey: id) else { return false }
+        gotOn(served.upload)
         if body != nil {
             guard !served.task.isCancelled else {
                 post(CoreFrame.message, CoreMessage.refusal(id, .cancelled))
                 return false
             }
-            sending[id] = Sending(task: served.task)
+            sending[id] = Sending(task: served.task, upload: served.upload)
             post(CoreFrame.message, reply)
             return true
         }
@@ -593,10 +643,13 @@ public actor CoreSession {
                     sending[id]!.outstanding += part.count
                     outbox.append(piece: CoreFrame.stream(id, part), of: id)
                     write()
+                    gotOn(sending[id]!.upload)
                 }
             }
-            guard sending.removeValue(forKey: id) != nil else { return }
-            post(CoreFrame.end, CoreFrame.stream(id))
+            guard let body = sending.removeValue(forKey: id) else { return }
+            outbox.append(CoreFrame.end, piece: CoreFrame.stream(id), of: id)
+            write()
+            gotOn(body.upload)
         } catch {
             abort(id, error as? CoreStreamError ?? .failed)
         }
@@ -607,6 +660,11 @@ public actor CoreSession {
         body.task?.cancel()
         body.waiting?.resume()
         outbox.withdraw(piecesOf: id)
+        post(abort: id, error)
+        gotOn(body.upload)
+    }
+
+    private func post(abort id: UInt64, _ error: CoreStreamError) {
         guard let error = try? JSONEncoder().encode(error) else { return }
         post(CoreFrame.abort, CoreFrame.stream(id, error))
     }
@@ -621,6 +679,7 @@ public actor CoreSession {
         sending[id]!.outstanding -= credit
         sending[id]!.waiting = nil
         body.waiting?.resume()
+        gotOn(body.upload)
     }
 
     // MARK: - The end
@@ -721,19 +780,13 @@ public actor CoreSession {
 
     private func count() {
         ticks += 1
-        let isAsking = serving.values.contains(where: \.isPrompt), isAtWork = !serving.isEmpty || !sending.isEmpty
-        for (id, request) in pending
-        where request.deadline.waitsForPrompts && isAsking || request.deadline.isProgress && isAtWork {
-            pending[id]?.expires += 1
-        }
-        // The engine makes a body of what the app sends it.
-        guard isAtWork else { return }
-        for id in receiving.keys { receiving[id]?.expires += 1 }
+        guard serving.values.contains(where: \.isPrompt) else { return }
+        for (id, request) in pending where request.deadline.waitsForPrompts { pending[id]?.expires += 1 }
     }
 
     private var isWaiting: Bool {
         switch state {
-        case .running: !pending.isEmpty || receiving.values.contains { $0.reader != nil }
+        case .running: !pending.isEmpty || receiving.values.contains { $0.end == nil }
         case .closing, .cutOff: true
         case .ended: false
         }
@@ -742,8 +795,8 @@ public actor CoreSession {
     private var isOverdue: Bool {
         switch state {
         case .running:
-            pending.values.contains { $0.expires <= ticks }
-                || receiving.values.contains { $0.reader != nil && $0.expires <= ticks }
+            pending.contains { isOverdue($0.key, $0.value) }
+                || receiving.values.contains { $0.end == nil && $0.expires <= ticks }
         case .closing(let since), .cutOff(_, let since): ticks - since >= Self.endSeconds
         case .ended: false
         }

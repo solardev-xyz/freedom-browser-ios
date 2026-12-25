@@ -127,11 +127,36 @@ final class CoreStreamsTests: XCTestCase {
         try await assertAnswers(session, engine)
     }
 
+    /// Also when the app has nothing more to send: its end is still waiting.
+    func testTheEngineCancelsABodyBeforeItsEnd() async throws {
+        let engine = ScriptedEngine()
+        let pieces = Pieces([CoreFrame.maxData, CoreFrame.maxData])
+        let session = try await engine.session([
+            "shell.swarm_part": { _ in CoreStreamedReply(Head(bytes: 1)) { try await pieces.next() } },
+        ])
+        engine.holdWrites(from: CoreFrame.data)
+        engine.ask(1, "shell.swarm_part")
+        _ = try await engine.next()
+        try await engine.isHolding()
+        try await waitUntil { await session.outbox.waiting == 2 }
+        engine.message(#"{"type":"cancel","id":1}"#)
+        try await waitUntil { await session.outbox.waiting == 1 }
+        engine.releaseWrites()
+        let first = try await body(engine, of: 1).0
+        XCTAssertEqual(first.kind, CoreFrame.data, "it was on its way")
+        let (abort, rest) = try await body(engine, of: 1)
+        XCTAssertEqual(abort.kind, CoreFrame.abort)
+        XCTAssertEqual(try CoreStreamError(json: rest), .cancelled)
+        // One whose end has left is over.
+        engine.message(#"{"type":"cancel","id":1}"#)
+        try await assertAnswers(session, engine)
+    }
+
     // MARK: - From the engine
 
     private func open(_ session: CoreSession, _ engine: ScriptedEngine) async throws -> (UInt64, CoreBody) {
         let asked = Task { () -> (Head, CoreBody) in
-            let (head, body): (Head, CoreBody) = try await session.body("swarm.body", Nothing(), deadline: .progress)
+            let (head, body): (Head, CoreBody) = try await session.body("swarm.body", Nothing(), for: 0)
             return (head, body)
         }
         let id = try await engine.request("swarm.body")
@@ -173,8 +198,9 @@ final class CoreStreamsTests: XCTestCase {
         let (id, body) = try await open(session, engine)
         engine.send(CoreFrame.data, CoreFrame.stream(id, Data("ab".utf8)))
         engine.send(CoreFrame.abort, CoreFrame.stream(id, Data(#"{"code":"internal","message":"x"}"#.utf8)))
-        await assertThrows(try CoreStreamError(json: Data(#"{"code":"internal","message":"x"}"#.utf8))) { _ = try await body.next() }
+        // By then it has all of that.
         try await assertAnswers(session, engine)
+        await assertThrows(try CoreStreamError(json: Data(#"{"code":"internal","message":"x"}"#.utf8))) { _ = try await body.next() }
     }
 
     /// The engine hears it, and what it had sent by then harms nobody.
@@ -277,7 +303,7 @@ final class CoreStreamsTests: XCTestCase {
         let id = try await engine.request("swarm.publish")
         let begun = await numbers.stream.first { _ in true }
         XCTAssertEqual(begun, id)
-        engine.ask(1, "shell.swarm_api")
+        engine.ask(1, "shell.swarm_api", #"{"for":\#(id)}"#)
         try await waitUntil { await session.ticks > 200 }
         done.open()
         _ = try await engine.next()
@@ -285,5 +311,100 @@ final class CoreStreamsTests: XCTestCase {
         _ = try await asked.value
         let hangs = Task { () -> Nothing in try await session.request("swarm.publish", as: .shell, deadline: .progress) }
         await assertThrows(CoreEnd.hung) { _ = try await hangs.value }
+    }
+
+    /// The node may need a while for all it was sent. Its answer ends that.
+    func testAnUploadIsWaitedForUntilTheNodeAnswers() async throws {
+        let engine = ScriptedEngine(closes: false)
+        let done = Gate(), current = Shared<CoreSession?>(nil)
+        let session = try await engine.session(
+            ["shell.swarm_call": { request in
+                let (_, body): (Head, CoreBody) = try await current.now!.body("swarm.body", Nothing(), for: request.id)
+                while try await body.next() != nil {}
+                await done.wait()
+                return Nothing()
+            }],
+            tick: .milliseconds(1)
+        )
+        current.now = session
+        let asked = Task { () -> Nothing in try await session.request("swarm.publish", as: .shell, deadline: .progress) }
+        let id = try await engine.request("swarm.publish")
+        engine.ask(1, "shell.swarm_call", #"{"for":\#(id)}"#)
+        let body = try await engine.request("swarm.body")
+        engine.answer(body, #""result":{"bytes":0}"#)
+        engine.send(CoreFrame.end, CoreFrame.stream(body))
+        let sent = await session.ticks
+        try await waitUntil { await session.ticks > sent + 200 }
+        done.open()
+        _ = try await engine.next()
+        let answered = await session.ticks
+        await assertThrows(CoreEnd.hung) { _ = try await asked.value }
+        let end = await session.ticks
+        XCTAssertLessThan(end, answered + 100)
+        current.now = nil
+    }
+
+    /// Each piece of it gives it another minute, however many there are.
+    func testALongUploadIsWaitedFor() async throws {
+        let engine = ScriptedEngine(closes: false)
+        let session = try await engine.session(
+            ["shell.swarm_part": { _ in CoreStreamedReply(Head(bytes: 1)) { Data(count: CoreFrame.maxData) } }],
+            tick: .milliseconds(2)
+        )
+        let asked = Task { () -> Nothing in try await session.request("swarm.publish", as: .shell, deadline: .progress) }
+        let id = try await engine.request("swarm.publish")
+        engine.ask(1, "shell.swarm_part", #"{"for":\#(id)}"#)
+        _ = try await engine.next()
+        for _ in 0..<8 {
+            _ = try await body(engine, of: 1)
+            let now = await session.ticks
+            try await waitUntil { await session.ticks > now + 40 }
+            engine.send(CoreFrame.streamCredit, credit(1, UInt32(CoreFrame.maxData)))
+        }
+        engine.message(#"{"type":"cancel","id":1}"#)
+        engine.answer(id, #""result":{}"#)
+        _ = try await asked.value
+        XCTAssertFalse(engine.hasClosed)
+    }
+
+    /// What the app does for it meanwhile, and what the engine does for
+    /// others, is no sign of life.
+    func testAnUploadThatStandsStill() async throws {
+        let current = Shared<CoreSession?>(nil)
+        func hangs(_ what: String, _ method: String, _ handler: @escaping CoreSession.Handler, line: UInt = #line) async throws {
+            let engine = ScriptedEngine(closes: false)
+            let session = try await engine.session(
+                [method: handler, "shell.other": { _ in Nothing() }], tick: .milliseconds(1)
+            )
+            current.now = session
+            let asked = Task { () -> Nothing in try await session.request("swarm.publish", as: .shell, deadline: .progress) }
+            let id = try await engine.request("swarm.publish")
+            // Another one that gets on, and what is for none.
+            let other = Task { () -> Nothing in try await session.request("swarm.publish", as: .shell, deadline: .progress) }
+            let otherID = try await engine.request("swarm.publish")
+            engine.ask(1, method, #"{"for":\#(id)}"#)
+            let others = Task {
+                for number in 2..<1000 {
+                    try await Task.sleep(for: .milliseconds(20))
+                    engine.ask(number, "shell.other", number.isMultiple(of: 2) ? #"{"for":\#(otherID)}"# : "{}")
+                }
+            }
+            await assertThrows(CoreEnd.hung) { _ = try await asked.value }
+            others.cancel()
+            _ = await other.result
+            let ticks = await session.ticks
+            XCTAssertLessThan(ticks, 150, what, line: line)
+        }
+        try await hangs("it takes no more", "shell.swarm_part") { _ in
+            CoreStreamedReply(Head(bytes: 1)) { Data(count: CoreFrame.maxData) }
+        }
+        try await hangs("it doesn't say what to send", "shell.swarm_api") { request in
+            let (_, body): (Head, CoreBody) = try await current.now!.body("swarm.body", Nothing(), for: request.id)
+            _ = try await body.next()
+            return Nothing()
+        }
+        try await hangs("it has its answer", "shell.swarm_ready") { _ in Nothing() }
+        try await hangs("it has the node's whole answer", "shell.swarm_api") { _ in Nothing() }
+        current.now = nil
     }
 }

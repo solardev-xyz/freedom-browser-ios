@@ -927,10 +927,10 @@ final class NamedPageTabTests: XCTestCase {
                 let isLate = times == 2
                 let end = isLate ? "/late" : source.contains("article") ? "/article" : "/first"
                 try await Task.sleep(for: .milliseconds(600))
-                await until(end) { $0.webView.url?.path() == end && !$0.isLoading }
+                // The page may be there while the tab is about to ask again.
+                await until(end) { $0.webView.url?.path() == end && $0.addressURL?.path() == end && !$0.isLoading }
                 let shown = await text()
                 XCTAssertEqual(shown, isLate ? "/late?to=nowhere" : end)
-                XCTAssertEqual(tab.addressURL?.path(), end)
                 let asked = server.targets.dropFirst(before).filter { $0.hasPrefix("/late") }.count
                 XCTAssertLessThanOrEqual(asked, isLate ? 3 : 4, source)
             }

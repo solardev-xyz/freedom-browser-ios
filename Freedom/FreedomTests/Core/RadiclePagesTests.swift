@@ -257,6 +257,40 @@ final class RadiclePagesTests: XCTestCase {
         ])
     }
 
+    /// What each question says, line by line.
+    func testWhatAQuestionShows() throws {
+        func shown(_ method: String, _ params: JSONValue) throws -> [String] {
+            var params = params
+            if case .object(var members) = params {
+                members["rid"] = .string(repository)
+                params = .object(members)
+            }
+            return try XCTUnwrap(RadicleWrite("radicle_" + method, params)).shown.map {
+                "\($0.label): \($0.text)\($0.isCode ? " (code)" : "")"
+            }
+        }
+        let first = "Repository: \(repository) (code)"
+        XCTAssertEqual(
+            try shown("createIssue", ["title": "It breaks", "description": "When I do *this*", "labels": ["bug", "ios"]]),
+            [first, "Title: It breaks", "Description: When I do *this*", "Label: bug", "Label: ios"]
+        )
+        XCTAssertEqual(
+            try shown("commentIssue", ["issueId": "a1b2c3", "body": "Me too"]), [first, "Issue: a1b2c3 (code)", "Comment: Me too"]
+        )
+        XCTAssertEqual(
+            try shown("commentIssue", ["issueId": "a1b2c3", "body": "Me too", "replyTo": "d4e5f6"]),
+            [first, "Issue: a1b2c3 (code)", "Comment: Me too", "In reply to comment: d4e5f6 (code)"]
+        )
+        XCTAssertEqual(
+            try shown("editIssueState", ["issueId": "a1b2c3", "state": "solved"]), [first, "Issue: a1b2c3 (code)", "New state: solved"]
+        )
+        XCTAssertEqual(
+            try shown("commentPatch", ["patchId": "abcdef", "revisionId": "fedcba", "body": "Nice"]),
+            [first, "Patch: abcdef (code)", "Revision (of this patch, the site says): fedcba (code)", "Comment: Nice"]
+        )
+        XCTAssertEqual(try shown("commentPatch", ["patchId": "abcdef", "body": "Nice"]), [first, "Patch: abcdef (code)", "Comment: Nice"])
+    }
+
     /// Five at once, and then the user again.
     func testARuleWritesOnlySoOften() async throws {
         try await connect()

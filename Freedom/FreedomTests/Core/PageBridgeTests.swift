@@ -86,6 +86,16 @@ final class PageBridgeTests: XCTestCase {
         let state = try await tab.run("return [ethereum.selectedAddress, ethereum.chainId, ethereum.networkVersion, ethereum.isConnected()]")
         XCTAssertEqual(state, [.string(TestPhrase.address), "0x64", "100", true])
 
+        // The site's next page hears of no change, and is told in answers.
+        try await tab.load(site.address.appending(path: "next"))
+        let next = try await tab.run("""
+        const before = ethereum.isConnected();
+        await ethereum.enable();
+        await ethereum.request({ method: 'eth_chainId' });
+        return [before, ethereum.selectedAddress, ethereum.chainId, ethereum.isConnected()];
+        """)
+        XCTAssertEqual(next, [false, .string(TestPhrase.address), "0x64", true])
+
         // The user picks another network, and the page hears that too.
         phone.pages.networkChanged(to: 1)
         try await eventually("it hears of it") {
@@ -213,11 +223,9 @@ final class PageBridgeTests: XCTestCase {
         try await connect()
         let deep = #"'[{"array":'.repeat(2000) + ']'.repeat(10)"#
         for message in [
-            #"{ id: 1, method: 'swarm_publishData', params: '{"object":[["data",{"bytes":70000,"kind":"Uint8Array","part":0}]]}', parts: [] }"#,
-            #"{ id: 2, method: 'swarm_publishData', params: '{"object":[["data",{"bytes":3,"kind":"Uint8Array","part":0}]]}', parts: ['AQI='] }"#,
-            #"{ id: 3, method: 'swarm_publishData', params: '{"object":[["data",{"bytes":3,"kind":"Uint8Array","part":0}]]}', parts: ['no'] }"#,
-            #"{ id: 4, method: 'swarm_readChunk', params: '{"what":1}', parts: [] }"#,
-            "{ id: 5, method: 'swarm_readChunk', params: \(deep), parts: [] }",
+            #"{ id: 1, method: 'swarm_publishData', params: '{"object":[["data",{"bytes":70000,"kind":"Uint8Array","part":1}]]}' }"#,
+            #"{ id: 4, method: 'swarm_readChunk', params: '{"what":1}' }"#,
+            "{ id: 5, method: 'swarm_readChunk', params: \(deep) }",
             #"{ id: 6, method: 'swarm_readChunk', params: '{"object":[["reference"]]}' }"#,
             "{ id: 7, method: 'swarm_readChunk', params: 7 }", "{ id: 0, method: 'swarm_readChunk', params: '{}' }",
             "{ id: 'a' }", "null", "[1]", "'text'", "{ id: 8, method: {}, params: '{}' }",
@@ -231,6 +239,69 @@ final class PageBridgeTests: XCTestCase {
         let access = try await tab.run("return await swarm.requestAccess()")
         XCTAssertEqual(access["connected"], true)
         XCTAssertEqual(phone.gateway.seen, [])
+    }
+
+    /// The app takes them piece by piece, and none before the user has said
+    /// yes: a page could ask for any number of uploads.
+    func testBytesStayWithThePageUntilTheyAreWanted() async throws {
+        let taken = Shared<[Data]>([])
+        phone.gateway.answers { exchange in
+            guard exchange.method == "POST" else { return try await ScriptedSwarm.node(exchange) }
+            taken.now.append(try await exchange.body())
+            try await exchange.answer(201, ["Content-Type": "application/json"], #"{"reference":"\#(ScriptedSwarm.reference)"}"#)
+        }
+        try await tab.load(site.address)
+        try await connect()
+        var prompts: [CorePrompt] = []
+        tab.asked = { prompts.append($0) }
+        try await tab.run("""
+        window.pieces = [];
+        const { piece } = __freedomSwarm;
+        __freedomSwarm.piece = (...asked) => { pieces.push(asked[3]); return piece(...asked) };
+        window.uploads = Promise.allSettled([1, 2, 3].map((i) => swarm.publishData({ data: new Uint8Array(2_000_000).fill(i), contentType: 'a/b' })));
+        """)
+        for number in 1...3 {
+            try await eventually("asked \(number) times") { prompts.count == number }
+            try await Task.sleep(for: .milliseconds(100))
+            guard case .array(let pieces) = try await tab.run("return pieces") else { return XCTFail("no pieces") }
+            XCTAssertEqual(pieces.isEmpty, number == 1, "\(pieces)")
+            for case .number(let size) in pieces { XCTAssertLessThanOrEqual(size, 262_144) }
+            prompts[number - 1].decide(.approved(["alwaysAllow": false]))
+            try await eventually("upload \(number)") { taken.now.count == number }
+            XCTAssertTrue(taken.now.last == Data(repeating: UInt8(number), count: 2_000_000), "another's bytes")
+        }
+        let outcomes = try await tab.run("return (await uploads).map(({ status }) => status)")
+        XCTAssertEqual(outcomes, ["fulfilled", "fulfilled", "fulfilled"])
+    }
+
+    /// Of a page that goes around its script.
+    func testBytesThatAreNotThere() async throws {
+        let taken = Shared(0)
+        phone.gateway.answers { exchange in
+            guard exchange.method == "POST" else { return try await ScriptedSwarm.node(exchange) }
+            taken.now += try await exchange.body().count
+            try await exchange.answer(201, ["Content-Type": "application/json"], #"{"reference":"\#(ScriptedSwarm.reference)"}"#)
+        }
+        try await tab.load(site.address)
+        try await connect()
+        tab.asked = { $0.decide(.approved(["alwaysAllow": false])) }
+        for piece in ["() => null", "() => 'AQI='", "() => ({})", "() => { throw 1 }", "() => 'A'.repeat(1e6)"] {
+            let error = try await tab.error(of: """
+            (async () => {
+              __freedomSwarm.piece = \(piece);
+              await swarm.publishData({ data: new Uint8Array(300_000), contentType: 'a/b' });
+            })()
+            """)
+            XCTAssertNotNil(error, piece)
+        }
+        XCTAssertEqual(taken.now, 0)
+        // More at once than anyone needs. The page's last ones are refused.
+        tab.asked = { _ in }
+        let refused = try await tab.run("""
+        const all = Array.from({ length: 70 }, () => swarm.publishData({ data: 'x', contentType: 'a/b' }).catch((e) => e.code));
+        return await Promise.race([Promise.all(all.slice(64)), new Promise((done) => setTimeout(() => done('waits'), 10000))]);
+        """)
+        XCTAssertEqual(refused, .array(Array(repeating: -32005, count: 6)))
     }
 
     // MARK: - Radicle

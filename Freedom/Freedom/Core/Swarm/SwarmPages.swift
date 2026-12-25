@@ -21,7 +21,7 @@ final class SwarmPages {
     private final class Asked {
         let method: SwarmMethod
         let params: TypedValue
-        let parts: [Data]
+        let parts: [SwarmParent.Part]
         let document: PageDocument
         weak var host: (any PageHost)?
         var work: Task<Void, Never>?
@@ -33,7 +33,7 @@ final class SwarmPages {
         private var answer: ((SwarmAnswer) -> Void)?
 
         init(
-            _ method: SwarmMethod, _ params: TypedValue, _ parts: [Data], _ host: any PageHost,
+            _ method: SwarmMethod, _ params: TypedValue, _ parts: [SwarmParent.Part], _ host: any PageHost,
             _ document: PageDocument, answer: @escaping (SwarmAnswer) -> Void
         ) {
             (self.method, self.params, self.parts) = (method, params, parts)
@@ -95,9 +95,16 @@ final class SwarmPages {
 
     // MARK: - A page's request
 
-    /// Does `name` for the page `host` shows, and calls `answer` once.
+    /// More than a page has at once.
+    private static let mostAsked = 64
+    /// All bytes of one request, as many as `swarm_publishFiles` takes.
+    private static let mostBytes = 50 << 20 + 64 << 10
+
+    /// Does `name` for the page `host` shows, and calls `answer` once. `read`
+    /// gets the bytes that `params` only name, as the engine takes them.
     func request(
-        _ name: String, _ params: TypedValue, parts: [Data] = [], from host: any PageHost,
+        _ name: String, _ params: TypedValue, from host: any PageHost,
+        read: @escaping @Sendable (_ part: Int, _ from: Int, _ count: Int) async throws -> Data,
         answer: @escaping (SwarmAnswer) -> Void
     ) {
         guard let method = SwarmMethod(name: name) else {
@@ -105,11 +112,13 @@ final class SwarmPages {
         }
         // The page's script writes them so. Whoever writes to the app past it
         // would have the engine give up on all pages.
-        guard let named = params.parts, named.count == parts.count,
-              named.allSatisfy({ parts.indices.contains($0) && parts[$0].count == $1 }) else {
-            return answer(.error(.invalid))
+        guard let named = params.parts, named.allSatisfy({ (0..<named.count).contains($0) && (0...Self.mostBytes).contains($1) }),
+              named.values.reduce(0, +) <= Self.mostBytes else { return answer(.error(.invalid)) }
+        let parts = named.sorted { $0.key < $1.key }.map { part, length in
+            SwarmParent.Part.page(length: length) { try await read(part, $0, $1) }
         }
         guard let document = host.document else { return answer(.error(.noAddress)) }
+        guard asked[document.navigation]?.count ?? 0 < Self.mostAsked else { return answer(.error(.tooMuch)) }
         pages.see(host)
         let ask = Asked(method, params, parts, host, document, answer: answer)
         asked[document.navigation, default: []].append(ask)
@@ -502,7 +511,7 @@ final class SwarmPages {
             return try await self.subscribe(ask, kind, topic, history)
         }
         let parent = SwarmParent(
-            session: run.session, parts: ask.parts.map(SwarmParent.Part.data),
+            session: run.session, parts: ask.parts,
             // It says whether the node is there.
             waitsForNode: ask.method != .getCapabilities, subscriber: subscriber
         )

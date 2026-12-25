@@ -70,10 +70,11 @@ struct WalletSettingsView: View {
 
     /// A backup outlives it, and is another question.
     private var warning: String {
-        let hasCopy = copies?.copies.contains { $0.is_this_wallets == true } == true
-        let end = hasCopy
-            ? "Its backup stays, and can bring it back. You can delete that separately."
-            : "This phone has no backup of it: without the recovery phrase, everything in it is lost."
+        let end = switch copies?.canRestore(wallet.accounts.first) {
+        case true?: "Its backup stays, and can bring it back. You can delete that separately."
+        case false?: "This phone has no backup of it: without the recovery phrase, everything in it is lost."
+        case nil: "Without a backup or the recovery phrase, everything in it is lost."
+        }
         return "It goes from this phone, and its connected sites with it. " + end
     }
 

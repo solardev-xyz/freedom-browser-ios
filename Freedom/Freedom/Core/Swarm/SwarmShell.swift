@@ -34,11 +34,13 @@ nonisolated final class SwarmParent: Sendable {
         case data(Data)
         /// A file the app may read as long as the request lives.
         case file(URL, length: Int)
+        /// Bytes a page keeps until the engine takes them.
+        case page(length: Int, read: @Sendable (_ from: Int, _ count: Int) async throws -> Data)
 
         var length: Int {
             switch self {
             case .data(let data): data.count
-            case .file(_, let length): length
+            case .file(_, let length), .page(let length, _): length
             }
         }
     }
@@ -195,7 +197,7 @@ nonisolated struct SwarmShell: Sendable {
             return try await answer(to: ask, from: gateway.send(request))
         }
         let (head, body): (BodyHead, CoreBody) = try await parent.session.body(
-            "swarm.body", BodyAsk(for: number), deadline: .progress
+            "swarm.body", BodyAsk(for: number), for: number
         )
         guard head.bytes == length else { throw SwarmGateway.Failure.error }
         let upload = SwarmUpload(length: length)
@@ -282,15 +284,23 @@ nonisolated struct SwarmShell: Sendable {
             let left = Kept(length)
             return CoreStreamedReply(head) {
                 try left.change { left in
-                    guard left > 0 else { return nil }
-                    // One that has become shorter can't keep what the head
-                    // says.
-                    guard let piece = try? reading.get().read(upToCount: min(left, Self.piece)), !piece.isEmpty else {
-                        throw CoreStreamError.unreadable
-                    }
+                    guard let piece = try? reading.get().read(upToCount: max(1, min(left, Self.piece))) ?? Data(),
+                          // One that has become shorter, or longer, isn't
+                          // what the head says.
+                          piece.isEmpty == (left == 0) else { throw CoreStreamError.unreadable }
                     left -= piece.count
-                    return piece
+                    return piece.isEmpty ? nil : piece
                 }
+            }
+        case .page(let length, let read):
+            let from = Kept(0)
+            return CoreStreamedReply(head) {
+                let start = from.change(\.self)
+                guard start < length else { return nil }
+                let count = min(length - start, 4 * Self.piece), piece = try await read(start, count)
+                guard piece.count == count else { throw CoreStreamError.failed }
+                from.change { $0 += count }
+                return piece
             }
         }
     }

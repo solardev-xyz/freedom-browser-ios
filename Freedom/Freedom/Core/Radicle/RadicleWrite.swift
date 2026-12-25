@@ -80,6 +80,36 @@ nonisolated struct RadicleWrite: Equatable, Sendable {
         }
     }
 
+    /// What a site has written, whole, with what it is.
+    struct Fact: Equatable {
+        let label, text: String
+        var isCode = false
+
+        init(_ label: String, _ text: String, isCode: Bool = false) {
+            (self.label, self.text, self.isCode) = (label, text, isCode)
+        }
+    }
+
+    /// All of it, as the user is shown it.
+    var shown: [Fact] {
+        [Fact("Repository", repository, isCode: true)] + {
+            switch change {
+            case .issue(let title, let description, let labels):
+                [Fact("Title", title), Fact("Description", description)] + labels.map { Fact("Label", $0) }
+            case .comment(let issue, let body, let replyTo):
+                [Fact("Issue", issue, isCode: true), Fact("Comment", body)]
+                    + (replyTo.map { [Fact("In reply to comment", $0, isCode: true)] } ?? [])
+            case .state(let issue, let state):
+                [Fact("Issue", issue, isCode: true), Fact("New state", state.rawValue)]
+            case .patchComment(let patch, let revision, let body):
+                [Fact("Patch", patch, isCode: true)]
+                    // Nobody has checked that they belong together.
+                    + (revision.map { [Fact("Revision (of this patch, the site says)", $0, isCode: true)] } ?? [])
+                    + [Fact("Comment", body)]
+            }
+        }()
+    }
+
     private struct Params {
         let json: JSONValue
 

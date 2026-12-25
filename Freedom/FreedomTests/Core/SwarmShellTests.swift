@@ -337,25 +337,30 @@ final class SwarmShellTests: XCTestCase {
         let bytes = Data((0..<150_000).map { UInt8(truncatingIfNeeded: $0) })
         try bytes.write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
-        let parent = try await begin([.data(bytes), .file(file, length: bytes.count), .file(file, length: 200_000)])
-        for (id, part) in [(1, 0), (2, 1), (3, 2)] {
+        let parent = try await begin([
+            .data(bytes), .file(file, length: bytes.count), .page(length: bytes.count) { bytes.dropFirst($0).prefix($1) },
+            // Files that have become shorter or longer, and a page that
+            // hasn't what it said.
+            .file(file, length: 200_000), .file(file, length: 149_999), .page(length: 200_000) { bytes.dropFirst($0).prefix($1) },
+        ])
+        for part in 0..<6 {
+            let (id, isWhole) = (part + 1, part < 3), length = [150_000, 150_000, 150_000, 200_000, 149_999, 200_000][part]
             engine.ask(id, "shell.swarm_part", #"{"for":\#(parent),"part":\#(part)}"#)
             let head = try await answer()["result"]
-            XCTAssertEqual(head, ["bytes": part == 2 ? 200_000 : 150_000])
+            XCTAssertEqual(head, ["bytes": .number(Double(length))])
             var received = Data()
             while true {
                 let (kind, rest) = try await stream(of: UInt64(id))
                 guard kind == CoreFrame.data else {
-                    // A file that has become shorter is no shorter upload.
-                    XCTAssertEqual(kind, part == 2 ? CoreFrame.abort : CoreFrame.end)
+                    XCTAssertEqual(kind, isWhole ? CoreFrame.end : CoreFrame.abort, "\(part)")
                     break
                 }
                 received += rest
                 credit(UInt64(id), UInt32(rest.count))
             }
-            XCTAssertEqual(received, bytes)
+            if isWhole { XCTAssertEqual(received, bytes, "\(part)") }
         }
-        engine.ask(4, "shell.swarm_part", #"{"for":\#(parent),"part":0}"#)
+        engine.ask(7, "shell.swarm_part", #"{"for":\#(parent),"part":0}"#)
         let again = try await answer()["error"]
         XCTAssertEqual(again?["data"]?["rule"], "count")
     }

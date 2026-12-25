@@ -104,6 +104,9 @@ public struct CoreRequest: Sendable, Equatable {
         try JSONDecoder().decode(Params.self, from: json)
     }
 
+    /// The app's own request that the engine asks this for, if there is one.
+    var parent: UInt64? { try? members().read("for") }
+
     /// The params as they arrived, for what is handed on unread.
     public func members() throws -> CoreMembers { try CoreMembers(json) }
 }

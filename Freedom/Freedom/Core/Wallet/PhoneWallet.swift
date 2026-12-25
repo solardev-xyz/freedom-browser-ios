@@ -284,6 +284,11 @@ final class PhoneWallet: CoreListener {
         /// How many there are that this version can't read.
         var unread = 0
 
+        /// Whether one of them brings back the wallet of `account`, its first.
+        func canRestore(_ account: WalletAccount?) -> Bool {
+            copies.contains { $0.is_this_wallets == true } || old.contains { $0.address == account?.address }
+        }
+
         /// Those of the old ones that aren't among the copies too.
         var onlyOld: [OldWallet] { old.filter { old in !copies.contains { $0.address == old.address } } }
     }

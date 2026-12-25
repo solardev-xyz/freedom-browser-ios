@@ -48,11 +48,15 @@ nonisolated enum OldVault: String {
 
 /// A phone's owner who says yes to everything.
 nonisolated final class Owner: DeviceOwner {
-    let hasPasscode: Bool
+    private let passcode: Mutex<Bool>
+    var hasPasscode: Bool {
+        get { passcode.withLock { $0 } }
+        set { passcode.withLock { $0 = newValue } }
+    }
     private let reasons = Mutex<[String]>([])
     var confirmed: [String] { reasons.withLock { $0 } }
 
-    init(hasPasscode: Bool) { self.hasPasscode = hasPasscode }
+    init(hasPasscode: Bool) { passcode = Mutex(hasPasscode) }
     func confirm(_ reason: String) async throws { reasons.withLock { $0.append(reason) } }
 }
 
