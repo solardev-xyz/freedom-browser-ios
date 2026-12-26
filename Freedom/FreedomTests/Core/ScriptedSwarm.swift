@@ -2,6 +2,7 @@
 import Foundation
 import Network
 import Synchronization
+import web3
 import XCTest
 
 /// A Swarm node's HTTP API on this Mac, which does what a test says: it can
@@ -155,7 +156,16 @@ nonisolated final class ScriptedSwarm: Sendable {
     static let publicKey = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
     static let owner = "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
 
-    /// Storage for a few GB, and whatever is uploaded gets one reference.
+    /// Where a chunk of somebody's own is, `/soc/<owner>/<id>`.
+    private static func chunkAddress(_ path: String) -> String? {
+        let parts = path.split(separator: "/")
+        guard parts.count == 3, parts[0] == "soc", let owner = parts[1].description.web3.hexData,
+              let id = parts[2].description.web3.hexData else { return nil }
+        return (id + owner).web3.keccak256.web3.hexString.web3.noHexPrefix
+    }
+
+    /// Storage for a few GB. Whatever is uploaded gets one reference, but for
+    /// a chunk of somebody's own.
     static let node: Serve = { exchange in
         switch (exchange.method, exchange.path) {
         case ("GET", "/stamps"):
@@ -168,10 +178,11 @@ nonisolated final class ScriptedSwarm: Sendable {
             "publicKey":"\(publicKey)","pssPublicKey":"\(publicKey)"}
             """)
         case ("GET", "/node"): try await exchange.answer(200, [:], #"{"beeMode":"light"}"#)
-        case ("POST", _):
+        case ("POST", let path):
             _ = try await exchange.body()
             try await exchange.answer(
-                201, ["Content-Type": "application/json", "Swarm-Tag": "7"], #"{"reference":"\#(reference)"}"#
+                201, ["Content-Type": "application/json", "Swarm-Tag": "7"],
+                #"{"reference":"\#(chunkAddress(path) ?? reference)"}"#
             )
         default: try await exchange.answer(404, ["Content-Type": "application/json"], #"{"code":404,"message":"Not Found"}"#)
         }

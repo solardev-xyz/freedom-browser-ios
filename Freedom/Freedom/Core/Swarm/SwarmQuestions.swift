@@ -83,6 +83,20 @@ nonisolated struct FeedView: Equatable, Sendable {
     let new: SwarmIdentity
     /// The one to begin with.
     let active: String
+    /// The feed's own identity. It is the one that signs, so there is nothing
+    /// to pick.
+    let publisher: SwarmIdentity?
+
+    /// What there is to pick from.
+    var choices: [SwarmIdentity] {
+        if let publisher { return [publisher] }
+        return identities.contains { $0.id == new.id } ? identities : identities + [new]
+    }
+
+    /// The site would sign with it from now on, and hasn't so far.
+    func isNewToSite(_ identity: SwarmIdentity) -> Bool { publisher != nil && identity.id != siteUses }
+
+    private let siteUses: String?
 
     /// A chunk under its own name could stand in for another site's.
     func mayUse(_ identity: SwarmIdentity) -> Bool {
@@ -90,7 +104,10 @@ nonisolated struct FeedView: Equatable, Sendable {
         return identity.unavailable != true
     }
 
-    init(_ method: SwarmMethod, _ params: TypedValue, keys: [String], _ known: SwarmIdentities, new: SwarmIdentity) {
+    init(
+        _ method: SwarmMethod, _ params: TypedValue, keys: [String], _ known: SwarmIdentities, new: SwarmIdentity,
+        publisher: SwarmIdentity? = nil
+    ) {
         use = switch method {
         case .updateFeed: .feed(params["feedId"]?.feedName)
         case .writeSingleOwnerChunk:
@@ -102,7 +119,10 @@ nonisolated struct FeedView: Equatable, Sendable {
         }
         identities = known.identities
         self.new = new
-        active = identities.first { $0.id == known.activeIdentityId && $0.unavailable != true }?.id ?? new.id
+        self.publisher = publisher
+        siteUses = known.activeIdentityId
+        active = publisher?.id
+            ?? identities.first { $0.id == known.activeIdentityId && $0.unavailable != true }?.id ?? new.id
     }
 }
 

@@ -151,7 +151,7 @@ final class SwarmPages {
         do {
             return .result(try await serve(ask))
         } catch let refusal as PageRefusal {
-            if ask.method.isWrite, refusal.code == 4900, let reason = refusal.data?["reason"]?.string,
+            if ask.method.isWrite, refusal.code == 4900, let reason = refusal.reason,
                ["node-stopped", "node-not-ready", "ultra-light-mode", "no-usable-stamps"].contains(reason),
                ask.host?.document == ask.document {
                 setUp(reason)
@@ -277,6 +277,11 @@ final class SwarmPages {
         case .rejected: "deny"
         case .closed: throw PageRefusal.rejected
         }
+        // The rules for feeds and signatures are for the site's key, which only
+        // an open wallet has. Without it the site is asked about them later.
+        if outcome == "allow", model.changed.contains(where: { ["feeds", "signing"].contains($0.key) }) {
+            do { try await unlockIfThereIsOne(for: ask) } catch is PageRefusal {}
+        }
         guard try await stores.decideManifest(of: key, token, outcome) else { return false }
         // It connects the site as well. Asked to connect, the page is told
         // so by its answer.
@@ -341,35 +346,90 @@ final class SwarmPages {
     /// Also asks which identity the site gets, if it has none yet.
     private func write(_ ask: Asked, by rule: SwarmSite.Rule) async throws -> Data {
         let key = ask.document.key
-        let site = try await connected(ask)
+        _ = try await connected(ask)
         let keys = ask.method == .deriveSharedSecrets ? (try await describe(ask) as Keys).publicKeys : []
-        let isRuled = try await stores.mayWriteFeeds(key) && site.has(rule)
         try await unlock(for: ask)
-        if !isRuled { try await pickIdentity(for: ask, keys: keys, rule: rule) }
-        try await sites.touch(ask.document)
-        return try await send(ask, isRuled: isRuled)
+        // Whose key a rule is for, only an open wallet can say.
+        guard let site = try await site(of: ask) else { throw PageRefusal.notConnected(to: "swarm") }
+        if site.isCovered(by: rule), try await stores.mayWriteFeeds(key) {
+            try await sites.touch(ask.document)
+            do {
+                return try await send(ask, isRuled: true)
+            } catch let refusal as PageRefusal where refusal.reason == "not_auto_approved" {
+                // The feed has another key than the site, or the user took
+                // the rule back just now. Nothing was written.
+            }
+        }
+        var isLast = false
+        while true {
+            let owner = try await pickIdentity(for: ask, keys: keys, rule: rule)
+            try await sites.touch(ask.document)
+            do {
+                return try await send(ask, isRuled: false, owner: owner)
+            } catch let refusal as PageRefusal where refusal.reason == "signer_changed" && !isLast {
+                // Somebody else would have signed than the user was shown.
+                isLast = true
+            }
+        }
     }
 
-    private func pickIdentity(for ask: Asked, keys: [String], rule: SwarmSite.Rule) async throws {
+    /// Who signs `ask`, where the user has nothing to pick: a feed that is
+    /// there. Nil if they have.
+    private func signer(of ask: Asked) async throws -> FeedSigner? {
+        let name: String?
+        switch ask.method {
+        case .updateFeed: name = ask.params["feedId"]?.string
+        case .writeFeedEntry: name = ask.params["name"]?.string
+        default: return nil
+        }
+        let nobody = FeedSigner(identityId: nil, owner: nil, storedOwner: nil)
+        guard let name else { return nobody }
+        return try await stores.signer(ofFeed: name, of: ask.document.key) ?? nobody
+    }
+
+    /// As the one the user agreed to, it lets nobody sign.
+    private static let nobody = "0x" + String(repeating: "0", count: 40)
+
+    /// Returns the address of the key that the user agreed to.
+    private func pickIdentity(for ask: Asked, keys: [String], rule: SwarmSite.Rule) async throws -> String {
         let key = ask.document.key
         // The user agrees to exactly what they were shown. If the new
         // identity's key was given away meanwhile, they are asked again.
-        for turn in 1... {
+        var turn = 0
+        while true {
+            turn += 1
             let new = try await stores.newIdentity(for: key)
-            let view = FeedView(ask.method, ask.params, keys: keys, try await stores.identities(of: key), new: new)
+            let known = try await stores.identities(of: key)
+            var publisher: SwarmIdentity?
+            if let signer = try await signer(of: ask) {
+                // Without a feed, or a key for it, there is nothing to agree
+                // to. The engine says to the page what is wrong.
+                guard let owner = signer.publisher,
+                      let its = known.identities.first(where: { $0.id == signer.identityId && $0.owner == owner })
+                else { return Self.nobody }
+                publisher = its
+            }
+            let view = FeedView(ask.method, ask.params, keys: keys, known, new: new, publisher: publisher)
             let refusal = PageRefusal(4001, "User rejected feed access")
             let choices = try await agree(.swarm(.feed(view)), ask, else: refusal)
             let picked = choices["identity"]?.string ?? view.active
-            guard let identity = ([new] + view.identities).first(where: { $0.id == picked }), view.mayUse(identity) else {
+            guard let identity = view.choices.first(where: { $0.id == picked }), view.mayUse(identity) else {
                 throw refusal
+            }
+            let isAlways = choices["alwaysAllow"] == true
+            // For a feed's own key, the site goes on with the one it has,
+            // unless the user makes a rule: that is for the key it has then.
+            if publisher != nil, !isAlways {
+                try await stores.letWriteFeeds(key)
+                return identity.owner ?? Self.nobody
             }
             do {
                 try await stores.letWriteFeeds(key, as: identity, isNew: identity.id == new.id)
             } catch let error as SwarmStoreError where error.code == "identity_taken" && turn < 3 {
                 continue
             }
-            if choices["alwaysAllow"] == true { try await sites.give(.rule(rule), to: ask.document) }
-            return
+            if isAlways { try await sites.give(.rule(rule), to: ask.document) }
+            return identity.owner ?? Self.nobody
         }
     }
 
@@ -494,16 +554,18 @@ final class SwarmPages {
     }
 
     /// `isRuled` says how the user has agreed: by a rule of theirs, or just
-    /// now. Nil if it isn't a matter of that.
+    /// now. Nil if it isn't a matter of that. `owner` is whose key they agreed
+    /// to: no other signs.
     private func send(
-        _ ask: Asked, as engineMethod: String = "swarm.request", params: TypedValue? = nil, isRuled: Bool? = nil
+        _ ask: Asked, as engineMethod: String = "swarm.request", params: TypedValue? = nil, isRuled: Bool? = nil,
+        owner: String? = nil
     ) async throws -> Data {
         try Task.checkCancellation()
         let run = try await runtime.run()
         let milliseconds = Int(ask.method.patience / .milliseconds(1))
         let request = Request(
             method: TypedValue(ask.method.name), params: params ?? ask.params,
-            approval: isRuled.map { $0 ? "auto" : "user" },
+            approval: isRuled.map { $0 ? "auto" : "user" }, approved_owner: owner,
             deadline_ms: milliseconds
         )
         let subscriber = ask.method != .subscribe ? nil : SwarmParent.Subscriber { [weak self] kind, topic, history in
@@ -533,7 +595,7 @@ final class SwarmPages {
 
     nonisolated private struct Request: Encodable, Sendable {
         let method, params: TypedValue
-        let approval: String?
+        let approval, approved_owner: String?
         let deadline_ms: Int
     }
 

@@ -317,8 +317,87 @@ final class SwarmPagesTests: XCTestCase {
         let second = try await result("createFeed", .init(["name": .init("other")]))
         XCTAssertEqual(second["owner"]?.string?.lowercased(), ScriptedSwarm.owner.lowercased())
         tab.answers(no)
-        let answer = try await ask("updateFeed", .init(["feedId": .init("posts"), "reference": .init(ScriptedSwarm.reference)]))
+        let answer = try await update("posts")
         XCTAssertEqual(answer, .error(4001, "User rejected feed access", reason: nil))
+    }
+
+    private func update(_ feed: String) async throws -> Answer {
+        try await ask("updateFeed", .init(["feedId": .init(feed), "reference": .init(ScriptedSwarm.reference)]))
+    }
+
+    private func updated(_ feed: String, line: UInt = #line) async throws {
+        let answer = try await update(feed)
+        guard case .result = answer else { return XCTFail("\(feed): \(answer)", line: line) }
+    }
+
+    /// The user is asked about a feed: whose it is and who is active, and what
+    /// they say.
+    private func says(always: Bool, _ look: @escaping (FeedView) -> Void) {
+        tab.answers({ question in
+            guard case .feed(let view) = question else { XCTFail("\(String(describing: question))"); return .rejected }
+            look(view)
+            return .approved(["identity": .string(view.active), "alwaysAllow": .bool(always)])
+        })
+    }
+
+    /// Made for one key, it is for no other, whichever the site has by then.
+    func testARuleIsForTheKeyItWasMadeFor() async throws {
+        try await connect()
+        var first: SwarmIdentity?
+        says(always: true) { first = $0.new }
+        _ = try await result("createFeed", .init(["name": .init("posts")]))
+        var kept = try await phone.swarmSites.site(site)
+        XCTAssertEqual(kept?.isCovered(by: .feeds), true)
+        // It answers for more feeds, and for this one.
+        tab.answersNothing()
+        _ = try await result("createFeed", .init(["name": .init("notes")]))
+        try await updated("posts")
+
+        // The site changes to the node's key.
+        let node = try await phone.swarmStores.identities(of: site).identities.first(where: \.isOfNode)
+        try await phone.swarmStores.letWriteFeeds(site, as: XCTUnwrap(node), isNew: false)
+        kept = try await phone.swarmSites.site(site)
+        XCTAssertEqual(kept?.isCovered(by: .feeds), false)
+        XCTAssertEqual(kept?.isForAnotherKey(.feeds), true)
+        // A feed goes on with its own, which the user is shown, and nothing
+        // else to pick. The site keeps the one it has.
+        var asked = 0
+        says(always: false) { view in
+            asked += 1
+            XCTAssertEqual(view.choices, [first])
+            XCTAssertEqual(view.publisher, first)
+            XCTAssertTrue(view.publisher.map(view.isNewToSite) == true)
+        }
+        try await updated("posts")
+        XCTAssertEqual(asked, 1)
+        var active = try await phone.swarmStores.identities(of: site).activeIdentityId
+        XCTAssertEqual(active, node?.id)
+        says(always: false) { XCTAssertNil($0.publisher); XCTAssertEqual($0.active, node?.id) }
+        _ = try await result("createFeed", .init(["name": .init("of the node")]))
+
+        // A rule for the feed's key makes it the site's, and isn't for the
+        // node's feed: the engine finds that out, and the user is asked.
+        says(always: true) { XCTAssertEqual($0.publisher, first) }
+        try await updated("posts")
+        active = try await phone.swarmStores.identities(of: site).activeIdentityId
+        XCTAssertEqual(active, first?.id)
+        kept = try await phone.swarmSites.site(site)
+        XCTAssertEqual(kept?.isCovered(by: .feeds), true)
+        asked = 0
+        says(always: false) { asked += 1; XCTAssertEqual($0.publisher, node) }
+        try await updated("of the node")
+        XCTAssertEqual(asked, 1)
+    }
+
+    /// Nobody can agree to what isn't there. The engine says so.
+    func testNobodyIsAskedAboutAFeedThatIsNone() async throws {
+        try await connect()
+        says(always: false) { _ in }
+        _ = try await result("createFeed", .init(["name": .init("posts")]))
+        tab.answersNothing()
+        guard case .error(let code, _, let reason) = try await update("others") else { return XCTFail("written") }
+        XCTAssertEqual([code, 0], [-32602, 0])
+        XCTAssertEqual(reason, "feed_not_found")
     }
 
     func testNobodyIsAskedAboutKeysThatAreNone() async throws {

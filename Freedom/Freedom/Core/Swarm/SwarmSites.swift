@@ -28,6 +28,7 @@ nonisolated struct SwarmSite: Decodable, Equatable, Identifiable, Sendable {
     private let messaging: Granted?
     private let storage: Storage?
     private let act: [String: Granted]?
+    private let feedsSignerMatches, signingSignerMatches: Bool?
 
     var id: String { origin }
     var connected: Date { Date(timeIntervalSince1970: connectedAt / 1000) }
@@ -51,6 +52,24 @@ nonisolated struct SwarmSite: Decodable, Equatable, Identifiable, Sendable {
         case .storage: autoApprove?.storage == true
         }
     }
+
+    /// Whether it signs with the key now that the user made `rule` for. Nil
+    /// where that doesn't matter, or can't be told while the wallet is locked.
+    private func isForItsKey(_ rule: Rule) -> Bool? {
+        switch rule {
+        case .feeds: feedsSignerMatches
+        case .signing: signingSignerMatches
+        case .publish, .messaging, .storage: nil
+        }
+    }
+
+    /// The user isn't asked.
+    func isCovered(by rule: Rule) -> Bool {
+        has(rule) && (rule == .feeds || rule == .signing ? isForItsKey(rule) == true : true)
+    }
+
+    /// It has `rule` for a key it doesn't sign with now, so it asks.
+    func isForAnotherKey(_ rule: Rule) -> Bool { has(rule) && isForItsKey(rule) == false }
 }
 
 /// What a site's manifest asked for, and what the user said to it.

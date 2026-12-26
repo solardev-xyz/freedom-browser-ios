@@ -155,11 +155,7 @@ private struct FeedPrompt: View {
     @State private var picked: String?
     @State private var isAlways = false
 
-    private var identities: [SwarmIdentity] {
-        view.identities.contains { $0.id == view.new.id } ? view.identities : view.identities + [view.new]
-    }
-
-    private var identity: SwarmIdentity? { identities.first { $0.id == picked ?? view.active } }
+    private var identity: SwarmIdentity? { view.choices.first { $0.id == picked ?? view.active } }
 
     var body: some View {
         PromptForm(prompt: prompt, title: title, caption: caption) {
@@ -171,7 +167,7 @@ private struct FeedPrompt: View {
                 if case .chunk(let identifier?) = view.use {
                     VStack { ApprovalLabeledRow(label: "Identifier", value: identifier) }.promptCard()
                 }
-                Text(isEncryption ? "The site's identity" : "The site signs with").font(.caption).foregroundStyle(.secondary)
+                Text(isEncryption ? "The site's identity" : view.publisher == nil ? "The site signs with" : "The feed's own key").font(.caption).foregroundStyle(.secondary)
                 choices
                 if let identity, identity.shared == true {
                     PromptNote(
@@ -188,6 +184,9 @@ private struct FeedPrompt: View {
                     caption: "You can turn this off under Settings → Swarm → Connected sites.",
                     isOn: $isAlways
                 )
+                if isAlways, let identity, view.isNewToSite(identity) {
+                    PromptNote("The site then also uses this key for new feeds, and to sign.", systemImage: "info.circle")
+                }
                 PrimaryActionButton(
                     title: "Allow", systemImage: "checkmark", isEnabled: identity.map(view.mayUse) == true
                 ) {
@@ -231,7 +230,7 @@ private struct FeedPrompt: View {
 
     private var choices: some View {
         VStack(spacing: 0) {
-            ForEach(identities) { choice in
+            ForEach(view.choices) { choice in
                 Button { picked = choice.id } label: {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
@@ -249,7 +248,7 @@ private struct FeedPrompt: View {
                 .disabled(!view.mayUse(choice))
                 .opacity(view.mayUse(choice) ? 1 : 0.5)
                 .accessibilityAddTraits(choice.id == identity?.id ? .isSelected : [])
-                if choice.id != identities.last?.id { Divider().padding(.vertical, 10) }
+                if choice.id != view.choices.last?.id { Divider().padding(.vertical, 10) }
             }
         }
         .promptCard()
