@@ -54,6 +54,12 @@ struct SwarmStores {
         try await ask("identities", "hasFeedGrant", ["key": .init(key)])
     }
 
+    /// Who signs what the site writes to its feed `name`, or nil if it has none
+    /// of that name. A feed keeps the identity it was made with.
+    func signer(ofFeed name: String, of key: String) async throws -> FeedSigner? {
+        try await ask("identities", "getFeedSigningIdentity", ["key": .init(key), "name": .init(name)])
+    }
+
     /// Lets the site write as `identity`: the one it was shown, or none
     /// (`identity_taken`).
     func letWriteFeeds(_ key: String, as identity: SwarmIdentity, isNew: Bool) async throws {
@@ -67,6 +73,12 @@ struct SwarmStores {
         } else {
             try await ask("identities", "activateIdentity", ["key": site, "identity_id": .init(identity.id)])
         }
+        try await letWriteFeeds(key)
+    }
+
+    /// As whoever it is.
+    func letWriteFeeds(_ key: String) async throws {
+        let site = TypedValue(key)
         let _: Ignored = try await ask("identities", "assertFeedGrantable", ["key": site])
         guard try await !mayWriteFeeds(key) else { return }
         let _: Ignored = try await ask("identities", "grantFeedAccess", ["key": site])
@@ -138,6 +150,21 @@ nonisolated struct SwarmIdentity: Decodable, Equatable, Identifiable, Sendable {
 
     /// The Swarm node's own wallet.
     var isOfNode: Bool { mode == "bee-wallet" }
+}
+
+/// Who signs what is written to a feed.
+nonisolated struct FeedSigner: Decodable, Equatable, Sendable {
+    let identityId: String?
+    /// Nil if nothing can be signed with it.
+    let owner: String?
+    /// Whose feed it is. It can be another wallet's.
+    let storedOwner: String?
+
+    /// The feed's owner, if it is the one who signs.
+    var publisher: String? {
+        guard let owner, storedOwner == nil || storedOwner?.lowercased() == owner.lowercased() else { return nil }
+        return owner
+    }
 }
 
 nonisolated struct SwarmIdentities: Decodable, Equatable, Sendable {

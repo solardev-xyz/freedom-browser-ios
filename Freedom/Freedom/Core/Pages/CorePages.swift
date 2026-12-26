@@ -76,6 +76,8 @@ nonisolated struct PageRefusal: Error, Equatable {
 
     init(_ code: Int, _ message: String, reason: String) { self.init(code, message, ["reason": .string(reason)]) }
 
+    var reason: String? { data?["reason"]?.string }
+
     static let invalid = PageRefusal(-32602, "Invalid parameters")
     static let tooMuch = PageRefusal(-32005, "Limit exceeded")
     static let late = PageRefusal(-32603, "Request timed out")

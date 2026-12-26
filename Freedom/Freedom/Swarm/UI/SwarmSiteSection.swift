@@ -23,7 +23,10 @@ struct SwarmSiteSection: View {
         Section {
             LabeledContent("Connected since", value: site.connected.formatted(date: .abbreviated, time: .omitted))
             ForEach(SwarmSite.Rule.allCases.filter(site.has), id: \.self) { rule in
-                allowed(Self.title(of: rule)) { try await sites.stop(rule, of: site.origin) }
+                allowed(
+                    Self.title(of: rule),
+                    note: site.isForAnotherKey(rule) ? "Only with another key than it has now, so it asks" : nil
+                ) { try await sites.stop(rule, of: site.origin) }
             }
             if site.mayMessage {
                 allowed("Send and get messages") { try await sites.stopMessages(site.origin) }
@@ -87,8 +90,11 @@ struct SwarmSiteSection: View {
     }
 
     /// Switched off, the site has to ask again.
-    private func allowed(_ title: String, stop: @escaping () async throws -> Void) -> some View {
-        Toggle(title, isOn: Binding(get: { true }, set: { if !$0 { act(stop) } }))
+    private func allowed(_ title: String, note: String? = nil, stop: @escaping () async throws -> Void) -> some View {
+        Toggle(isOn: Binding(get: { true }, set: { if !$0 { act(stop) } })) {
+            Text(title)
+            if let note { Text(note) }
+        }
     }
 
     private func listed(_ capability: String, isManaged: Bool) -> some View {
