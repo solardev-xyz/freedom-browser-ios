@@ -272,7 +272,7 @@ def main():
     doc = {
         "generated": date.today().isoformat(), "ffiTag": ffi_tag,
         "app": {"name": "Freedom", "url": "https://github.com/solardev-xyz/freedom-browser-ios",
-                "license": "Not yet chosen (README: TBD)"},
+                "license": "MPL-2.0"},
         "components": comps, "swiftPackages": swift, "rustCrates": crates, "filterLists": lists, "jsLibraries": js,
         "spdxTexts": spdx_texts, "texts": texts,
     }

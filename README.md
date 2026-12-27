@@ -70,4 +70,4 @@ On first resolve, SPM downloads `Mobile.xcframework.zip` (~171 MB zipped, 533 MB
 
 ## License
 
-TBD.
+Freedom Browser for iOS is available under the [Mozilla Public License 2.0](LICENSE). Third-party components keep their own licences, listed in the app under About → Open-source licences.
